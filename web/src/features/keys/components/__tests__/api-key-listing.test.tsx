@@ -303,9 +303,25 @@ function KeysPage() {
   )
 }
 
-async function renderKeysPage(status = 1, overrides: Partial<ApiKey> = {}) {
+async function renderKeysPage(
+  status = 1,
+  overrides: Partial<ApiKey> = {},
+  initialEntry = '/keys/'
+) {
   let currentKey = { ...key, status, ...overrides }
   vi.mocked(api.get).mockImplementation(async (url) => {
+    if (url.startsWith('/api/token/concurrency?')) {
+      return {
+        data: {
+          success: true,
+          data: {
+            counts: { [currentKey.id]: 2 },
+            sampled_at: now,
+            scope: 'cluster',
+          },
+        },
+      }
+    }
     if (url.startsWith('/api/token/')) {
       return {
         data: { success: true, data: { items: [currentKey], total: 1 } },
@@ -335,7 +351,7 @@ async function renderKeysPage(status = 1, overrides: Partial<ApiKey> = {}) {
   })
   const router = createRouter({
     routeTree: root.addChildren([auth.addChildren([keysRoute])]),
-    history: createMemoryHistory({ initialEntries: ['/keys/'] }),
+    history: createMemoryHistory({ initialEntries: [initialEntry] }),
   })
   await router.load()
   render(
@@ -346,8 +362,88 @@ async function renderKeysPage(status = 1, overrides: Partial<ApiKey> = {}) {
     </I18nextProvider>
   )
   await screen.findByText(currentKey.name)
-  return { post, put }
+  return { post, put, get: vi.mocked(api.get), router, client }
 }
+
+it('loads one concurrency batch and only refreshes it when requested, including failure recovery', async () => {
+  const { get } = await renderKeysPage()
+  const row = screen.getByRole('row', { name: /production/ })
+  await within(row).findByText('2')
+  const concurrencyCalls = () =>
+    get.mock.calls.filter(([url]) => url.startsWith('/api/token/concurrency?'))
+  expect(concurrencyCalls()).toHaveLength(1)
+  expect(concurrencyCalls()[0]?.[0]).toBe('/api/token/concurrency?ids=7')
+  vi.useFakeTimers()
+  try {
+    act(() => {
+      vi.advanceTimersByTime(60_000)
+      window.dispatchEvent(new Event('focus'))
+    })
+    expect(concurrencyCalls()).toHaveLength(1)
+  } finally {
+    vi.useRealTimers()
+  }
+  const implementation = get.getMockImplementation()
+  if (!implementation) throw new Error('Missing API mock')
+  get.mockImplementation(async (url, config) => {
+    if (url.startsWith('/api/token/concurrency?')) {
+      return { data: { success: false, message: '并发统计暂不可用' } }
+    }
+    return implementation(url, config)
+  })
+  await userEvent.click(screen.getByRole('button', { name: '刷新并发' }))
+  await within(row).findByText('暂不可用')
+  expect(within(row).queryByText('2')).not.toBeInTheDocument()
+  get.mockImplementation(implementation)
+  await userEvent.click(screen.getByRole('button', { name: '刷新并发' }))
+  await within(row).findByText('2')
+  expect(concurrencyCalls()).toHaveLength(3)
+})
+
+it('sends server sorting for lists and searches and resets pagination on changes', async () => {
+  const { get, router } = await renderKeysPage(
+    1,
+    {},
+    '/keys/?page=3&sort_by=name&sort_order=asc'
+  )
+  await waitFor(() =>
+    expect(
+      get.mock.calls.some(([url]) =>
+        url.includes('sort_by=name&sort_order=asc')
+      )
+    ).toBe(true)
+  )
+  await userEvent.click(screen.getByRole('combobox', { name: '排序字段' }))
+  await userEvent.click(
+    await screen.findByRole('option', { name: '按最近使用时间' })
+  )
+  await waitFor(() =>
+    expect(router.state.location.search).toMatchObject({
+      page: 1,
+      sort_by: 'accessed_time',
+    })
+  )
+  await waitFor(() =>
+    expect(
+      get.mock.calls.some(([url]) =>
+        url.includes('sort_by=accessed_time&sort_order=asc')
+      )
+    ).toBe(true)
+  )
+  await userEvent.type(
+    screen.getByRole('textbox', { name: 'Filter by API key...' }),
+    'test-key'
+  )
+  await waitFor(() =>
+    expect(
+      get.mock.calls.some(
+        ([url]) =>
+          url.startsWith('/api/token/search?') &&
+          url.includes('sort_by=accessed_time&sort_order=asc')
+      )
+    ).toBe(true)
+  )
+})
 
 it('combines creation and last use while keeping expiry, models and IP restrictions separate', async () => {
   await renderKeysPage()
@@ -455,8 +551,20 @@ it('keeps full mobile information without group or quota section headings', asyn
   i18n.addResourceBundle('zh', 'translation', zh.translation)
   await i18n.changeLanguage('zh')
   try {
-    await renderKeysPage()
+    const { get } = await renderKeysPage()
     expect(screen.queryByRole('table')).not.toBeInTheDocument()
+    expect(screen.getByRole('combobox', { name: '排序字段' })).toBeVisible()
+    expect(screen.getByRole('combobox', { name: '排序方向' })).toBeVisible()
+    const refresh = await screen.findByRole('button', { name: '刷新并发' })
+    await waitFor(() => expect(refresh).toBeEnabled())
+    await userEvent.click(refresh)
+    await waitFor(() =>
+      expect(
+        get.mock.calls.filter(([url]) =>
+          url.startsWith('/api/token/concurrency?')
+        )
+      ).toHaveLength(2)
+    )
     expect(screen.queryByText('额度 ($)')).not.toBeInTheDocument()
     expect(screen.getByText('($)')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /剩余 80;/ })).toBeInTheDocument()

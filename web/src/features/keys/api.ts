@@ -26,6 +26,7 @@ import type {
   SearchApiKeysParams,
   ApiKeyFormData,
   TokenAutoGroupsConfig,
+  ApiKeyConcurrencySnapshot,
 } from './types'
 
 // ============================================================================
@@ -36,8 +37,11 @@ import type {
 export async function getApiKeys(
   params: GetApiKeysParams = {}
 ): Promise<GetApiKeysResponse> {
-  const { p = 1, size = 10 } = params
-  const res = await api.get(`/api/token/?p=${p}&size=${size}`)
+  const { p = 1, size = 10, sort_by, sort_order } = params
+  const query = new URLSearchParams({ p: String(p), size: String(size) })
+  if (sort_by) query.set('sort_by', sort_by)
+  if (sort_order) query.set('sort_order', sort_order)
+  const res = await api.get(`/api/token/?${query}`)
   return res.data
 }
 
@@ -45,13 +49,24 @@ export async function getApiKeys(
 export async function searchApiKeys(
   params: SearchApiKeysParams
 ): Promise<GetApiKeysResponse> {
-  const { keyword = '', token = '', p, size } = params
+  const { keyword = '', token = '', p, size, sort_by, sort_order } = params
   const queryParams = new URLSearchParams()
   if (keyword) queryParams.set('keyword', keyword)
   if (token) queryParams.set('token', token)
   if (p != null) queryParams.set('p', String(p))
   if (size != null) queryParams.set('size', String(size))
+  if (sort_by) queryParams.set('sort_by', sort_by)
+  if (sort_order) queryParams.set('sort_order', sort_order)
   const res = await api.get(`/api/token/search?${queryParams.toString()}`)
+  return res.data
+}
+
+export async function getApiKeyConcurrency(
+  ids: number[],
+  signal?: AbortSignal
+): Promise<ApiResponse<ApiKeyConcurrencySnapshot>> {
+  const query = new URLSearchParams({ ids: ids.join(',') })
+  const res = await api.get(`/api/token/concurrency?${query}`, { signal })
   return res.data
 }
 

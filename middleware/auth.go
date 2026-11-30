@@ -663,6 +663,7 @@ func TokenAuth() func(c *gin.Context) {
 		if err != nil {
 			return
 		}
+		defer trackTokenConcurrency(c)()
 		c.Next()
 	}
 }

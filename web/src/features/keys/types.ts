@@ -64,6 +64,8 @@ export interface ApiResponse<T = unknown> {
 export interface GetApiKeysParams {
   p?: number
   size?: number
+  sort_by?: ApiKeySortBy
+  sort_order?: 'asc' | 'desc'
 }
 
 export interface GetApiKeysResponse {
@@ -77,11 +79,25 @@ export interface GetApiKeysResponse {
   }
 }
 
-export interface SearchApiKeysParams {
+export interface SearchApiKeysParams extends GetApiKeysParams {
   keyword?: string
   token?: string
-  p?: number
-  size?: number
+}
+
+export const API_KEY_SORT_FIELDS = [
+  'id',
+  'name',
+  'status',
+  'created_time',
+  'accessed_time',
+  'expired_time',
+] as const
+export type ApiKeySortBy = (typeof API_KEY_SORT_FIELDS)[number]
+
+export interface ApiKeyConcurrencySnapshot {
+  counts: Record<string, number>
+  sampled_at: number
+  scope: 'instance' | 'cluster'
 }
 
 export interface ApiKeyFormData {

@@ -4,6 +4,7 @@ package middleware
 // to the role enforced by their router group. The public model availability page
 // follows the same access policy as pricing.
 func init() {
+	accessTokenRouteRules["GET /api/token/concurrency"] = accessTokenScopeRule("api_key:read")
 	accessTokenRouteRules["GET /api/pricing/group-monitor"] = accessTokenAnyRule
 	for _, route := range []string{
 		"DELETE /api/channel_monitor/automations/:id",

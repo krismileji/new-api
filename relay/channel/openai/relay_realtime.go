@@ -32,6 +32,8 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 	targetConn := info.TargetWs
 	sessionCtx, stopSession := context.WithCancel(c.Request.Context())
 	defer stopSession()
+	generations := service.NewTokenGenerationTracker(sessionCtx, c.GetInt("token_id"))
+	defer generations.Close()
 	var readers sync.WaitGroup
 	readers.Add(2)
 	interrupted := make(chan struct{})
@@ -230,6 +232,7 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 					return
 				}
 
+				generations.Observe(message)
 				drain.observeStart(message)
 				// quota is what a response.done was charged.
 				quota := 0

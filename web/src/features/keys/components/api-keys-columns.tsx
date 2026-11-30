@@ -32,6 +32,7 @@ import { useSystemConfigStore } from '@/stores/system-config-store'
 
 import { API_KEY_STATUSES } from '../constants'
 import type { ApiKey } from '../types'
+import { ApiKeyConcurrencyCell } from './api-key-concurrency-cell'
 import { ApiKeyGroupCell } from './api-key-group-cell'
 import { ApiKeyQuotaCell } from './api-key-quota-cell'
 import {
@@ -144,12 +145,14 @@ export function useApiKeysColumns(now: number): ColumnDef<ApiKey>[] {
         id: 'quota',
         accessorKey: 'remain_quota',
         header: `${t('Quota')} (${quotaUnit})`,
+        enableSorting: false,
         cell: ({ row }) => <ApiKeyQuotaCell apiKey={row.original} now={now} />,
         size: 260,
         minSize: 260,
       },
       {
         accessorKey: 'group',
+        enableSorting: false,
         header: t('Group'),
         cell: ({ row }) => {
           const apiKey = row.original
@@ -183,6 +186,13 @@ export function useApiKeysColumns(now: number): ColumnDef<ApiKey>[] {
         enableSorting: false,
         size: 160,
         meta: { mobileHidden: true },
+      },
+      {
+        id: 'concurrency',
+        header: '实时并发',
+        cell: ({ row }) => <ApiKeyConcurrencyCell id={row.original.id} />,
+        enableSorting: false,
+        size: 110,
       },
       {
         id: 'activity_time',

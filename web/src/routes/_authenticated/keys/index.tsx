@@ -21,6 +21,7 @@ import z from 'zod'
 
 import { ApiKeys } from '@/features/keys'
 import { API_KEY_STATUS_OPTIONS } from '@/features/keys/constants'
+import { API_KEY_SORT_FIELDS } from '@/features/keys/types'
 
 const apiKeySearchSchema = z.object({
   page: z.number().optional().catch(1),
@@ -31,6 +32,8 @@ const apiKeySearchSchema = z.object({
     .catch([]),
   filter: z.string().optional().catch(''),
   token: z.string().optional().catch(''),
+  sort_by: z.enum(API_KEY_SORT_FIELDS).optional().catch(undefined),
+  sort_order: z.enum(['asc', 'desc']).optional().catch(undefined),
 })
 
 export const Route = createFileRoute('/_authenticated/keys/')({

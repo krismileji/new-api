@@ -18,7 +18,12 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
 import { getRouteApi } from '@tanstack/react-router'
-import { flexRender, type Table as TanstackTable } from '@tanstack/react-table'
+import {
+  flexRender,
+  type Table as TanstackTable,
+  type SortingState,
+  type OnChangeFn,
+} from '@tanstack/react-table'
 import { Database } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -41,17 +46,26 @@ import {
 import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
 import { useTableUrlState } from '@/hooks/use-table-url-state'
-import { createServerError } from '@/lib/server-error-message'
+import {
+  createServerError,
+  requireServerSuccess,
+} from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
 
-import { getApiKeys, searchApiKeys } from '../api'
+import { getApiKeys, searchApiKeys, getApiKeyConcurrency } from '../api'
 import {
   API_KEY_STATUS,
   API_KEY_STATUS_OPTIONS,
   API_KEY_STATUSES,
   ERROR_MESSAGES,
 } from '../constants'
-import type { ApiKey } from '../types'
+import {
+  ApiKeyConcurrencyContext,
+  type ApiKeyConcurrencyView,
+} from '../lib/concurrency-context'
+import { API_KEY_SORT_FIELDS, type ApiKey, type ApiKeySortBy } from '../types'
+import { ApiKeyConcurrencyCell } from './api-key-concurrency-cell'
+import { ApiKeyListControls } from './api-key-list-controls'
 import { ApiKeyQuotaCell } from './api-key-quota-cell'
 import { ApiKeyActivityCell } from './api-key-timestamp-cell'
 import {
@@ -187,6 +201,10 @@ function ApiKeysMobileList({
             </div>
 
             <div className='flex flex-wrap items-center gap-x-5 gap-y-1'>
+              <span>
+                实时并发：
+                <ApiKeyConcurrencyCell id={apiKey.id} />
+              </span>
               <ModelLimitsCell apiKey={apiKey} detailsTrigger='click' />
               <IpRestrictionsCell apiKey={apiKey} detailsTrigger='click' />
             </div>
@@ -219,7 +237,35 @@ export function ApiKeysTable() {
   const { t } = useTranslation()
   const { refreshTrigger } = useApiKeys()
   const [now, setNow] = useState(() => Date.now())
-  const columns = useApiKeysColumns(now)
+  const search = route.useSearch()
+  const navigate = route.useNavigate()
+  const sortBy = search.sort_by ?? 'id'
+  const descending = search.sort_order !== 'asc'
+  const sorting: SortingState = [
+    {
+      id: sortBy === 'created_time' ? 'activity_time' : sortBy,
+      desc: descending,
+    },
+  ]
+  const changeSort = (by: ApiKeySortBy, desc: boolean) => {
+    void navigate({
+      search: (previous) => ({
+        ...previous,
+        page: 1,
+        sort_by: by,
+        sort_order: desc ? 'desc' : 'asc',
+      }),
+    })
+  }
+  const onSortingChange: OnChangeFn<SortingState> = (updater) => {
+    const next = typeof updater === 'function' ? updater(sorting) : updater
+    const selected = next[0]
+    const by =
+      selected?.id === 'activity_time' ? 'created_time' : (selected?.id ?? 'id')
+    if (API_KEY_SORT_FIELDS.includes(by as ApiKeySortBy)) {
+      changeSort(by as ApiKeySortBy, selected?.desc ?? true)
+    }
+  }
 
   useEffect(() => {
     const intervalId = window.setInterval(() => {
@@ -269,6 +315,8 @@ export function ApiKeysTable() {
       globalFilter,
       tokenFilter,
       refreshTrigger,
+      sortBy,
+      descending,
     ],
     queryFn: async () => {
       const result = shouldSearch
@@ -277,10 +325,14 @@ export function ApiKeysTable() {
             token: tokenFilter,
             p: pagination.pageIndex + 1,
             size: pagination.pageSize,
+            sort_by: sortBy,
+            sort_order: descending ? 'desc' : 'asc',
           })
         : await getApiKeys({
             p: pagination.pageIndex + 1,
             size: pagination.pageSize,
+            sort_by: sortBy,
+            sort_order: descending ? 'desc' : 'asc',
           })
 
       if (!result.success) {
@@ -303,6 +355,24 @@ export function ApiKeysTable() {
   })
 
   const apiKeys = data?.items || []
+  const ids = apiKeys.map((key) => key.id)
+  const concurrencyQuery = useQuery({
+    queryKey: ['key-concurrency', ids, refreshTrigger],
+    queryFn: async ({ signal }) =>
+      requireServerSuccess(await getApiKeyConcurrency(ids, signal)),
+    enabled: ids.length > 0,
+    staleTime: 0,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    retry: false,
+    meta: { errorToast: false },
+  })
+  const concurrency: ApiKeyConcurrencyView = {
+    snapshot: concurrencyQuery.data?.data,
+    unavailable: concurrencyQuery.isError,
+    loading: concurrencyQuery.isPending,
+  }
+  const columns = useApiKeysColumns(now)
 
   const { table } = useDataTable({
     data: apiKeys,
@@ -317,6 +387,9 @@ export function ApiKeysTable() {
     onGlobalFilterChange,
     onColumnFiltersChange,
     manualPagination: true,
+    sorting,
+    onSortingChange,
+    manualSorting: true,
     totalCount: data?.total || 0,
     ensurePageInRange,
   })
@@ -339,45 +412,59 @@ export function ApiKeysTable() {
   }, [columnVisibility, table])
 
   return (
-    <DataTablePage
-      table={table}
-      columns={columns}
-      isLoading={isLoading}
-      isFetching={isFetching}
-      emptyTitle={t('No API Keys Found')}
-      emptyDescription={t(
-        'No API keys available. Create your first API key to get started.'
-      )}
-      skeletonKeyPrefix='api-keys-skeleton'
-      applyHeaderSize
-      toolbarProps={{
-        searchPlaceholder: t('Filter by name...'),
-        searchDebounceMs: 500,
-        additionalSearch: (
-          <Input
-            placeholder={t('Filter by API key...')}
-            aria-label={t('Filter by API key...')}
-            value={tokenFilterInput}
-            onChange={(e) => setTokenFilterInput(e.target.value)}
-            className='w-full sm:w-50 lg:w-60'
-          />
-        ),
-        filters: [
-          {
-            columnId: 'status',
-            title: t('Status'),
-            options: API_KEY_STATUS_OPTIONS,
-            singleSelect: true,
-          },
-        ],
-      }}
-      mobile={
-        <ApiKeysMobileList table={table} isLoading={isLoading} now={now} />
-      }
-      getRowClassName={(row) =>
-        isDisabledApiKeyRow(row.original) ? DISABLED_ROW_DESKTOP : undefined
-      }
-      bulkActions={<DataTableBulkActions table={table} />}
-    />
+    <ApiKeyConcurrencyContext.Provider value={concurrency}>
+      <DataTablePage
+        table={table}
+        columns={columns}
+        isLoading={isLoading}
+        isFetching={isFetching}
+        emptyTitle={t('No API Keys Found')}
+        emptyDescription={t(
+          'No API keys available. Create your first API key to get started.'
+        )}
+        skeletonKeyPrefix='api-keys-skeleton'
+        applyHeaderSize
+        toolbarProps={{
+          searchPlaceholder: t('Filter by name...'),
+          searchDebounceMs: 500,
+          additionalSearch: (
+            <>
+              <Input
+                placeholder={t('Filter by API key...')}
+                aria-label={t('Filter by API key...')}
+                value={tokenFilterInput}
+                onChange={(e) => setTokenFilterInput(e.target.value)}
+                className='w-full sm:w-50 lg:w-60'
+              />
+              <ApiKeyListControls
+                sortBy={sortBy}
+                descending={descending}
+                onSort={changeSort}
+                refreshing={concurrencyQuery.isFetching}
+                disabled={!ids.length || isFetching}
+                onRefresh={() => {
+                  void concurrencyQuery.refetch()
+                }}
+              />
+            </>
+          ),
+          filters: [
+            {
+              columnId: 'status',
+              title: t('Status'),
+              options: API_KEY_STATUS_OPTIONS,
+              singleSelect: true,
+            },
+          ],
+        }}
+        mobile={
+          <ApiKeysMobileList table={table} isLoading={isLoading} now={now} />
+        }
+        getRowClassName={(row) =>
+          isDisabledApiKeyRow(row.original) ? DISABLED_ROW_DESKTOP : undefined
+        }
+        bulkActions={<DataTableBulkActions table={table} />}
+      />
+    </ApiKeyConcurrencyContext.Provider>
   )
 }
