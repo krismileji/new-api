@@ -941,6 +941,7 @@ func mergeChannelSmartScheduleAdaptiveMetric(
 	target *model.ChannelSmartScheduleAdaptiveHealthMetric,
 	source model.ChannelSmartScheduleAdaptiveHealthMetric,
 ) {
+	target.ContextAdjusted = target.ContextAdjusted || source.ContextAdjusted
 	target.RequestCount += source.RequestCount
 	target.FailureCount += source.FailureCount
 	target.SlowRequestCount += source.SlowRequestCount
@@ -1004,6 +1005,7 @@ func readChannelSmartScheduleAdaptiveRouteMetric(
 	warningSeconds float64,
 	criticalSeconds float64,
 	readMetric channelSmartScheduleAdaptiveMetricReader,
+	contextConfig ...*channelSmartScheduleFirstTokenContext,
 ) (model.ChannelSmartScheduleAdaptiveHealthMetric, error) {
 	if readMetric == nil {
 		events, _, err := channelSmartScheduleSchedulingRouteRealtimeEvents(
@@ -1012,7 +1014,7 @@ func readChannelSmartScheduleAdaptiveRouteMetric(
 		if err != nil {
 			return model.ChannelSmartScheduleAdaptiveHealthMetric{}, err
 		}
-		return channelSmartScheduleRealtimeAdaptiveMetricFromEvents(events, warningSeconds, criticalSeconds), nil
+		return channelSmartScheduleRealtimeAdaptiveMetricFromEvents(events, warningSeconds, criticalSeconds, contextConfig...), nil
 	}
 	memberIDs := route.LogicalMemberIds
 	if len(memberIDs) == 0 {
@@ -1176,6 +1178,7 @@ func refreshChannelSmartScheduleAdaptivePoolWithMetricReader(
 			policy.AdaptiveSamplingFirstTokenWarningSeconds,
 			policy.AdaptiveSamplingFirstTokenCriticalSeconds,
 			readMetric,
+			policy.FirstTokenContext,
 		)
 		if err != nil {
 			return false, err
@@ -1188,6 +1191,7 @@ func refreshChannelSmartScheduleAdaptivePoolWithMetricReader(
 			policy.AdaptiveSamplingFirstTokenWarningSeconds,
 			policy.AdaptiveSamplingFirstTokenCriticalSeconds,
 			readMetric,
+			policy.FirstTokenContext,
 		)
 		if err != nil {
 			return false, err
@@ -1205,6 +1209,7 @@ func refreshChannelSmartScheduleAdaptivePoolWithMetricReader(
 			policy.AdaptiveSamplingFirstTokenWarningSeconds,
 			policy.AdaptiveSamplingFirstTokenCriticalSeconds,
 			readMetric,
+			policy.FirstTokenContext,
 		)
 		if err != nil {
 			return false, err
@@ -1316,6 +1321,7 @@ func refreshChannelSmartScheduleAdaptivePoolWithMetricReader(
 				HealthWindowMinutes:                   policy.AdaptiveSamplingWindowMinutes,
 				HealthWindowRequests:                  policy.AdaptiveSamplingWindowRequests,
 			}
+			candidate.FirstTokenContextAdjusted = metric.ContextAdjusted
 			if metric.FirstTokenCount > 0 {
 				value := metric.FirstTokenTotalMs / float64(metric.FirstTokenCount)
 				candidate.FirstTokenMs = &value

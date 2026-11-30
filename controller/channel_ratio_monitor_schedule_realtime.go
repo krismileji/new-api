@@ -113,14 +113,28 @@ func channelSmartScheduleRealtimeAdaptiveMetricFromEvents(
 	events []model.ChannelMonitorEvent,
 	warningSeconds float64,
 	criticalSeconds float64,
+	contextConfig ...*channelSmartScheduleFirstTokenContext,
 ) model.ChannelSmartScheduleAdaptiveHealthMetric {
 	metric := model.ChannelSmartScheduleAdaptiveHealthMetric{}
+	var correction *channelSmartScheduleFirstTokenContext
+	if len(contextConfig) > 0 && contextConfig[0] != nil && contextConfig[0].Enabled {
+		for _, event := range events {
+			if event.Source == model.ChannelMonitorEventSourceBusiness && event.TextGeneration {
+				correction = contextConfig[0]
+				metric.ContextAdjusted = true
+				break
+			}
+		}
+	}
 	failureBuckets := [6]int64{}
 	firstTokenBuckets := make(map[int64]model.ChannelMonitorDurationBucket)
 	weightedTPSSampleCount := int64(0)
 	legacyTPSSampleCount := int64(0)
 	legacyTPSTotal := float64(0)
 	for _, event := range events {
+		if correction != nil && event.Source != model.ChannelMonitorEventSourceBusiness {
+			continue
+		}
 		metric.RequestCount++
 		metric.LastUsedTime = max(metric.LastUsedTime, event.OccurredAt)
 		if event.Outcome == model.ChannelMonitorEventOutcomeFailure {
@@ -164,6 +178,13 @@ func channelSmartScheduleRealtimeAdaptiveMetricFromEvents(
 			legacyTPSSampleCount++
 			legacyTPSTotal += *event.TPS
 		}
+		rawFirstTokenMs := event.FirstTokenMs
+		if correction != nil {
+			event.FirstTokenMs = correction.adjustedMs(event)
+			if event.FirstTokenMs == nil {
+				metric.HealthyRequestCount--
+			}
+		}
 		if event.FirstTokenMs == nil || *event.FirstTokenMs < 0 ||
 			math.IsNaN(*event.FirstTokenMs) || math.IsInf(*event.FirstTokenMs, 0) {
 			continue
@@ -177,12 +198,17 @@ func channelSmartScheduleRealtimeAdaptiveMetricFromEvents(
 		bucket.Count++
 		bucket.TotalMs += *event.FirstTokenMs
 		firstTokenBuckets[lower] = bucket
+		healthFirstTokenMs := *event.FirstTokenMs
+		if correction != nil && event.Source == model.ChannelMonitorEventSourceBusiness && event.TextGeneration {
+			// Keep the signed residual for zero-second warning thresholds.
+			healthFirstTokenMs = *rawFirstTokenMs - correction.allowanceMs(*event.ReliableInputTokens)
+		}
 		metric.LatencyPressure += channelSmartScheduleLinearPressure(
-			*event.FirstTokenMs,
+			healthFirstTokenMs,
 			warningSeconds*1000,
 			criticalSeconds*1000,
 		)
-		if *event.FirstTokenMs >= warningSeconds*1000 {
+		if healthFirstTokenMs >= warningSeconds*1000 {
 			metric.SlowRequestCount++
 			metric.HealthyRequestCount--
 		}

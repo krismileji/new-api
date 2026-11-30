@@ -281,3 +281,20 @@ describe('smart schedule score calculation details', () => {
     assert.equal(renderToStaticMarkup(<ScoreDetails details={null} />), '')
   })
 })
+
+test('corrected score snapshots identify the first-token input without changing old snapshots', () => {
+  const details = createScoreDetails()
+  details.inputs.first_token_ms.context_adjusted = true
+  assert.ok(
+    renderToStaticMarkup(
+      <ScoreDetails details={details} defaultOpen />
+    ).includes('校正首字')
+  )
+  delete details.inputs.first_token_ms.context_adjusted
+  assert.equal(
+    renderToStaticMarkup(
+      <ScoreDetails details={details} defaultOpen />
+    ).includes('校正首字'),
+    false
+  )
+})

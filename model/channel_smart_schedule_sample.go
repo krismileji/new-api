@@ -92,6 +92,7 @@ type ChannelSmartScheduleSampleMetrics struct {
 // the adaptive sampling window. Production request logs and scheduled/manual
 // samples use the same counters so their ratios are directly comparable.
 type ChannelSmartScheduleAdaptiveHealthMetric struct {
+	ContextAdjusted             bool
 	RequestCount                int64
 	FailureCount                int64
 	SlowRequestCount            int64

@@ -128,8 +128,9 @@ func channelSmartScheduleNewScoreDetails(
 				Value: channelSmartScheduleCopyFloat(costRatio), SampleCount: costSamples,
 			},
 			FirstTokenMs: model.ChannelSmartScheduleScoreInput{
-				Value:       channelSmartScheduleCopyFloat(candidate.FirstTokenMs),
-				SampleCount: int64(candidate.FirstTokenSampleCount),
+				ContextAdjusted: candidate.FirstTokenContextAdjusted,
+				Value:           channelSmartScheduleCopyFloat(candidate.FirstTokenMs),
+				SampleCount:     int64(candidate.FirstTokenSampleCount),
 			},
 			TPS: model.ChannelSmartScheduleScoreInput{
 				Value: channelSmartScheduleCopyFloat(candidate.TPS), SampleCount: int64(candidate.TPSSampleCount),

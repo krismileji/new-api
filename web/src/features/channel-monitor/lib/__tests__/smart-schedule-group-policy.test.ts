@@ -445,3 +445,39 @@ describe('smart schedule group policy', () => {
     )
   })
 })
+
+test('context correction defaults, overrides and cloning survive policy round trips', () => {
+  const policy = createChannelMonitorSmartScheduleGroupPolicy(
+    'vip',
+    CHANNEL_MONITOR_SMART_SCHEDULE_POLICY_TEMPLATE
+  )
+  expect(policy.firstTokenContext).toEqual({
+    enabled: true,
+    baseTokens: 20000,
+    secondsPer10KTokens: 0.5,
+    maxExtraSeconds: 30,
+  })
+  if (!policy.firstTokenContext) {
+    throw new Error('Missing context correction configuration')
+  }
+  policy.firstTokenContext.baseTokens = 16000
+  policy.firstTokenContext.enabled = false
+  expect(
+    CHANNEL_MONITOR_SMART_SCHEDULE_POLICY_TEMPLATE.firstTokenContext?.baseTokens
+  ).toBe(20000)
+  const api = channelMonitorSmartScheduleGroupPoliciesToApi([policy])
+  expect(api[0].first_token_context).toEqual({
+    enabled: false,
+    base_tokens: 16000,
+    seconds_per_10k_tokens: 0.5,
+    max_extra_seconds: 30,
+  })
+  expect(
+    channelMonitorSmartScheduleGroupPoliciesToForm(api)[0].firstTokenContext
+  ).toEqual(policy.firstTokenContext)
+  delete api[0].first_token_context
+  expect(
+    channelMonitorSmartScheduleGroupPoliciesToForm(api)[0].firstTokenContext
+      ?.enabled
+  ).toBe(true)
+})

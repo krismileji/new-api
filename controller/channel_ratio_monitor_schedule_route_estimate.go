@@ -61,17 +61,20 @@ func channelSmartScheduleApplyCurrentWindowScores(
 			),
 			policy.AdaptiveSamplingFirstTokenWarningSeconds,
 			policy.AdaptiveSamplingFirstTokenCriticalSeconds,
+			policy.FirstTokenContext,
 		)
 		health := channelSmartScheduleEvaluateHealth(route.State, healthMetric, policy)
 		performanceMetric := channelSmartScheduleRealtimeAdaptiveMetricFromEvents(
 			channelSmartScheduleEventsForWindow(routeEvents, performanceStart, 0),
 			policy.AdaptiveSamplingFirstTokenWarningSeconds,
 			policy.AdaptiveSamplingFirstTokenCriticalSeconds,
+			policy.FirstTokenContext,
 		)
 		stabilityMetric := channelSmartScheduleRealtimeAdaptiveMetricFromEvents(
 			channelSmartScheduleEventsForWindow(routeEvents, stabilityStart, 0),
 			policy.AdaptiveSamplingFirstTokenWarningSeconds,
 			policy.AdaptiveSamplingFirstTokenCriticalSeconds,
+			policy.FirstTokenContext,
 		)
 		firstTokenMs, tps := channelSmartScheduleRealtimeAverage(performanceMetric)
 		performance := &channelSmartSchedulePerformance{
@@ -140,6 +143,7 @@ func channelSmartScheduleApplyCurrentWindowScores(
 			Stability:                             performance.Stability,
 			StabilitySampleCount:                  performance.StabilitySampleCount,
 		}
+		candidate.FirstTokenContextAdjusted = performanceMetric.ContextAdjusted
 		candidate.SampleGroupCount = performance.SampleGroupCount
 		if policy.JitterEnabled && performance.WinsorizedAverageFirstTokenMs != nil {
 			candidate.FirstTokenMs = performance.WinsorizedAverageFirstTokenMs

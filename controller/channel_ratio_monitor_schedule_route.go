@@ -386,16 +386,19 @@ func runChannelSmartScheduleByRouteOnce(
 			),
 			policy.AdaptiveSamplingFirstTokenWarningSeconds,
 			policy.AdaptiveSamplingFirstTokenCriticalSeconds,
+			policy.FirstTokenContext,
 		)
 		performanceMetric := channelSmartScheduleRealtimeAdaptiveMetricFromEvents(
 			channelSmartScheduleEventsForWindow(routeEvents, performanceStart, 0),
 			policy.AdaptiveSamplingFirstTokenWarningSeconds,
 			policy.AdaptiveSamplingFirstTokenCriticalSeconds,
+			policy.FirstTokenContext,
 		)
 		stabilityMetric := channelSmartScheduleRealtimeAdaptiveMetricFromEvents(
 			channelSmartScheduleEventsForWindow(routeEvents, routeStabilityWindowStart, 0),
 			policy.AdaptiveSamplingFirstTokenWarningSeconds,
 			policy.AdaptiveSamplingFirstTokenCriticalSeconds,
+			policy.FirstTokenContext,
 		)
 		firstTokenMs, tps := channelSmartScheduleRealtimeAverage(performanceMetric)
 		performance := &channelSmartSchedulePerformance{
@@ -558,6 +561,7 @@ func runChannelSmartScheduleByRouteOnce(
 			GroupRatio: economics.GroupRatio, GrossMargin: economics.GrossMargin,
 			EconomicRole: economics.EconomicRole,
 		}
+		candidate.FirstTokenContextAdjusted = performanceMetric.ContextAdjusted
 		candidate.SampleGroupCount = performance.SampleGroupCount
 		candidate.FirstTokenMs = performance.AverageFirstTokenMs
 		if policy.JitterEnabled && performance.WinsorizedAverageFirstTokenMs != nil {

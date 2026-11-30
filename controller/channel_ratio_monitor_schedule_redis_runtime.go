@@ -228,6 +228,8 @@ func channelSmartScheduleRedisWindowEvents(
 			RuntimeProtectionEligible: sample.RuntimeProtectionEligible,
 			StatusCode:                sample.StatusCode, ErrorCode: sample.ErrorCode, ErrorMessage: sample.ErrorMessage,
 			FirstTokenMs: sample.FirstTokenMs, TPS: sample.TPS, AttemptDurationMs: sample.AttemptDurationMs,
+			TextGeneration: sample.TextGeneration,
+			IsStream:       sample.IsStream, ReliableInputTokens: sample.ReliableInputTokens,
 		})
 	}
 	if maxRequests > 0 && len(events) > maxRequests {
@@ -314,32 +316,29 @@ func refreshChannelSmartScheduleRedisAdaptiveRoute(
 		return pools[i].model < pools[j].model
 	})
 	for _, pool := range pools {
-		readMetric := channelSmartScheduleRedisAdaptiveMetric
-		if redisEventSequence > 0 {
-			readMetric = func(
-				ctx context.Context,
-				channelId int,
-				modelName string,
-				windowStart int64,
-				observationSince int64,
-				maxRequests int,
-				warningSeconds float64,
-				criticalSeconds float64,
-			) (model.ChannelSmartScheduleAdaptiveHealthMetric, error) {
-				window, available, err := service.GetChannelMonitorRedisRouteHealthWindow(
-					ctx, channelId, modelName,
-				)
-				if err != nil || !available {
-					return model.ChannelSmartScheduleAdaptiveHealthMetric{}, err
-				}
-				events := channelSmartScheduleRedisWindowEvents(
-					window, channelId, modelName, windowStart, observationSince,
-					maxRequests, redisEventSequence,
-				)
-				return channelSmartScheduleRealtimeAdaptiveMetricFromEvents(
-					events, warningSeconds, criticalSeconds,
-				), nil
+		readMetric := func(
+			ctx context.Context,
+			channelId int,
+			modelName string,
+			windowStart int64,
+			observationSince int64,
+			maxRequests int,
+			warningSeconds float64,
+			criticalSeconds float64,
+		) (model.ChannelSmartScheduleAdaptiveHealthMetric, error) {
+			window, available, err := service.GetChannelMonitorRedisRouteHealthWindow(
+				ctx, channelId, modelName,
+			)
+			if err != nil || !available {
+				return model.ChannelSmartScheduleAdaptiveHealthMetric{}, err
 			}
+			events := channelSmartScheduleRedisWindowEvents(
+				window, channelId, modelName, windowStart, observationSince,
+				maxRequests, redisEventSequence,
+			)
+			return channelSmartScheduleRealtimeAdaptiveMetricFromEvents(
+				events, warningSeconds, criticalSeconds, policyByGroup[pool.group].FirstTokenContext,
+			), nil
 		}
 		conflict, err := refreshChannelSmartScheduleAdaptivePoolWithMetricReader(
 			ctx,

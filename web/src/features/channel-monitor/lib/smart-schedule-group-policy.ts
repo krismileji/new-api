@@ -106,6 +106,13 @@ export function channelMonitorSmartScheduleGroupPoliciesToForm(
 ): ChannelMonitorSmartScheduleGroupPolicyFormValues[] {
   return policies.map((policy) => ({
     group: policy.group,
+    firstTokenContext: {
+      enabled: policy.first_token_context?.enabled ?? true,
+      baseTokens: policy.first_token_context?.base_tokens ?? 20000,
+      secondsPer10KTokens:
+        policy.first_token_context?.seconds_per_10k_tokens ?? 0.5,
+      maxExtraSeconds: policy.first_token_context?.max_extra_seconds ?? 30,
+    },
     strategy: policy.strategy,
     stabilityEnabled: policy.stability_enabled,
     immediateEjectionEnabled:
@@ -208,6 +215,14 @@ export function channelMonitorSmartScheduleGroupPoliciesToApi(
 ): ChannelMonitorSmartScheduleGroupPolicy[] {
   return policies.map((policy) => ({
     group: policy.group,
+    first_token_context: policy.firstTokenContext
+      ? {
+          enabled: policy.firstTokenContext.enabled,
+          base_tokens: policy.firstTokenContext.baseTokens,
+          seconds_per_10k_tokens: policy.firstTokenContext.secondsPer10KTokens,
+          max_extra_seconds: policy.firstTokenContext.maxExtraSeconds,
+        }
+      : undefined,
     strategy: policy.strategy,
     stability_enabled: policy.stabilityEnabled,
     immediate_ejection_enabled: policy.immediateEjectionEnabled,
@@ -276,6 +291,9 @@ export function createChannelMonitorSmartScheduleGroupPolicy(
 ): ChannelMonitorSmartScheduleGroupPolicyFormValues {
   return {
     group,
+    ...(policy.firstTokenContext
+      ? { firstTokenContext: { ...policy.firstTokenContext } }
+      : {}),
     strategy: policy.strategy,
     stabilityEnabled: policy.stabilityEnabled,
     immediateEjectionEnabled: policy.immediateEjectionEnabled,

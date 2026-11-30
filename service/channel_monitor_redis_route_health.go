@@ -106,6 +106,9 @@ return {limit_cutoff_at, coverage_floor, projection_started_at}
 var ErrChannelMonitorRedisRouteHealthUnavailable = errors.New("渠道监控 Redis 路由健康窗口不可用")
 
 type ChannelMonitorRedisRouteHealthSample struct {
+	TextGeneration            bool                             `json:"text_generation,omitempty"`
+	IsStream                  bool                             `json:"is_stream,omitempty"`
+	ReliableInputTokens       *int64                           `json:"reliable_input_tokens,omitempty"`
 	EventID                   string                           `json:"event_id"`
 	EventSequence             uint64                           `json:"event_sequence"`
 	OccurredAt                int64                            `json:"occurred_at"`
@@ -831,6 +834,12 @@ func channelMonitorRedisRouteHealthSampleFromEvent(event model.ChannelMonitorEve
 		RequestDispatched: event.RequestDispatched, SchedulingEligible: event.SchedulingEligible,
 		RuntimeProtectionEligible: event.RuntimeProtectionEligible, ErrorCode: event.ErrorCode,
 		ErrorMessage: errorMessage,
+	}
+	sample.TextGeneration = event.TextGeneration
+	sample.IsStream = event.IsStream
+	if event.ReliableInputTokens != nil {
+		value := *event.ReliableInputTokens
+		sample.ReliableInputTokens = &value
 	}
 	if event.RequestId != "" {
 		sample.RequestFingerprint = fmt.Sprintf("%x", common.Sha256Raw([]byte(event.RequestId)))

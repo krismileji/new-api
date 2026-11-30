@@ -8,6 +8,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -833,4 +834,206 @@ func TestRunChannelSmartSchedulePersistsExecutionTimeScoreDetails(t *testing.T) 
 		return
 	}
 	t.Fatal("expected smart-schedule route was not returned")
+}
+
+func TestChannelSmartScheduleContextCorrectsHealthAndRanking(t *testing.T) {
+	config := defaultChannelSmartScheduleFirstTokenContext()
+	cases := []struct {
+		name   string
+		tokens *int64
+		ms     float64
+		stream bool
+		want   *float64
+	}{
+		{"short", common.GetPointer(int64(4000)), 4000, true, common.GetPointer(4000.0)},
+		{"base", common.GetPointer(int64(20000)), 4000, true, common.GetPointer(4000.0)},
+		{"long", common.GetPointer(int64(30000)), 4500, true, common.GetPointer(4000.0)},
+		{"zero floor", common.GetPointer(int64(128000)), 2000, true, common.GetPointer(0.0)},
+		{"allowance cap", common.GetPointer(int64(1000000)), 50000, true, common.GetPointer(20000.0)},
+		{"unknown", nil, 2000, true, nil},
+		{"negative length", common.GetPointer(int64(-1)), 2000, true, nil},
+		{"non streaming", common.GetPointer(int64(4000)), 2000, false, nil},
+		{"invalid latency", common.GetPointer(int64(4000)), math.NaN(), true, nil},
+	}
+	candidates := make([]channelSmartScheduleCandidate, 0, 2)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			event := model.ChannelMonitorEvent{Source: model.ChannelMonitorEventSourceBusiness,
+				Outcome: model.ChannelMonitorEventOutcomeSuccess, IsStream: tc.stream, TextGeneration: true,
+				FirstTokenMs: &tc.ms, ReliableInputTokens: tc.tokens}
+			metric := channelSmartScheduleRealtimeAdaptiveMetricFromEvents([]model.ChannelMonitorEvent{event}, 5, 10, config)
+			value, _ := channelSmartScheduleRealtimeAverage(metric)
+			if tc.want == nil {
+				assert.Nil(t, value)
+				assert.Zero(t, metric.HealthyRequestCount)
+				return
+			}
+			require.NotNil(t, value)
+			assert.InDelta(t, *tc.want, *value, 1e-9)
+			assert.Equal(t, tc.ms, *event.FirstTokenMs, "raw latency must remain intact")
+			if tc.name == "short" || tc.name == "long" {
+				assert.Zero(t, metric.SlowRequestCount)
+				candidates = append(candidates, channelSmartScheduleCandidate{ChannelId: len(candidates) + 1,
+					FirstTokenMs: value, FirstTokenSampleCount: 1, FirstTokenContextAdjusted: true})
+			}
+		})
+	}
+	plan := planChannelSmartScheduleWithScoring(candidates, channelMonitorSmartScheduleStrategyFirstToken,
+		false, channelMonitorSmartScheduleApplyWeight, 1, false, defaultChannelSmartScheduleScoring())
+	require.Len(t, plan.Items, 2)
+	require.NotNil(t, plan.Details[1].FinalScore)
+	require.NotNil(t, plan.Details[2].FinalScore)
+	assert.Equal(t, *plan.Details[1].FinalScore, *plan.Details[2].FinalScore)
+	assert.True(t, plan.Details[2].Inputs.FirstTokenMs.ContextAdjusted)
+}
+
+func TestChannelSmartScheduleContextUnknownSamplesCannotDiluteOrRecover(t *testing.T) {
+	config := defaultChannelSmartScheduleFirstTokenContext()
+	events := []model.ChannelMonitorEvent{
+		{Source: model.ChannelMonitorEventSourceBusiness, Outcome: model.ChannelMonitorEventOutcomeSuccess,
+			IsStream: true, TextGeneration: true, ReliableInputTokens: common.GetPointer(int64(30000)), FirstTokenMs: common.GetPointer(11000.0)},
+		{Source: model.ChannelMonitorEventSourceBusiness, Outcome: model.ChannelMonitorEventOutcomeSuccess,
+			IsStream: true, TextGeneration: true, FirstTokenMs: common.GetPointer(100.0)},
+		{Source: model.ChannelMonitorEventSourceManualTest, Outcome: model.ChannelMonitorEventOutcomeSuccess,
+			FirstTokenMs: common.GetPointer(100.0)},
+	}
+	zeroThreshold := channelSmartScheduleRealtimeAdaptiveMetricFromEvents([]model.ChannelMonitorEvent{{
+		Source: model.ChannelMonitorEventSourceBusiness, Outcome: model.ChannelMonitorEventOutcomeSuccess,
+		IsStream: true, TextGeneration: true, ReliableInputTokens: common.GetPointer(int64(30000)), FirstTokenMs: common.GetPointer(250.0),
+	}}, 0, 5, config)
+	assert.Zero(t, zeroThreshold.SlowRequestCount, "latency below the allowance is not slow even with a zero base threshold")
+	assert.EqualValues(t, 1, zeroThreshold.HealthyRequestCount)
+	metric := channelSmartScheduleRealtimeAdaptiveMetricFromEvents(events, 5, 10, config)
+	assert.EqualValues(t, 2, metric.RequestCount)
+	assert.EqualValues(t, 1, metric.FirstTokenCount)
+	assert.EqualValues(t, 1, metric.SlowRequestCount)
+	assert.Zero(t, metric.HealthyRequestCount)
+	policy := channelSmartSchedulePolicy{MinSamples: 1, AdaptiveSamplingErrorWarningPercent: 5,
+		AdaptiveSamplingErrorCriticalPercent: 15, AdaptiveSamplingFirstTokenWarningRequestPercent: 10,
+		AdaptiveSamplingRecoverRequestPercent: 95}
+	health := channelSmartScheduleEvaluateHealth(model.ChannelSmartScheduleRouteState{}, metric, policy)
+	assert.InDelta(t, 100, health.FirstTokenWarningRequestPercent, 1e-9)
+	assert.InDelta(t, 1, health.LatencyPressure, 1e-9)
+	assert.Equal(t, channelSmartScheduleHealthHighRisk, health.State)
+	metric = channelSmartScheduleRealtimeAdaptiveMetricFromEvents(events[1:2], 5, 10, config)
+	health = channelSmartScheduleEvaluateHealth(model.ChannelSmartScheduleRouteState{
+		AdaptiveHealthState: channelSmartScheduleHealthHighRisk}, metric, policy)
+	assert.False(t, health.Evidence)
+	assert.NotEqual(t, channelSmartScheduleHealthHealthy, health.State)
+	// Errors remain actionable even when no reliable latency can be measured.
+	events[1].Outcome = model.ChannelMonitorEventOutcomeFailure
+	metric = channelSmartScheduleRealtimeAdaptiveMetricFromEvents(events[1:2], 5, 10, config)
+	health = channelSmartScheduleEvaluateHealth(model.ChannelSmartScheduleRouteState{}, metric, policy)
+	assert.Equal(t, channelSmartScheduleHealthHighRisk, health.State)
+	// Switching correction off retains the old mixed-sample calculation.
+	config.Enabled = false
+	metric = channelSmartScheduleRealtimeAdaptiveMetricFromEvents(events, 5, 10, config)
+	assert.False(t, metric.ContextAdjusted)
+	assert.EqualValues(t, 3, metric.RequestCount)
+	assert.EqualValues(t, 2, metric.FirstTokenCount)
+}
+
+func TestChannelSmartScheduleContextConfigDefaultsAndValidation(t *testing.T) {
+	legacy := channelSmartScheduleTestGroupPolicy("vip", channelMonitorSmartScheduleStrategyFirstToken,
+		false, channelMonitorSmartScheduleApplyWeight, []string{"model-a"}, 1, 80, 30)
+	normalized, err := normalizeChannelSmartScheduleGroupPolicies([]channelSmartScheduleGroupPolicy{legacy})
+	require.NoError(t, err)
+	require.Len(t, normalized, 1)
+	assert.Equal(t, defaultChannelSmartScheduleFirstTokenContext(), normalized[0].FirstTokenContext)
+	assert.Equal(t, defaultChannelSmartScheduleFirstTokenContext(), legacy.policy().FirstTokenContext)
+	legacy.FirstTokenContext = &channelSmartScheduleFirstTokenContext{Enabled: true, BaseTokens: -1}
+	_, err = normalizeChannelSmartScheduleGroupPolicies([]channelSmartScheduleGroupPolicy{legacy})
+	require.Error(t, err)
+
+	var config channelSmartScheduleFirstTokenContext
+	require.NoError(t, common.Unmarshal([]byte(`{"enabled":false}`), &config))
+	assert.False(t, config.Enabled)
+	assert.EqualValues(t, 20000, config.BaseTokens)
+	assert.InDelta(t, 0.5, config.SecondsPer10KTokens, 1e-9)
+	require.NoError(t, config.validate())
+	config.SecondsPer10KTokens = math.Inf(1)
+	assert.Error(t, config.validate())
+	config.SecondsPer10KTokens = 0.5
+	config.BaseTokens = -1
+	assert.Error(t, config.validate())
+	config.BaseTokens = 20000
+	config.MaxExtraSeconds = 301
+	assert.Error(t, config.validate())
+}
+
+func TestChannelSmartScheduleContextCurrentWindowAndRedisPreserveFairScores(t *testing.T) {
+	policy := channelSmartScheduleTestGroupPolicy("vip", channelMonitorSmartScheduleStrategyFirstToken,
+		true, channelMonitorSmartScheduleApplyWeight, []string{"model-a"}, 1, 80, 30).policy()
+	policy.FirstTokenContext = defaultChannelSmartScheduleFirstTokenContext()
+	policy.JitterSlowThresholdSeconds = 5
+	policy.JitterTolerancePercent = 0
+	routes := []model.ChannelSmartScheduleRoute{
+		{ChannelId: 1, Group: "vip", Model: "model-a", ChannelStatus: common.ChannelStatusEnabled,
+			Enabled: true, Priority: 80, Weight: 50, State: model.ChannelSmartScheduleRouteState{ParticipationSet: true}},
+		{ChannelId: 2, Group: "vip", Model: "model-a", ChannelStatus: common.ChannelStatusEnabled,
+			Enabled: true, Priority: 80, Weight: 50, State: model.ChannelSmartScheduleRouteState{ParticipationSet: true}},
+	}
+	views := make(map[channelSmartScheduleRouteKey]channelSmartScheduleRealtimeRouteMetrics)
+	for i, route := range routes {
+		tokens := int64(4000)
+		latency := 4000.0
+		if i == 1 {
+			tokens = 30000
+			latency = 4500
+		}
+		window := service.ChannelMonitorRedisRouteHealthWindow{Samples: []service.ChannelMonitorRedisRouteHealthSample{{
+			Source: model.ChannelMonitorEventSourceBusiness, Outcome: model.ChannelMonitorEventOutcomeSuccess,
+			OccurredAt: 100, IsStream: true, TextGeneration: true, ReliableInputTokens: &tokens, FirstTokenMs: &latency,
+			RequestDispatched: true, SchedulingEligible: true,
+		}}}
+		events := channelSmartScheduleRedisWindowEvents(window, route.ChannelId, route.Model, 50, 0, 0, 0)
+		require.Len(t, events, 1)
+		require.NotNil(t, events[0].ReliableInputTokens)
+		assert.Equal(t, tokens, *events[0].ReliableInputTokens)
+		view := channelSmartScheduleRealtimeRouteMetricViewFromEvents(route, policy, 50, 100, events,
+			service.ChannelMonitorRedisRouteHealthSnapshot{})
+		require.NotNil(t, view.performance)
+		require.NotNil(t, view.performance.AverageFirstTokenMs)
+		assert.Equal(t, latency, *view.performance.AverageFirstTokenMs, "performance display remains raw")
+		views[channelSmartScheduleRouteKey{channelId: route.ChannelId, group: route.Group, model: route.Model}] = view
+	}
+	responses := channelSmartScheduleRouteResponses(routes)
+	require.NoError(t, channelSmartScheduleApplyCurrentWindowScores(responses, routes,
+		map[string]channelSmartSchedulePolicy{"vip": policy}, 100, 50, views))
+	for _, response := range responses {
+		details := response.CurrentWindowScoreDetails
+		require.NotNil(t, details)
+		require.NotNil(t, details.Inputs.FirstTokenMs.Value)
+		assert.InDelta(t, 4000.0, *details.Inputs.FirstTokenMs.Value, 1e-9)
+		assert.True(t, details.Inputs.FirstTokenMs.ContextAdjusted)
+		assert.Equal(t, channelSmartScheduleHealthHealthy, details.Health.State)
+		require.NotNil(t, details.Stability.RawScore)
+		assert.Equal(t, 1.0, *details.Stability.RawScore, "long input must not incur jitter penalty")
+	}
+	require.NotNil(t, responses[0].CurrentWindowScore)
+	require.NotNil(t, responses[1].CurrentWindowScore)
+	assert.Equal(t, *responses[0].CurrentWindowScore, *responses[1].CurrentWindowScore)
+}
+
+func TestChannelSmartScheduleContextDoesNotRelaxNonTextRequests(t *testing.T) {
+	config := defaultChannelSmartScheduleFirstTokenContext()
+	for _, tc := range []struct {
+		tokens int64
+		want   float64
+	}{
+		{20000, 0}, {25000, 250}, {30000, 500}, {100000, 4000}, {1000000, 30000},
+	} {
+		assert.InDelta(t, tc.want, config.allowanceMs(tc.tokens), 1e-9)
+	}
+	for _, stream := range []bool{true, false} {
+		event := model.ChannelMonitorEvent{Source: model.ChannelMonitorEventSourceBusiness,
+			Outcome: model.ChannelMonitorEventOutcomeSuccess, IsStream: stream,
+			ReliableInputTokens: common.GetPointer(int64(1000000)), FirstTokenMs: common.GetPointer(10000.0)}
+		metric := channelSmartScheduleRealtimeAdaptiveMetricFromEvents([]model.ChannelMonitorEvent{event}, 5, 10, config)
+		assert.False(t, metric.ContextAdjusted)
+		assert.EqualValues(t, 1, metric.FirstTokenCount)
+		assert.InDelta(t, 10000, metric.FirstTokenTotalMs, 1e-9)
+		assert.EqualValues(t, 1, metric.SlowRequestCount)
+		assert.InDelta(t, 1, metric.LatencyPressure, 1e-9)
+	}
 }

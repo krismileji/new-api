@@ -447,8 +447,36 @@ const CHANNEL_MONITOR_SMART_SCHEDULE_SETTING_HELP = {
     scheduleRelation: NEXT_OBSERVATION,
     constraints: '必须大于错误告警阈值，硬保护仍按独立失败规则执行',
   }),
+  firstTokenContext: smartScheduleSettingHelp({
+    meaning:
+      '仅对文本生成请求按完整输入长度扣除合理宽限后计算首字告警、评分及抖动惩罚，原始性能耗时仍保留。',
+    unit: '开关',
+    range: '开启或关闭',
+    defaultValue: '开启',
+    constraints:
+      '同组同模型共用规则；业务请求须为流式且具有可靠输入 Token 数，未知样本不作为首字健康证据',
+  }),
+  firstTokenContextBaseTokens: smartScheduleSettingHelp({
+    meaning: '输入长度超过此值的部分才增加首字宽限，1K = 1000 Token。',
+    unit: 'Token',
+    range: '0–10000000 的整数',
+    defaultValue: '20000',
+  }),
+  firstTokenContextSecondsPer10KTokens: smartScheduleSettingHelp({
+    meaning: '超过基准后，每增加一万输入 Token 可扣除的首字时间。',
+    unit: '秒 / 10K Token',
+    range: '0–60',
+    defaultValue: '0.5',
+  }),
+  firstTokenContextMaxExtraSeconds: smartScheduleSettingHelp({
+    meaning: '单个请求最多可扣除的首字时间，防止超长上下文掩盖卡顿。',
+    unit: '秒',
+    range: '0–300',
+    defaultValue: '30',
+  }),
   adaptiveSamplingFirstTokenWarningSeconds: smartScheduleSettingHelp({
-    meaning: '设定主渠道成功请求首字进入延迟压力计算的告警阈值。',
+    meaning:
+      '设定首字告警的基础阈值；启用上下文校正时，本次请求阈值再加上输入长度宽限。',
     unit: '秒',
     range: '0–60',
     defaultValue: '5',
@@ -456,7 +484,8 @@ const CHANNEL_MONITOR_SMART_SCHEDULE_SETTING_HELP = {
     constraints: '必须小于首字高风险阈值，不等同于上游响应超时',
   }),
   adaptiveSamplingFirstTokenCriticalSeconds: smartScheduleSettingHelp({
-    meaning: '设定主渠道成功请求首字达到高风险的阈值。',
+    meaning:
+      '设定首字高风险的基础阈值；启用上下文校正时，本次请求阈值再加上输入长度宽限。',
     unit: '秒',
     range: '0–60',
     defaultValue: '10',
@@ -481,7 +510,8 @@ const CHANNEL_MONITOR_SMART_SCHEDULE_SETTING_HELP = {
     constraints: '业务请求、手动测试和定时探测共用该上限，4xx 不计入',
   }),
   adaptiveSamplingFirstTokenWarningRequestPercent: smartScheduleSettingHelp({
-    meaning: '设定窗口内有效请求中，成功且首字达到告警秒数的请求占比阈值。',
+    meaning:
+      '设定首字超标占比阈值；启用上下文校正时，以具有可靠输入长度的有效首字样本为分母。',
     unit: '%',
     range: '>0–100',
     defaultValue: '10',

@@ -22,8 +22,9 @@ type ChannelSmartScheduleEconomicsDetails struct {
 }
 
 type ChannelSmartScheduleScoreInput struct {
-	Value       *float64 `json:"value"`
-	SampleCount int64    `json:"sample_count"`
+	ContextAdjusted bool     `json:"context_adjusted,omitempty"`
+	Value           *float64 `json:"value"`
+	SampleCount     int64    `json:"sample_count"`
 }
 
 type ChannelSmartScheduleScoreInputs struct {

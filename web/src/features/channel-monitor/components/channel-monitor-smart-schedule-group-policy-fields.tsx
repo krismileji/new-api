@@ -193,6 +193,9 @@ function GroupPolicyMetricFields(props: {
 }
 
 type AdaptiveSamplingFieldName =
+  | 'firstTokenContext.baseTokens'
+  | 'firstTokenContext.secondsPer10KTokens'
+  | 'firstTokenContext.maxExtraSeconds'
   | 'adaptiveSamplingBasePercent'
   | 'adaptiveSamplingMaxPercent'
   | 'adaptiveSamplingErrorWarningPercent'
@@ -207,6 +210,9 @@ type AdaptiveSamplingFieldName =
   | 'adaptiveSamplingMinComparableChannels'
 
 type AdaptiveSamplingHelpKey =
+  | 'firstTokenContextBaseTokens'
+  | 'firstTokenContextSecondsPer10KTokens'
+  | 'firstTokenContextMaxExtraSeconds'
   | 'adaptiveSamplingBasePercent'
   | 'adaptiveSamplingMaxPercent'
   | 'adaptiveSamplingErrorWarningPercent'
@@ -1405,6 +1411,71 @@ export function ChannelMonitorSmartScheduleGroupPolicyFields(
       </FieldSet>
 
       <FieldSet className='min-w-0 rounded-lg border p-4'>
+        <FieldLegend className='sr-only'>首字上下文校正</FieldLegend>
+        <FormField
+          control={props.form.control}
+          name='firstTokenContext.enabled'
+          render={({ field }) => (
+            <FormItem className='flex items-center justify-between gap-4'>
+              <div className='flex flex-col gap-1'>
+                <ChannelMonitorSettingLabel
+                  label='首字上下文校正'
+                  helpKey='firstTokenContext'
+                />
+                <FormDescription>
+                  仅对文本生成请求按输入长度扣除合理宽限后计算首字告警、调度评分和抖动；原始首字耗时继续展示
+                </FormDescription>
+              </div>
+              <FormControl>
+                <Switch
+                  checked={field.value ?? true}
+                  onCheckedChange={field.onChange}
+                  aria-label='首字上下文校正'
+                />
+              </FormControl>
+            </FormItem>
+          )}
+        />
+        <div className='grid items-start gap-4 sm:grid-cols-3'>
+          <AdaptiveSamplingNumberField
+            form={props.form}
+            name='firstTokenContext.baseTokens'
+            label='上下文基准长度'
+            min={0}
+            max={10_000_000}
+            step={1}
+            unit='Token'
+            helpKey='firstTokenContextBaseTokens'
+          />
+          <AdaptiveSamplingNumberField
+            form={props.form}
+            name='firstTokenContext.secondsPer10KTokens'
+            label='每万 Token 首字宽限'
+            min={0}
+            max={60}
+            step={0.01}
+            unit='秒 / 10K Token'
+            helpKey='firstTokenContextSecondsPer10KTokens'
+          />
+          <AdaptiveSamplingNumberField
+            form={props.form}
+            name='firstTokenContext.maxExtraSeconds'
+            label='首字最大宽限'
+            min={0}
+            max={300}
+            step={0.1}
+            unit='秒'
+            helpKey='firstTokenContextMaxExtraSeconds'
+          />
+        </div>
+        <FieldDescription>
+          校正首字 = max(原始首字 − min(max(输入 Token − 基准, 0) / 10000 × 每万
+          Token 宽限, 最大宽限),
+          0)。有业务请求时不混入探测样本；输入长度未知的业务请求不参与首字评分或确认恢复。
+        </FieldDescription>
+      </FieldSet>
+
+      <FieldSet className='min-w-0 rounded-lg border p-4'>
         <FieldLegend className='sr-only'>成功延迟抖动</FieldLegend>
         <FormField
           control={props.form.control}
@@ -1500,7 +1571,7 @@ export function ChannelMonitorSmartScheduleGroupPolicyFields(
                     </InputGroup>
                   </FormControl>
                   <FormDescription>
-                    首字时间达到该值即记为慢成功
+                    首字时间达到该值即记为慢成功；启用上下文校正时使用校正首字
                   </FormDescription>
                   <FormMessage />
                 </FormItem>
@@ -1629,7 +1700,7 @@ export function ChannelMonitorSmartScheduleGroupPolicyFields(
                 step={0.1}
                 unit='%'
                 helpKey='adaptiveSamplingFirstTokenWarningRequestPercent'
-                description='窗口内有效请求中，成功且首字达到告警秒数的请求占比阈值'
+                description='启用校正时按首字有效样本计算超标占比，未知输入长度不稀释告警'
               />
               <AdaptiveSamplingNumberField
                 form={props.form}

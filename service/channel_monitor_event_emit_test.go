@@ -11,6 +11,8 @@ import (
 
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
 
 	"github.com/gin-gonic/gin"
@@ -84,6 +86,8 @@ func TestEmitChannelMonitorSuccessEventUsesAttemptPerformanceTiming(t *testing.T
 	}
 	info := &relaycommon.RelayInfo{
 		OriginModelName:   "model-c",
+		RelayMode:         relayconstant.RelayModeChatCompletions,
+		Request:           &dto.GeneralOpenAIRequest{},
 		StartTime:         completedAt.Add(-10 * time.Second),
 		FirstResponseTime: firstResponseAt,
 		IsStream:          true,
@@ -108,6 +112,7 @@ func TestEmitChannelMonitorSuccessEventUsesAttemptPerformanceTiming(t *testing.T
 	require.NoError(t, err)
 	require.NotNil(t, event.FirstTokenMs)
 	assert.InDelta(t, 500, *event.FirstTokenMs, 1e-9)
+	assert.True(t, event.TextGeneration)
 	require.NotNil(t, event.TPS)
 	assert.InDelta(t, 50, *event.TPS, 1e-9)
 	require.NotNil(t, event.AttemptDurationMs)
@@ -184,4 +189,40 @@ func TestEmitChannelMonitorFailureEventExcludesBypassed429FromScheduling(t *test
 	item := <-writer.queue
 	assert.False(t, item.event.SchedulingEligible)
 	assert.False(t, item.event.RuntimeProtectionEligible)
+}
+
+func TestChannelMonitorTextGenerationExcludesNonTextAndUnknownRequests(t *testing.T) {
+	cases := []struct {
+		name    string
+		mode    int
+		request dto.Request
+		want    bool
+	}{
+		{"chat", relayconstant.RelayModeChatCompletions, &dto.GeneralOpenAIRequest{}, true},
+		{"completion", relayconstant.RelayModeCompletions, &dto.GeneralOpenAIRequest{}, true},
+		{"native messages", relayconstant.RelayModeUnknown, &dto.ClaudeRequest{}, true},
+		{"responses text", relayconstant.RelayModeResponses, &dto.OpenAIResponsesRequest{}, true},
+		{"gemini text", relayconstant.RelayModeGemini, &dto.GeminiChatRequest{}, true},
+		{"chat text modality", relayconstant.RelayModeChatCompletions, &dto.GeneralOpenAIRequest{Modalities: []byte(`["text"]`)}, true},
+		{"chat audio", relayconstant.RelayModeChatCompletions, &dto.GeneralOpenAIRequest{Modalities: []byte(`["text","audio"]`)}, false},
+		{"chat image", relayconstant.RelayModeChatCompletions, &dto.GeneralOpenAIRequest{Modalities: []byte(`["image"]`)}, false},
+		{"malformed modalities", relayconstant.RelayModeChatCompletions, &dto.GeneralOpenAIRequest{Modalities: []byte(`{}`)}, false},
+		{"responses image tool", relayconstant.RelayModeResponses, &dto.OpenAIResponsesRequest{Tools: []byte(`[{"type":"image_generation"}]`)}, false},
+		{"responses function tool", relayconstant.RelayModeResponses, &dto.OpenAIResponsesRequest{Tools: []byte(`[{"type":"function","name":"lookup"}]`)}, true},
+		{"malformed tools", relayconstant.RelayModeResponses, &dto.OpenAIResponsesRequest{Tools: []byte(`{}`)}, false},
+		{"gemini image", relayconstant.RelayModeGemini, &dto.GeminiChatRequest{GenerationConfig: dto.GeminiChatGenerationConfig{ResponseModalities: []string{"TEXT", "IMAGE"}}}, false},
+		{"gemini audio", relayconstant.RelayModeGemini, &dto.GeminiChatRequest{GenerationConfig: dto.GeminiChatGenerationConfig{ResponseModalities: []string{"AUDIO"}}}, false},
+		{"image route", relayconstant.RelayModeImagesGenerations, &dto.GeneralOpenAIRequest{}, false},
+		{"audio route", relayconstant.RelayModeAudioSpeech, &dto.GeneralOpenAIRequest{}, false},
+		{"video route", relayconstant.RelayModeVideoSubmit, nil, false},
+		{"embedding route", relayconstant.RelayModeEmbeddings, &dto.GeneralOpenAIRequest{}, false},
+		{"rerank route", relayconstant.RelayModeRerank, &dto.GeneralOpenAIRequest{}, false},
+		{"missing request", relayconstant.RelayModeChatCompletions, nil, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, channelMonitorTextGeneration(&relaycommon.RelayInfo{RelayMode: tc.mode, Request: tc.request}))
+		})
+	}
+	assert.False(t, channelMonitorTextGeneration(nil))
 }

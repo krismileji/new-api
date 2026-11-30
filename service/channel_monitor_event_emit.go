@@ -71,6 +71,7 @@ func EmitChannelMonitorSuccessEvent(
 			model.ChannelMonitorEventMaxNameLength,
 		)
 	}
+	event.TextGeneration = channelMonitorTextGeneration(relayInfo)
 	event.IsStream = relayInfo.IsStream
 	event.IsRetryAttempt = relayInfo.RetryIndex > 0
 	event.Routing = channelRoutingDecisionForAttempt(ctx, relayInfo.ChannelId)

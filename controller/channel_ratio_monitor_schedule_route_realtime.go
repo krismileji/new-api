@@ -262,6 +262,7 @@ func channelSmartScheduleRealtimeStabilityMetric(
 		events,
 		policy.AdaptiveSamplingFirstTokenWarningSeconds,
 		policy.AdaptiveSamplingFirstTokenCriticalSeconds,
+		policy.FirstTokenContext,
 	)
 	performance := &channelSmartSchedulePerformance{
 		SampleGroupCount:                     channelSmartScheduleRealtimeGroupCount(events),

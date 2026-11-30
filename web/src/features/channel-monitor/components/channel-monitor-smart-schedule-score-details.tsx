@@ -365,7 +365,7 @@ export function ChannelMonitorSmartScheduleScoreDetails(
             ) : null}
           </div>
           <p className='text-muted-foreground border-t px-3 py-2 text-xs'>
-            成本倍率和首字越低越好，TPS
+            成本倍率和评分首字越低越好，TPS
             越高越好；本轮只使用达到样本门槛的指标，并把它们的配置权重按比例重新分配到
             100%。
           </p>
@@ -472,8 +472,8 @@ export function ChannelMonitorSmartScheduleScoreDetails(
                 {details.health.sample_count}{' '}
                 次（业务请求、手动测试和定时探测）；错误率和首字告警请求占比按
                 OR 独立进入压力，风险比例仅用于解释两类请求的并集，
-                无首字数据的成功请求按健康处理。首字和 TPS
-                只有达到最少可比渠道数后才参与相对比较。
+                启用上下文校正后，文本生成请求的首字输入已扣除长度宽限，未知输入长度不计为首字健康；有业务请求时不混入探测。首字和
+                TPS 只有达到最少可比渠道数后才参与相对比较。
               </p>
             </div>
           ) : null}
@@ -494,7 +494,12 @@ export function ChannelMonitorSmartScheduleScoreDetails(
               <ScoreMetricRow
                 key={metric.key}
                 metricKey={metric.key}
-                label={metric.label}
+                label={
+                  metric.key === 'first_token_ms' &&
+                  details.inputs.first_token_ms.context_adjusted
+                    ? '校正首字'
+                    : metric.label
+                }
                 details={details}
               />
             ))}

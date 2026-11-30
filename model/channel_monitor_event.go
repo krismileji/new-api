@@ -90,6 +90,7 @@ type ChannelMonitorEvent struct {
 	GroupMonitorGeneration string                        `json:"group_monitor_generation,omitempty"`
 	GroupMonitorProbe      *ChannelGroupMonitorExecution `json:"group_monitor_probe,omitempty"`
 
+	TextGeneration            bool `json:"text_generation,omitempty"`
 	IsStream                  bool `json:"is_stream"`
 	IsRetryAttempt            bool `json:"is_retry_attempt"`
 	IsFinalAttempt            bool `json:"is_final_attempt"`

@@ -99,6 +99,10 @@ func TestChannelMonitorRedisRouteHealthWindowOrdersDeduplicatesAndTrims(t *testi
 	latest := newChannelMonitorRedisRouteHealthTestEvent("latest", 7, "model-a", now.Add(-10*time.Second).Unix(), 3)
 	middle := newChannelMonitorRedisRouteHealthTestEvent("middle", 7, "model-a", now.Add(-20*time.Second).Unix(), 2)
 	middle.RequestId = "request-raw-field"
+	middle.IsStream = true
+	middle.TextGeneration = true
+	inputTokens := int64(32000)
+	middle.ReliableInputTokens = &inputTokens
 	middle.OtherJson = `{"raw":"field"}`
 	require.NoError(t, projection.HandleChannelMonitorEvents(context.Background(), []model.ChannelMonitorEvent{latest, old, middle, middle}))
 
@@ -107,6 +111,10 @@ func TestChannelMonitorRedisRouteHealthWindowOrdersDeduplicatesAndTrims(t *testi
 	require.True(t, available)
 	require.Len(t, window.Samples, 2)
 	assert.Equal(t, []string{"middle", "latest"}, []string{window.Samples[0].EventID, window.Samples[1].EventID})
+	assert.True(t, window.Samples[0].IsStream)
+	assert.True(t, window.Samples[0].TextGeneration)
+	require.NotNil(t, window.Samples[0].ReliableInputTokens)
+	assert.Equal(t, int64(32000), *window.Samples[0].ReliableInputTokens)
 	assert.Equal(t, int64(2), window.Snapshot.EventCount)
 	assert.Equal(t, uint64(3), window.Snapshot.EventWatermark)
 	assert.Equal(t, now.Add(-20*time.Second).Unix(), window.Snapshot.WindowStart)

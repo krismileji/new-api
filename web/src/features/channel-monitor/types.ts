@@ -727,6 +727,12 @@ export type ChannelMonitorSmartScheduleScoring = {
 }
 
 export type ChannelMonitorSmartScheduleGroupPolicy = {
+  first_token_context?: {
+    enabled: boolean
+    base_tokens: number
+    seconds_per_10k_tokens: number
+    max_extra_seconds: number
+  }
   group: string
   strategy: ChannelMonitorSmartScheduleStrategy
   stability_enabled: boolean
@@ -888,6 +894,7 @@ export type ChannelMonitorSmartScheduleSamplingOrder =
   | 'ratio'
 
 export type ChannelMonitorSmartScheduleScoreMetricInput = {
+  context_adjusted?: boolean
   value: number | null
   sample_count: number
 }

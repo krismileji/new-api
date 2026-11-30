@@ -636,6 +636,14 @@ const smartSchedulePolicyShape = {
     smartScheduleAdaptiveSamplingPercentSchema(0, 100, '错误告警阈值'),
   adaptiveSamplingErrorCriticalPercent:
     smartScheduleAdaptiveSamplingPercentSchema(0, 100, '错误高风险阈值'),
+  firstTokenContext: z
+    .object({
+      enabled: z.boolean(),
+      baseTokens: z.coerce.number().int().min(0).max(10_000_000),
+      secondsPer10KTokens: z.coerce.number().min(0).max(60),
+      maxExtraSeconds: z.coerce.number().min(0).max(300),
+    })
+    .optional(),
   adaptiveSamplingFirstTokenWarningSeconds:
     smartScheduleAdaptiveSamplingSecondsSchema('首字告警阈值'),
   adaptiveSamplingFirstTokenCriticalSeconds:

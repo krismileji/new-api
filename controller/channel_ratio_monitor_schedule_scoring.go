@@ -193,8 +193,13 @@ func channelSmartScheduleEvaluateHealth(
 	healthyRequestCount := min(max(metric.HealthyRequestCount, int64(0)), metric.RequestCount)
 	update.ErrorRequestPercent = float64(failureRequestCount) / float64(metric.RequestCount) * 100
 	update.RiskRequestPercent = float64(riskRequestCount) / float64(metric.RequestCount) * 100
-	update.FirstTokenWarningRequestPercent = float64(slowFirstTokenRequestCount) /
-		float64(metric.RequestCount) * 100
+	latencyDenominator := metric.RequestCount
+	if metric.ContextAdjusted {
+		latencyDenominator = metric.FirstTokenCount
+	}
+	if latencyDenominator > 0 {
+		update.FirstTokenWarningRequestPercent = float64(slowFirstTokenRequestCount) / float64(latencyDenominator) * 100
+	}
 	update.HealthyRequestPercent = float64(healthyRequestCount) / float64(metric.RequestCount) * 100
 	if metric.RequestCount >= int64(policy.MinSamples) {
 		update.ErrorPressure = channelSmartScheduleLinearPressure(
@@ -203,13 +208,20 @@ func channelSmartScheduleEvaluateHealth(
 			policy.AdaptiveSamplingErrorCriticalPercent,
 		)
 	}
-	if metric.FirstTokenCount > 0 && metric.RequestCount >= int64(policy.MinSamples) {
+	latencyEvidence := metric.FirstTokenCount > 0 && metric.RequestCount >= int64(policy.MinSamples)
+	if metric.ContextAdjusted {
+		latencyEvidence = metric.FirstTokenCount >= int64(policy.MinSamples)
+	}
+	if latencyEvidence {
 		update.LatencyPressure = min(
-			max(metric.LatencyPressure/float64(metric.RequestCount), 0),
+			max(metric.LatencyPressure/float64(latencyDenominator), 0),
 			1,
 		)
 	}
 	update.Evidence = metric.RequestCount >= int64(policy.MinSamples)
+	if metric.ContextAdjusted && !latencyEvidence && update.ErrorPressure <= channelMonitorRatioEpsilon {
+		update.Evidence = false
+	}
 	if !update.Evidence {
 		update.State = channelSmartScheduleHealthUnknown
 		return update
@@ -231,7 +243,7 @@ func channelSmartScheduleEvaluateHealth(
 		previousState = channelSmartScheduleHealthHealthy
 	}
 	errorEntry := update.ErrorPressure > channelMonitorRatioEpsilon
-	firstTokenEntry := slowFirstTokenRequestCount > 0 &&
+	firstTokenEntry := latencyEvidence && slowFirstTokenRequestCount > 0 &&
 		update.FirstTokenWarningRequestPercent >= policy.AdaptiveSamplingFirstTokenWarningRequestPercent
 	if errorEntry || firstTokenEntry {
 		if update.State == channelSmartScheduleHealthHealthy {

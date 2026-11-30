@@ -297,6 +297,11 @@ func projectChannelSmartScheduleMetricEventForTest(
 		event.StatusCode = &statusCode
 	}
 	if firstTokenMs != nil {
+		// This fixture represents measured short streaming business requests.
+		event.IsStream = true
+		event.TextGeneration = true
+		inputTokens := int64(4000)
+		event.ReliableInputTokens = &inputTokens
 		value := *firstTokenMs
 		event.FirstTokenMs = &value
 	}

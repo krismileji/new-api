@@ -977,3 +977,25 @@ describe('channel monitor settings dialog', () => {
     assert.equal(markup.includes('name="jitterSlowThresholdSeconds"'), false)
   })
 })
+
+test('context correction controls expose enabled state and editable budget', async () => {
+  const user = userEvent.setup()
+  render(
+    <SmartScheduleGroupPolicyFieldsFixture
+      applyMode='priority_weight'
+      sampleMode='off'
+    />
+  )
+  const toggle = screen.getByRole('switch', { name: '首字上下文校正' })
+  expect(toggle).toBeChecked()
+  await user.click(toggle)
+  expect(toggle).not.toBeChecked()
+  const input = screen.getByRole('spinbutton', { name: '上下文基准长度' })
+  expect(input).toHaveValue(20000)
+  expect(
+    screen.getByRole('spinbutton', { name: '每万 Token 首字宽限' })
+  ).toHaveValue(0.5)
+  await user.clear(input)
+  await user.type(input, '16000')
+  expect(input).toHaveValue(16000)
+})

@@ -169,6 +169,7 @@ type channelSmartSchedulePerformance struct {
 }
 
 type channelSmartScheduleCandidate struct {
+	FirstTokenContextAdjusted             bool
 	ChannelId                             int
 	SampleGroupCount                      int
 	CurrentPriority                       int64

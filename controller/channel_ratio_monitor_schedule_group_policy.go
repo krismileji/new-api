@@ -44,6 +44,8 @@ const (
 )
 
 type channelSmartScheduleGroupPolicy struct {
+	FirstTokenContext *channelSmartScheduleFirstTokenContext `json:"first_token_context,omitempty"`
+
 	Group                                           string                       `json:"group"`
 	Strategy                                        *string                      `json:"strategy,omitempty"`
 	StabilityEnabled                                *bool                        `json:"stability_enabled,omitempty"`
@@ -196,6 +198,7 @@ func channelSmartScheduleMinutesFromSeconds(seconds int) int {
 }
 
 type channelSmartSchedulePolicy struct {
+	FirstTokenContext                               *channelSmartScheduleFirstTokenContext
 	Strategy                                        string
 	StabilityEnabled                                bool
 	ImmediateEjectionEnabled                        bool
@@ -283,6 +286,12 @@ func normalizeChannelSmartScheduleGroupPolicies(policies []channelSmartScheduleG
 			return nil, errors.New("同一分组不能配置多个调度策略")
 		}
 		seenGroups[policy.Group] = struct{}{}
+		if policy.FirstTokenContext == nil {
+			policy.FirstTokenContext = defaultChannelSmartScheduleFirstTokenContext()
+		}
+		if err := policy.FirstTokenContext.validate(); err != nil {
+			return nil, err
+		}
 		if policy.ImmediateEjectionEnabled == nil {
 			policy.ImmediateEjectionEnabled = common.GetPointer(true)
 		}
@@ -656,7 +665,12 @@ func (configured channelSmartScheduleGroupPolicy) policy() channelSmartScheduleP
 		(configured.AdaptiveSamplingWindowMinutes == nil && configured.AdaptiveSamplingWindowSeconds != nil) {
 		adaptiveSamplingWindowSeconds = *configured.AdaptiveSamplingWindowSeconds
 	}
+	firstTokenContext := configured.FirstTokenContext
+	if firstTokenContext == nil {
+		firstTokenContext = defaultChannelSmartScheduleFirstTokenContext()
+	}
 	return channelSmartSchedulePolicy{
+		FirstTokenContext:                               firstTokenContext,
 		Strategy:                                        *configured.Strategy,
 		StabilityEnabled:                                *configured.StabilityEnabled,
 		ImmediateEjectionEnabled:                        immediateEjectionEnabled,

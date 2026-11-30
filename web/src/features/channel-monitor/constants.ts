@@ -41,6 +41,12 @@ export const DEFAULT_CHANNEL_MONITOR_SMART_SCHEDULE_SCORING: ChannelMonitorSmart
   }
 
 export const DEFAULT_CHANNEL_MONITOR_SMART_SCHEDULE_POLICY_CONTROLS = {
+  firstTokenContext: {
+    enabled: true,
+    baseTokens: 20000,
+    secondsPer10KTokens: 0.5,
+    maxExtraSeconds: 30,
+  },
   immediateEjectionEnabled: true,
   stabilityWindowMinutes: 5,
   jitterTolerancePercent: 5,
