@@ -937,6 +937,31 @@ func TestChannelMonitorRetryExcludeKeywordsSettings(t *testing.T) {
 			assert.Equal(t, strings.Contains(tc.want, "/v1/alpha/search"), service.ShouldExcludeErrorFromRetry("status_code=500, channel does not support /v1/alpha/search"))
 		})
 	}
+	for _, tc := range []struct {
+		raw     string
+		invalid bool
+	}{
+		{raw: " unsupported request\r\n不支持此参数 "},
+		{raw: strings.Repeat("failure\n", 33), invalid: true},
+		{raw: strings.Repeat("字", 129), invalid: true},
+		{raw: ""},
+	} {
+		ctx, recorder := newChannelMonitorControllerContext(t, http.MethodPut, "/api/channel_monitor/settings", map[string]any{"retry_include_keywords": tc.raw})
+		UpdateChannelMonitorSettings(ctx)
+		if tc.invalid {
+			require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+			continue
+		}
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		var response channelMonitorSettingsAPIResponse
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+		require.True(t, response.Success, response.Message)
+		assert.Equal(t, strings.TrimSpace(tc.raw), response.Data.RetryIncludeKeywords)
+		loaded, err := loadChannelMonitorSettings(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, strings.TrimSpace(tc.raw), loaded.RetryIncludeKeywords)
+		assert.Equal(t, tc.raw != "", service.ShouldIncludeErrorInRetry("UNSUPPORTED REQUEST"))
+	}
 }
 
 func TestRetryExcludedKeywordOverridesOnlyClientResponseStatus(t *testing.T) {
@@ -6390,4 +6415,59 @@ func TestRunChannelRatioMonitorTaskEmailsGroupUpdateFailure(t *testing.T) {
 	assert.Contains(t, subject, "1 项更新失败")
 	assert.Contains(t, content, "分组倍率更新失败")
 	assert.Contains(t, content, "失败原因")
+}
+
+func TestRetryIncludeKeywordsOverridesStatusButPreservesRetryGuards(t *testing.T) {
+	for _, tc := range []struct {
+		name, keywords, exclude, message string
+		status, retries                  int
+		skip, specific, want             bool
+	}{
+		{name: "400 case insensitive", keywords: "unsupported request", message: "UNSUPPORTED REQUEST: parameter", status: 400, retries: 1, want: true},
+		{name: "multiline Chinese", keywords: "other\r\n不支持此参数", message: "上游不支持此参数", status: 400, retries: 1, want: true},
+		{name: "408 override", keywords: "unsupported", message: "unsupported", status: 408, retries: 1, want: true},
+		{name: "504 override", keywords: "unsupported", message: "unsupported", status: 504, retries: 1, want: true},
+		{name: "unmatched", keywords: "unsupported", message: "invalid input", status: 400, retries: 1},
+		{name: "disabled", message: "unsupported", status: 400, retries: 1},
+		{name: "invalid stored setting", keywords: strings.Repeat("unsupported\n", 33), message: "unsupported", status: 400, retries: 1},
+		{name: "budget exhausted", keywords: "unsupported", message: "unsupported", status: 400},
+		{name: "exclusion wins", keywords: "unsupported", exclude: "unsupported", message: "unsupported", status: 400, retries: 1},
+		{name: "skip retry wins", keywords: "unsupported", message: "unsupported", status: 400, retries: 1, skip: true},
+		{name: "specific channel", keywords: "unsupported", message: "unsupported", status: 400, retries: 1, specific: true},
+		{name: "successful status", keywords: "unsupported", message: "unsupported", status: 200, retries: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			useChannelMonitorOptionMap(t, map[string]string{
+				service.RetryIncludeKeywordsOptionKey: tc.keywords,
+				service.RetryExcludeKeywordsOptionKey: tc.exclude,
+			})
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			if tc.specific {
+				ctx.Set("specific_channel_id", "1")
+			}
+			apiErr := types.NewOpenAIError(errors.New(tc.message), types.ErrorCodeBadResponseStatusCode, tc.status)
+			if tc.skip {
+				apiErr = types.NewErrorWithStatusCode(errors.New(tc.message), types.ErrorCodeBadResponseStatusCode, tc.status, types.ErrOptionWithSkipRetry())
+			}
+			assert.Equal(t, tc.want, shouldRetry(ctx, apiErr, tc.retries))
+			assert.False(t, isFastFailureSameChannelRetryable(ctx, apiErr))
+			taskErr := &taskdto.TaskError{StatusCode: tc.status, Error: apiErr}
+			assert.Equal(t, tc.want, shouldRetryTaskRelay(ctx, 1, taskErr, tc.retries))
+			if !tc.specific {
+				assert.Equal(t, tc.want, service.ShouldRetryRelayError(ctx, apiErr, tc.retries))
+			}
+			if tc.want {
+				assert.Equal(t, service.RetryIncludeKeywordsReason, service.DecideRelayRetry(ctx, apiErr, tc.retries).Reason)
+				assert.Equal(t, service.RetryIncludeKeywordsReason, decideTaskRetry(ctx, taskErr, tc.retries).Reason)
+				bodyErr := types.NewOpenAIError(errors.New(tc.message), types.ErrorCodeBadResponseBody, tc.status)
+				assert.False(t, shouldRetry(ctx, bodyErr, tc.retries))
+				assert.False(t, service.ShouldRetryRelayError(ctx, bodyErr, tc.retries))
+				assert.False(t, shouldRetryTaskRelay(ctx, 1, &taskdto.TaskError{StatusCode: tc.status, Error: bodyErr}, tc.retries))
+				taskErr.LocalError = true
+				assert.False(t, shouldRetryTaskRelay(ctx, 1, taskErr, tc.retries))
+				taskErr.LocalError, taskErr.NoRetry = false, true
+				assert.False(t, shouldRetryTaskRelay(ctx, 1, taskErr, tc.retries))
+			}
+		})
+	}
 }

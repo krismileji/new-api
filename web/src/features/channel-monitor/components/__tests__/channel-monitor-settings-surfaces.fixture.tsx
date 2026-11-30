@@ -116,6 +116,7 @@ const settings = {
   email_notification_types: DEFAULT_CHANNEL_MONITOR_EMAIL_NOTIFICATION_TYPES,
   error_message_keywords: '',
   retry_exclude_keywords: '/v1/alpha/search => 400',
+  retry_include_keywords: 'unsupported request',
   error_message_mapping: '',
   error_message_whitelist: '',
   probe_response_enabled: false,
@@ -324,6 +325,21 @@ const retryExcludeKeywordsInput = tabPanelFor(
   errorHandlingTab
 )?.querySelector<HTMLTextAreaElement>('textarea[name="retryExcludeKeywords"]')
 assert.ok(retryExcludeKeywordsInput)
+const retryIncludeKeywordsInput = tabPanelFor(
+  errorHandlingTab
+)?.querySelector<HTMLTextAreaElement>('textarea[name="retryIncludeKeywords"]')
+assert.ok(retryIncludeKeywordsInput)
+assert.equal(retryIncludeKeywordsInput.value, 'unsupported request')
+assert.equal(
+  generalDialog.querySelector(`label[for="${retryIncludeKeywordsInput.id}"]`)
+    ?.textContent,
+  '重试关键字'
+)
+await act(async () => {
+  fireEvent.change(retryIncludeKeywordsInput, {
+    target: { value: 'unsupported request\n不支持此参数' },
+  })
+})
 assert.equal(retryExcludeKeywordsInput.value, '/v1/alpha/search => 400')
 assert.ok(retryExcludeKeywordsInput.id)
 assert.equal(
@@ -338,6 +354,7 @@ await act(async () => {
 })
 const generalAdapterBefore = api.defaults.adapter
 let savedRetryExcludeKeywords: string | undefined
+let savedRetryIncludeKeywords: string | undefined
 let finishGeneralSave: (() => void) | undefined
 let generalSaveStarted: (() => void) | undefined
 const generalSaveReady = new Promise<void>((resolve) => {
@@ -350,13 +367,20 @@ api.defaults.adapter = async (config) => {
   savedRetryExcludeKeywords = JSON.parse(
     config.data as string
   ).retry_exclude_keywords
+  savedRetryIncludeKeywords = JSON.parse(
+    config.data as string
+  ).retry_include_keywords
   generalSaveStarted?.()
   await generalSaveFinished
   return {
     config,
     data: {
       success: true,
-      data: { ...settings, retry_exclude_keywords: savedRetryExcludeKeywords },
+      data: {
+        ...settings,
+        retry_exclude_keywords: savedRetryExcludeKeywords,
+        retry_include_keywords: savedRetryIncludeKeywords,
+      },
     },
     headers: {},
     status: 200,
@@ -374,6 +398,7 @@ try {
     await generalSaveReady
   })
   retryExcludeKeywordsDisabledWhileSaving = retryExcludeKeywordsInput.disabled
+  assert.equal(retryIncludeKeywordsInput.disabled, true)
   await act(async () => {
     finishGeneralSave?.()
   })
@@ -381,6 +406,7 @@ try {
   finishGeneralSave?.()
   api.defaults.adapter = generalAdapterBefore
 }
+assert.equal(savedRetryIncludeKeywords, 'unsupported request\n不支持此参数')
 const retryExcludeKeywordsLoadedAndSaved =
   savedRetryExcludeKeywords === '/v1/alpha/search => 400\nunsupported endpoint'
 const retentionTabWrapsText = retentionTab.classList.contains('text-wrap')

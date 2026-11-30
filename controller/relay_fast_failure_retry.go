@@ -151,6 +151,9 @@ func isFastFailureSameChannelRetryable(c *gin.Context, err *types.NewAPIError) b
 		// same channel only delays the ordinary retry that can select another one.
 		return false
 	}
+	if service.ShouldIncludeErrorInRetry(err.ErrorWithStatusCode()) {
+		return false
+	}
 	if _, specificChannel := c.Get("specific_channel_id"); specificChannel {
 		return false
 	}

@@ -826,6 +826,7 @@ export type ChannelMonitorSettings = {
   error_message_whitelist: string
   error_message_keywords: string
   retry_exclude_keywords?: string
+  retry_include_keywords?: string
   probe_response_enabled: boolean
   probe_response_allowed_ips?: string
   probe_response_match_input?: string

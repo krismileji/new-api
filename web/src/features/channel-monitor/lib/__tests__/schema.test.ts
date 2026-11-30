@@ -666,6 +666,8 @@ describe('channel monitor settings schema', () => {
         ),
       },
       { errorMessageKeywords: 'x'.repeat(129) },
+      { retryIncludeKeywords: Array(33).fill('error').join('\n') },
+      { retryIncludeKeywords: '字'.repeat(129) },
       { retryExcludeKeywords: Array(33).fill('failure').join('\n') },
       { retryExcludeKeywords: '字'.repeat(129) },
       { retryExcludeKeywords: 'failure => 200' },
@@ -680,6 +682,13 @@ describe('channel monitor settings schema', () => {
     assert.equal(schema.parse(baseSettings).syncFailureAlertThreshold, 3)
     assert.equal(schema.parse(baseSettings).roundTimeoutMinutes, 3)
     assert.equal(schema.parse(baseSettings).retryExcludeKeywords, '')
+    expect(schema.parse(baseSettings).retryIncludeKeywords).toBe('')
+    expect(
+      schema.parse({
+        ...baseSettings,
+        retryIncludeKeywords: ' unsupported\r\n不支持 ',
+      }).retryIncludeKeywords
+    ).toBe('unsupported\r\n不支持')
     assert.equal(
       schema.parse({
         ...baseSettings,

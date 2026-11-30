@@ -64,6 +64,7 @@ const (
 	channelMonitorErrorMessageWhitelistOption                  = service.ErrorMessageWhitelistOptionKey
 	channelMonitorErrorMessageKeywordsOption                   = service.ErrorMessageKeywordsOptionKey
 	channelMonitorRetryExcludeKeywordsOption                   = service.RetryExcludeKeywordsOptionKey
+	channelMonitorRetryIncludeKeywordsOption                   = service.RetryIncludeKeywordsOptionKey
 	channelMonitorProbeResponseOption                          = channelprobe.OptionKey
 	channelMonitorProbeResponseAllowedIPsOption                = channelprobe.AllowedIPsOptionKey
 	channelMonitorProbeResponseMatchInputOption                = channelprobe.MatchInputOptionKey
@@ -245,6 +246,7 @@ type channelMonitorSettings struct {
 	ErrorMessageWhitelist                 string                     `json:"error_message_whitelist"`
 	ErrorMessageKeywords                  string                     `json:"error_message_keywords"`
 	RetryExcludeKeywords                  string                     `json:"retry_exclude_keywords"`
+	RetryIncludeKeywords                  string                     `json:"retry_include_keywords"`
 	ProbeResponseEnabled                  bool                       `json:"probe_response_enabled"`
 	ProbeResponseAllowedIPs               string                     `json:"probe_response_allowed_ips"`
 	ProbeResponseMatchInput               string                     `json:"probe_response_match_input"`
@@ -317,6 +319,7 @@ type channelMonitorSettingsUpdateRequest struct {
 	ErrorMessageWhitelist                 *string                     `json:"error_message_whitelist"`
 	ErrorMessageKeywords                  *string                     `json:"error_message_keywords"`
 	RetryExcludeKeywords                  *string                     `json:"retry_exclude_keywords"`
+	RetryIncludeKeywords                  *string                     `json:"retry_include_keywords"`
 	ProbeResponseEnabled                  *bool                       `json:"probe_response_enabled"`
 	ProbeResponseAllowedIPs               *string                     `json:"probe_response_allowed_ips"`
 	ProbeResponseMatchInput               *string                     `json:"probe_response_match_input"`
@@ -402,6 +405,7 @@ func loadChannelMonitorSettings(ctx context.Context) (channelMonitorSettings, er
 		channelMonitorErrorMessageWhitelistOption,
 		channelMonitorErrorMessageKeywordsOption,
 		channelMonitorRetryExcludeKeywordsOption,
+		channelMonitorRetryIncludeKeywordsOption,
 		channelMonitorProbeResponseOption,
 		channelMonitorProbeResponseAllowedIPsOption,
 		channelMonitorProbeResponseMatchInputOption,
@@ -480,6 +484,7 @@ func channelMonitorSettingsFromOptions(options map[string]string) channelMonitor
 	rawErrorMessageWhitelist := options[channelMonitorErrorMessageWhitelistOption]
 	rawErrorMessageKeywords := options[channelMonitorErrorMessageKeywordsOption]
 	rawRetryExcludeKeywords := options[channelMonitorRetryExcludeKeywordsOption]
+	rawRetryIncludeKeywords := options[channelMonitorRetryIncludeKeywordsOption]
 	rawRelayResponseHeaderTimeout := options[common.RelayResponseHeaderTimeoutOptionKey]
 	rawSmartScheduleEnabled := options[channelMonitorSmartScheduleEnabledOption]
 	rawSmartScheduleGroupPolicies := options[channelMonitorSmartScheduleGroupPoliciesOption]
@@ -713,6 +718,7 @@ func channelMonitorSettingsFromOptions(options map[string]string) channelMonitor
 		ErrorMessageWhitelist:                 rawErrorMessageWhitelist,
 		ErrorMessageKeywords:                  rawErrorMessageKeywords,
 		RetryExcludeKeywords:                  rawRetryExcludeKeywords,
+		RetryIncludeKeywords:                  rawRetryIncludeKeywords,
 		ProbeResponseEnabled:                  probeResponseConfig.Enabled,
 		ProbeResponseAllowedIPs:               probeResponseConfig.AllowedIPs,
 		ProbeResponseMatchInput:               probeResponseConfig.MatchInput,
@@ -1055,6 +1061,7 @@ func UpdateChannelMonitorSettings(c *gin.Context) {
 		request.ErrorMessageWhitelist == nil &&
 		request.ErrorMessageKeywords == nil &&
 		request.RetryExcludeKeywords == nil &&
+		request.RetryIncludeKeywords == nil &&
 		request.ProbeResponseEnabled == nil &&
 		request.ProbeResponseAllowedIPs == nil &&
 		request.ProbeResponseMatchInput == nil &&
@@ -1141,6 +1148,15 @@ func UpdateChannelMonitorSettings(c *gin.Context) {
 		}
 		settings.RetryExcludeKeywords = keywords
 		values[channelMonitorRetryExcludeKeywordsOption] = keywords
+	}
+	if request.RetryIncludeKeywords != nil {
+		keywords := strings.TrimSpace(*request.RetryIncludeKeywords)
+		if err := service.ValidateRetryIncludeKeywords(keywords); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": err.Error()})
+			return
+		}
+		settings.RetryIncludeKeywords = keywords
+		values[channelMonitorRetryIncludeKeywordsOption] = keywords
 	}
 	if request.RoundTimeoutMinutes != nil {
 		if *request.RoundTimeoutMinutes < 1 || *request.RoundTimeoutMinutes > 1440 {
@@ -1844,6 +1860,7 @@ func UpdateChannelMonitorSettings(c *gin.Context) {
 		"error_message_whitelist_configured":         strings.TrimSpace(settings.ErrorMessageWhitelist) != "",
 		"error_message_keywords_configured":          strings.TrimSpace(settings.ErrorMessageKeywords) != "",
 		"retry_exclude_keywords_configured":          strings.TrimSpace(settings.RetryExcludeKeywords) != "",
+		"retry_include_keywords_configured":          strings.TrimSpace(settings.RetryIncludeKeywords) != "",
 		"probe_response_enabled":                     settings.ProbeResponseEnabled,
 		"probe_response_match_input":                 settings.ProbeResponseMatchInput,
 		"probe_response_text":                        settings.ProbeResponseText,

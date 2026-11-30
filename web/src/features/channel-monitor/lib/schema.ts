@@ -1386,6 +1386,28 @@ export function createChannelMonitorSettingsSchema() {
       errorMessageMapping: errorMessageMappingSchema,
       errorMessageWhitelist: errorMessageWhitelistSchema,
       errorMessageKeywords: errorMessageKeywordsSchema,
+      retryIncludeKeywords: z
+        .string()
+        .trim()
+        .default('')
+        .superRefine((value, context) => {
+          const keywords = value
+            .split('\n')
+            .map((line) => line.trim())
+            .filter(Boolean)
+          if (keywords.length > 32) {
+            context.addIssue({
+              code: 'custom',
+              message: '重试关键字最多支持 32 个',
+            })
+          }
+          if (keywords.some((keyword) => [...keyword].length > 128)) {
+            context.addIssue({
+              code: 'custom',
+              message: '重试关键字长度不能超过 128 个字符',
+            })
+          }
+        }),
       retryExcludeKeywords: retryExcludeKeywordsSchema,
       probeResponseEnabled: z.boolean(),
       probeResponseAllowedIPs: probeResponseAllowedIPsSchema,

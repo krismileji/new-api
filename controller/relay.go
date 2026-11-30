@@ -661,7 +661,7 @@ func shouldRetry(c *gin.Context, openaiErr *types.NewAPIError, retryTimes int) b
 	if operation_setting.IsAlwaysSkipRetryCode(openaiErr.GetErrorCode()) {
 		return false
 	}
-	return operation_setting.ShouldRetryByStatusCode(code)
+	return service.ShouldIncludeErrorInRetry(openaiErr.ErrorWithStatusCode()) || operation_setting.ShouldRetryByStatusCode(code)
 }
 
 func processChannelErrorWithRetry(c *gin.Context, channelError types.ChannelError, err *types.NewAPIError, isRetryAttempt bool) {
@@ -1260,7 +1260,7 @@ func executeTaskSubmissionWith(
 			retryModelName,
 			channel.Id,
 			attemptDuration,
-			!responseStarted && shouldRetryTaskRelay(c, channel.Id, taskErr, 1),
+			!responseStarted && !service.ShouldIncludeErrorInRetry(taskErrorForChannelLog(taskErr).ErrorWithStatusCode()) && shouldRetryTaskRelay(c, channel.Id, taskErr, 1),
 			!responseStarted && shouldRetryTaskRelay(c, channel.Id, taskErr, common.RetryTimes-retryParam.GetRetry()),
 		)
 		shouldRetry := retryDecision != relayRetryNone
@@ -1283,7 +1283,10 @@ func executeTaskSubmissionWith(
 		relayInfo.LastError = taskAPIError
 		decision := decideTaskRetry(c, taskErr, common.RetryTimes-retryParam.GetRetry())
 		if shouldRetry {
-			decision.Action, decision.Reason = "retry", "retry_status_matched"
+			decision.Action = "retry"
+			if decision.Reason != service.RetryIncludeKeywordsReason {
+				decision.Reason = "retry_status_matched"
+			}
 		} else if decision.Action == "retry" {
 			decision = service.PolicyDecision{Action: "stop", Reason: "non_retryable_error", Source: "system"}
 		}
@@ -1638,6 +1641,12 @@ func shouldRetryTaskRelay(c *gin.Context, channelId int, taskErr *taskdto.TaskEr
 	if service.ShouldExcludeErrorFromRetry(taskErrorForChannelLog(taskErr).ErrorWithStatusCode()) {
 		return false
 	}
+	if taskErr.StatusCode/100 != 2 &&
+		!operation_setting.IsAlwaysSkipRetryCode(types.ErrorCode(taskErr.Code)) &&
+		(apiErr == nil || !operation_setting.IsAlwaysSkipRetryCode(apiErr.GetErrorCode())) &&
+		service.ShouldIncludeErrorInRetry(taskErrorForChannelLog(taskErr).ErrorWithStatusCode()) {
+		return true
+	}
 	if taskErr.StatusCode == http.StatusTooManyRequests {
 		return true
 	}
@@ -1691,6 +1700,8 @@ func decideTaskRetry(c *gin.Context, taskErr *taskdto.TaskError, retryTimes int)
 		stop.Reason, stop.Source = "pinned_channel", "channel_constraint"
 	case service.ShouldExcludeErrorFromRetry(taskErrorForChannelLog(taskErr).ErrorWithStatusCode()):
 		stop.Reason, stop.Source = service.RetryExcludeKeywordsReason, "global"
+	case shouldRetryTaskRelay(c, 0, taskErr, retryTimes) && service.ShouldIncludeErrorInRetry(taskErrorForChannelLog(taskErr).ErrorWithStatusCode()):
+		return service.PolicyDecision{Action: "retry", Reason: service.RetryIncludeKeywordsReason, Source: "global"}
 	case taskErr.StatusCode == http.StatusTooManyRequests, taskErr.StatusCode == 307:
 		return retry
 	case taskErr.StatusCode/100 == 5:

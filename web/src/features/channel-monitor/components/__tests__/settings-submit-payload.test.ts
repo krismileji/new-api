@@ -106,6 +106,7 @@ const formValues = {
   errorMessageMapping: '{"429":"请求过于频繁，请稍后再试"}',
   errorMessageWhitelist: 'provider_specific_error\n503',
   errorMessageKeywords: 'secret\nupstream',
+  retryIncludeKeywords: 'unsupported request',
   retryExcludeKeywords: 'channel does not support /v1/alpha/search',
   probeResponseEnabled: true,
   probeResponseRules: [
@@ -446,6 +447,7 @@ describe('channel monitor settings submit payload', () => {
       'ratio_history_retention_days',
       'ratio_monitor_task_retention_days',
       'retry_exclude_keywords',
+      'retry_include_keywords',
       'round_timeout_minutes',
       'route_metric_retention_days',
       'smart_schedule_probe_task_retention_days',
@@ -495,6 +497,7 @@ describe('channel monitor settings submit payload', () => {
       'provider_specific_error\n503'
     )
     assert.equal(payload.error_message_keywords, 'secret\nupstream')
+    assert.equal(payload.retry_include_keywords, 'unsupported request')
     assert.equal(
       payload.retry_exclude_keywords,
       'channel does not support /v1/alpha/search'

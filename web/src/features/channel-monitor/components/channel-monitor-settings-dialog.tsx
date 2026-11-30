@@ -873,6 +873,7 @@ function ChannelMonitorSettingsForm(props: ChannelMonitorSettingsFormProps) {
       errorMessageWhitelist: props.settings.error_message_whitelist ?? '',
       errorMessageKeywords: props.settings.error_message_keywords ?? '',
       retryExcludeKeywords: props.settings.retry_exclude_keywords ?? '',
+      retryIncludeKeywords: props.settings.retry_include_keywords ?? '',
       probeResponseEnabled: props.settings.probe_response_enabled ?? false,
       probeResponseAllowedIPs: props.settings.probe_response_allowed_ips ?? '',
       probeResponseRules: props.settings.probe_response_rules?.map((rule) => ({
@@ -1392,6 +1393,30 @@ function ChannelMonitorSettingsForm(props: ChannelMonitorSettingsFormProps) {
                             <Textarea
                               rows={4}
                               placeholder='每行填写一个关键字'
+                              {...field}
+                              disabled={mutation.isPending}
+                            />
+                          </FormControl>
+                          <FormMessage />
+                        </FormItem>
+                      )}
+                    />
+                    <FormField
+                      control={form.control}
+                      name='retryIncludeKeywords'
+                      render={({ field }) => (
+                        <FormItem className='space-y-3 border-t pt-4'>
+                          <div className='flex items-center gap-1'>
+                            <FormLabel>重试关键字</FormLabel>
+                            <ChannelMonitorFieldInfo
+                              label='重试关键字'
+                              description='全局应用于所有渠道；每行一个关键字，最多 32 个、每个不超过 128 个字符。按原始错误内容（含 status_code）进行不区分大小写的子串匹配，命中后即使状态码不允许重试，也按正常重试次数切换其他渠道，不进行同渠道快速重试。不重试关键字优先；已输出响应、固定渠道、严格会话和明确禁止重试的错误仍不重试。留空关闭。'
+                            />
+                          </div>
+                          <FormControl>
+                            <Textarea
+                              rows={4}
+                              placeholder='例如：unsupported request'
                               {...field}
                               disabled={mutation.isPending}
                             />
