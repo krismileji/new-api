@@ -14,10 +14,10 @@ type TokenSort struct {
 
 func ParseTokenSort(by, order string) (TokenSort, error) {
 	if by == "" {
-		by = "id"
+		by = "custom"
 	}
 	switch by {
-	case "id", "name", "status", "created_time", "accessed_time", "expired_time":
+	case "custom", "id", "name", "status", "created_time", "accessed_time", "expired_time":
 	default:
 		return TokenSort{}, errors.New("不支持的密钥排序字段")
 	}
@@ -27,11 +27,11 @@ func ParseTokenSort(by, order string) (TokenSort, error) {
 	if order != "asc" && order != "desc" {
 		return TokenSort{}, errors.New("排序方向必须为 asc 或 desc")
 	}
-	return TokenSort{By: by, Desc: order == "desc"}, nil
+	return TokenSort{By: by, Desc: by != "custom" && order == "desc"}, nil
 }
 
 func tokenOrder(query *gorm.DB, sorts []TokenSort) *gorm.DB {
-	sort := TokenSort{By: "id", Desc: true}
+	sort := TokenSort{By: "custom"}
 	if len(sorts) > 0 {
 		sort = sorts[0]
 	}
@@ -43,6 +43,9 @@ func tokenOrder(query *gorm.DB, sorts []TokenSort) *gorm.DB {
 	validated, err := ParseTokenSort(sort.By, order)
 	if err != nil {
 		return query.Order("id desc")
+	}
+	if validated.By == "custom" {
+		return query.Order("CASE WHEN display_order > 0 THEN 0 ELSE 1 END ASC").Order("COALESCE(display_order, 0) ASC").Order("id desc")
 	}
 	if validated.By == "expired_time" {
 		// Never-expiring keys stay last in either direction on every dialect.

@@ -454,6 +454,9 @@ it('combines creation and last use while keeping expiry, models and IP restricti
   expect(
     screen.getByRole('columnheader', { name: 'Expires' })
   ).toBeInTheDocument()
+  expect(screen.getByRole('columnheader', { name: 'Group' })).toHaveStyle({
+    width: '320px',
+  })
   const timeCell = screen.getByRole('cell', { name: /Created.*Last Used/ })
   expect(within(timeCell).getByText('Last Used')).toBeInTheDocument()
   const quotaHeader = screen.getByRole('columnheader', { name: 'Quota ($)' })
@@ -553,6 +556,7 @@ it('keeps full mobile information without group or quota section headings', asyn
   try {
     const { get } = await renderKeysPage()
     expect(screen.queryByRole('table')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '自定义排序' })).toBeVisible()
     expect(screen.getByRole('combobox', { name: '排序字段' })).toBeVisible()
     expect(screen.getByRole('combobox', { name: '排序方向' })).toBeVisible()
     const refresh = await screen.findByRole('button', { name: '刷新并发' })
@@ -633,3 +637,177 @@ it('keeps mobile quota readable and opens complete model and IP restrictions by 
   expect(within(details).getByText('192.0.2.1')).toBeVisible()
   expect(within(details).getByText('2001:db8::1')).toBeVisible()
 })
+
+it('edits the full persisted key order with buttons and keyboard and switches back to custom sorting', async () => {
+  const { get, put, router, post } = await renderKeysPage(
+    1,
+    {},
+    '/keys/?page=2&sort_by=name&sort_order=desc'
+  )
+  const base = get.getMockImplementation()
+  if (!base) throw new Error('Missing API mock')
+  let persisted = [
+    { id: 7, name: 'production' },
+    { id: 9, name: 'staging' },
+    { id: 10, name: 'development' },
+  ]
+  get.mockImplementation(async (url, config) =>
+    url === '/api/token/display-order'
+      ? { data: { success: true, data: { items: persisted } } }
+      : base(url, config)
+  )
+  put.mockImplementation(async (_url, data) => {
+    const ids = (data as { ids: number[] }).ids
+    persisted = ids.flatMap((id) => persisted.filter((item) => item.id === id))
+    return { data: { success: true } }
+  })
+  await userEvent.click(screen.getByRole('button', { name: '自定义排序' }))
+  const dialog = await screen.findByRole('dialog', { name: '自定义密钥顺序' })
+  await within(dialog).findByText('staging（#9）')
+  await userEvent.click(
+    within(dialog).getByRole('button', { name: '下移production（#7）' })
+  )
+  const drag = within(dialog).getByRole('button', {
+    name: '拖动development（#10）排序',
+  })
+  act(() => drag.focus())
+  await userEvent.keyboard('{ArrowUp}')
+  expect(
+    within(dialog)
+      .getAllByRole('listitem')
+      .map((item) => item.textContent)
+  ).toEqual(['staging（#9）', 'development（#10）', 'production（#7）'])
+  await userEvent.click(
+    within(dialog).getByRole('button', { name: '保存顺序' })
+  )
+  await waitFor(() =>
+    expect(put).toHaveBeenCalledWith('/api/token/display-order', {
+      ids: [9, 10, 7],
+    })
+  )
+  await waitFor(() =>
+    expect(router.state.location.search).toMatchObject({
+      page: 1,
+      sort_by: 'custom',
+      sort_order: 'asc',
+    })
+  )
+  await waitFor(() =>
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  )
+  expect(screen.getByRole('combobox', { name: '排序方向' })).toBeDisabled()
+  await userEvent.click(screen.getByRole('button', { name: '自定义排序' }))
+  const reopened = await screen.findByRole('dialog')
+  await waitFor(() =>
+    expect(
+      within(reopened)
+        .getAllByRole('listitem')
+        .map((item) => item.textContent)
+    ).toEqual(['staging（#9）', 'development（#10）', 'production（#7）'])
+  )
+  expect(post).not.toHaveBeenCalled()
+})
+
+it('retries order loading, preserves the draft on save failure and discards cancelled changes', async () => {
+  const { get, put } = await renderKeysPage()
+  const base = get.getMockImplementation()
+  if (!base) throw new Error('Missing API mock')
+  let failed = true
+  get.mockImplementation(async (url, config) => {
+    if (url !== '/api/token/display-order') return base(url, config)
+    if (failed) return { data: { success: false, message: '暂时无法加载顺序' } }
+    return {
+      data: {
+        success: true,
+        data: {
+          items: [
+            { id: 7, name: 'production' },
+            { id: 9, name: 'staging' },
+          ],
+        },
+      },
+    }
+  })
+  await userEvent.click(screen.getByRole('button', { name: '自定义排序' }))
+  const dialog = await screen.findByRole('dialog')
+  await within(dialog).findByText('暂时无法加载顺序')
+  expect(
+    within(dialog).getByRole('button', { name: '保存顺序' })
+  ).toBeDisabled()
+  failed = false
+  await userEvent.click(within(dialog).getByRole('button', { name: '重试' }))
+  await within(dialog).findByText('staging（#9）')
+  await userEvent.click(
+    within(dialog).getByRole('button', { name: '下移production（#7）' })
+  )
+  put.mockResolvedValue({
+    data: { success: false, message: '密钥列表已变化，请重新打开排序' },
+  })
+  await userEvent.click(
+    within(dialog).getByRole('button', { name: '保存顺序' })
+  )
+  await screen.findByText('密钥列表已变化，请重新打开排序')
+  expect(within(dialog).getAllByRole('listitem')[0]).toHaveTextContent(
+    'staging（#9）'
+  )
+  await userEvent.click(within(dialog).getByRole('button', { name: '取消' }))
+  await waitFor(() =>
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  )
+  await userEvent.click(screen.getByRole('button', { name: '自定义排序' }))
+  const reopened = await screen.findByRole('dialog')
+  await waitFor(() =>
+    expect(within(reopened).getAllByRole('listitem')[0]).toHaveTextContent(
+      'production（#7）'
+    )
+  )
+  expect(put).toHaveBeenCalledTimes(1)
+})
+
+it.each([
+  { items: [] },
+  {
+    items: [
+      {
+        id: 7,
+        name: 'a-very-long-production-key-name-with-a-descriptive-suffix',
+      },
+    ],
+  },
+])(
+  'handles an order list with $items without invalid moves or removal',
+  async ({ items }) => {
+    const { get } = await renderKeysPage()
+    const base = get.getMockImplementation()
+    if (!base) throw new Error('Missing API mock')
+    get.mockImplementation(async (url, config) =>
+      url === '/api/token/display-order'
+        ? { data: { success: true, data: { items } } }
+        : base(url, config)
+    )
+    await userEvent.click(screen.getByRole('button', { name: '自定义排序' }))
+    const dialog = await screen.findByRole('dialog')
+    if (items.length === 0) {
+      await within(dialog).findByText('暂无可排序的密钥')
+      expect(
+        within(dialog).getByRole('button', { name: '保存顺序' })
+      ).toBeDisabled()
+    } else {
+      const item = items[0]
+      const label = `${item.name}（#${item.id}）`
+      await within(dialog).findByText(label)
+      expect(
+        within(dialog).getByRole('button', { name: `上移${label}` })
+      ).toBeDisabled()
+      expect(
+        within(dialog).getByRole('button', { name: `下移${label}` })
+      ).toBeDisabled()
+      expect(
+        within(dialog).getByRole('button', { name: '保存顺序' })
+      ).toBeEnabled()
+      expect(
+        within(dialog).queryByRole('button', { name: /Remove|移除|删除/ })
+      ).not.toBeInTheDocument()
+    }
+  }
+)

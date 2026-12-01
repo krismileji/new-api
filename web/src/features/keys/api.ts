@@ -70,6 +70,20 @@ export async function getApiKeyConcurrency(
   return res.data
 }
 
+export type ApiKeyOrderItem = Pick<ApiKey, 'id' | 'name'>
+
+export async function getApiKeyOrder(
+  signal?: AbortSignal
+): Promise<ApiResponse<{ items: ApiKeyOrderItem[] }>> {
+  const res = await api.get('/api/token/display-order', { signal })
+  return res.data
+}
+
+export async function saveApiKeyOrder(ids: number[]): Promise<ApiResponse> {
+  const res = await api.put('/api/token/display-order', { ids })
+  return res.data
+}
+
 // Get single API key by ID
 export async function getApiKey(id: number): Promise<ApiResponse<ApiKey>> {
   const res = await api.get(`/api/token/${id}`)

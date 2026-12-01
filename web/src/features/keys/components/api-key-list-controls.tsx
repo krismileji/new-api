@@ -30,6 +30,7 @@ import {
 import type { ApiKeySortBy } from '../types'
 
 const SORT_OPTIONS: { value: ApiKeySortBy; label: string }[] = [
+  { value: 'custom', label: '自定义顺序' },
   { value: 'id', label: '默认顺序' },
   { value: 'name', label: '按名称' },
   { value: 'status', label: '按状态' },
@@ -45,6 +46,7 @@ export function ApiKeyListControls(props: {
   refreshing: boolean
   disabled: boolean
   onRefresh: () => void
+  onEditOrder: () => void
 }) {
   return (
     <>
@@ -67,6 +69,7 @@ export function ApiKeyListControls(props: {
         </SelectContent>
       </Select>
       <Select
+        disabled={props.sortBy === 'custom'}
         value={props.descending ? 'desc' : 'asc'}
         items={[
           { value: 'desc', label: '降序' },
@@ -84,6 +87,9 @@ export function ApiKeyListControls(props: {
           <SelectItem value='asc'>升序</SelectItem>
         </SelectContent>
       </Select>
+      <Button variant='outline' size='sm' onClick={props.onEditOrder}>
+        自定义排序
+      </Button>
       <Button
         variant='outline'
         size='sm'

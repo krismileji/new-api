@@ -5,6 +5,8 @@ package middleware
 // follows the same access policy as pricing.
 func init() {
 	accessTokenRouteRules["GET /api/token/concurrency"] = accessTokenScopeRule("api_key:read")
+	accessTokenRouteRules["GET /api/token/display-order"] = accessTokenScopeRule("api_key:read")
+	accessTokenRouteRules["PUT /api/token/display-order"] = accessTokenScopeRule("api_key:write")
 	accessTokenRouteRules["GET /api/pricing/group-monitor"] = accessTokenAnyRule
 	for _, route := range []string{
 		"DELETE /api/channel_monitor/automations/:id",

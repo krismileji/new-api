@@ -66,6 +66,7 @@ import {
 import { API_KEY_SORT_FIELDS, type ApiKey, type ApiKeySortBy } from '../types'
 import { ApiKeyConcurrencyCell } from './api-key-concurrency-cell'
 import { ApiKeyListControls } from './api-key-list-controls'
+import { ApiKeyOrderDialog } from './api-key-order-dialog'
 import { ApiKeyQuotaCell } from './api-key-quota-cell'
 import { ApiKeyActivityCell } from './api-key-timestamp-cell'
 import {
@@ -237,23 +238,27 @@ export function ApiKeysTable() {
   const { t } = useTranslation()
   const { refreshTrigger } = useApiKeys()
   const [now, setNow] = useState(() => Date.now())
+  const [orderOpen, setOrderOpen] = useState(false)
   const search = route.useSearch()
   const navigate = route.useNavigate()
-  const sortBy = search.sort_by ?? 'id'
-  const descending = search.sort_order !== 'asc'
-  const sorting: SortingState = [
-    {
-      id: sortBy === 'created_time' ? 'activity_time' : sortBy,
-      desc: descending,
-    },
-  ]
+  const sortBy = search.sort_by ?? 'custom'
+  const descending = sortBy !== 'custom' && search.sort_order !== 'asc'
+  const sorting: SortingState =
+    sortBy === 'custom'
+      ? []
+      : [
+          {
+            id: sortBy === 'created_time' ? 'activity_time' : sortBy,
+            desc: descending,
+          },
+        ]
   const changeSort = (by: ApiKeySortBy, desc: boolean) => {
     void navigate({
       search: (previous) => ({
         ...previous,
         page: 1,
         sort_by: by,
-        sort_order: desc ? 'desc' : 'asc',
+        sort_order: by !== 'custom' && desc ? 'desc' : 'asc',
       }),
     })
   }
@@ -437,6 +442,7 @@ export function ApiKeysTable() {
                 className='w-full sm:w-50 lg:w-60'
               />
               <ApiKeyListControls
+                onEditOrder={() => setOrderOpen(true)}
                 sortBy={sortBy}
                 descending={descending}
                 onSort={changeSort}
@@ -465,6 +471,15 @@ export function ApiKeysTable() {
         }
         bulkActions={<DataTableBulkActions table={table} />}
       />
+      {orderOpen && (
+        <ApiKeyOrderDialog
+          onClose={() => setOrderOpen(false)}
+          onSaved={() => {
+            setOrderOpen(false)
+            changeSort('custom', false)
+          }}
+        />
+      )}
     </ApiKeyConcurrencyContext.Provider>
   )
 }

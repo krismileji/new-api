@@ -166,7 +166,8 @@ export function useApiKeysColumns(now: number): ColumnDef<ApiKey>[] {
             />
           )
         },
-        size: 220,
+        size: 320,
+        minSize: 320,
         meta: { mobileHidden: true },
       },
       {

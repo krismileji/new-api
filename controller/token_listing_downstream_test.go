@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -39,6 +40,7 @@ func TestTokenListingDialect(t *testing.T) {
 				db, managed = openTokenControllerExternalDB(t, dialect, dsn)
 				*managed = true
 			}
+			require.NoError(t, db.AutoMigrate(&model.Token{}))
 			require.NoError(t, db.AutoMigrate(&model.Token{}))
 			var version string
 			query := "SELECT VERSION()"
@@ -97,6 +99,63 @@ func TestTokenListingDialect(t *testing.T) {
 					}
 				}
 			}
+			// The editor always returns all owned keys without exposing credentials.
+			c, recorder := newAuthenticatedContext(t, http.MethodGet, "/api/token/display-order", nil, 91)
+			GetTokenDisplayOrder(c)
+			require.True(t, decodeAPIResponse(t, recorder).Success)
+			assert.NotContains(t, recorder.Body.String(), "sort-zeta-key")
+			var orderResponse struct {
+				Data struct {
+					Items []model.TokenDisplayItem `json:"items"`
+				} `json:"data"`
+			}
+			require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &orderResponse))
+			require.Len(t, orderResponse.Data.Items, 3)
+			assert.Equal(t, []model.TokenDisplayItem{{Id: keys[2].Id, Name: keys[2].Name}, {Id: keys[1].Id, Name: keys[1].Name}, {Id: keys[0].Id, Name: keys[0].Name}}, orderResponse.Data.Items)
+			customIDs := []int{keys[0].Id, keys[2].Id, keys[1].Id}
+			c, recorder = newAuthenticatedContext(t, http.MethodPut, "/api/token/display-order", map[string]any{"ids": customIDs}, 91)
+			UpdateTokenDisplayOrder(c)
+			require.True(t, decodeAPIResponse(t, recorder).Success, recorder.Body.String())
+			for page, id := range customIDs {
+				for _, search := range []bool{false, true} {
+					target := fmt.Sprintf("/api/token/?p=%d&size=1", page+1)
+					if search {
+						target = strings.Replace(target, "/?", "/search?keyword=sort%25&", 1)
+					}
+					c, recorder = newAuthenticatedContext(t, http.MethodGet, target, nil, 91)
+					if search {
+						SearchTokens(c)
+					} else {
+						GetAllTokens(c)
+					}
+					var response struct{ Data struct{ Items []model.Token } }
+					require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+					require.Len(t, response.Data.Items, 1)
+					assert.Equal(t, id, response.Data.Items[0].Id)
+				}
+			}
+			// Reject incomplete/stale lists, duplicate IDs, foreign and deleted keys atomically.
+			for _, body := range []any{nil, map[string]any{"ids": nil}, map[string]any{"ids": []int{}}, map[string]any{"ids": []int{keys[0].Id}}, map[string]any{"ids": []int{0, keys[2].Id, keys[1].Id}}, map[string]any{"ids": []int{keys[0].Id, keys[0].Id, keys[1].Id}}, map[string]any{"ids": []int{keys[3].Id, keys[2].Id, keys[1].Id}}, map[string]any{"ids": []int{keys[4].Id, keys[2].Id, keys[1].Id}}, map[string]any{"ids": make([]int, model.MaxTokenDisplayOrderCount+1)}} {
+				c, recorder = newAuthenticatedContext(t, http.MethodPut, "/api/token/display-order", body, 91)
+				UpdateTokenDisplayOrder(c)
+				require.False(t, decodeAPIResponse(t, recorder).Success)
+				stored, err := model.GetAllUserTokens(91, 0, 10)
+				require.NoError(t, err)
+				require.Len(t, stored, 3)
+				assert.Equal(t, customIDs, []int{stored[0].Id, stored[1].Id, stored[2].Id})
+			}
+			// New keys follow saved keys; explicit ID sorting remains available.
+			added := &model.Token{UserId: 91, Name: "new key", Key: "new-unordered-key"}
+			require.NoError(t, db.Create(added).Error)
+			stored, err := model.GetAllUserTokens(91, 0, 10)
+			require.NoError(t, err)
+			require.Len(t, stored, 4)
+			assert.Equal(t, added.Id, stored[3].Id)
+			stored, err = model.GetAllUserTokens(91, 0, 10, model.TokenSort{By: "id", Desc: true})
+			require.NoError(t, err)
+			assert.Equal(t, added.Id, stored[0].Id)
+			require.NoError(t, db.Delete(added).Error)
+
 			for _, target := range []string{"/?sort_by=name%3BDROP", "/search?sort_by=key", "/?sort_order=invalid"} {
 				c, recorder := newAuthenticatedContext(t, http.MethodGet, "/api/token"+target, nil, 91)
 				if strings.Contains(target, "search") {
@@ -305,3 +364,85 @@ func TestTokenConcurrencyStreamingDisconnectAndPanic(t *testing.T) {
 		assert.Zero(t, counts[token.Id])
 	}
 }
+
+func TestTokenDisplayOrderMigration(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			var db *gorm.DB
+			if dialect == "sqlite" {
+				db = openTokenControllerTestDB(t)
+			} else {
+				dsn := os.Getenv("TEST_" + strings.ToUpper(dialect) + "_DSN")
+				if dsn == "" {
+					t.Skip("external database DSN not configured")
+				}
+				var managed *bool
+				db, managed = openTokenControllerExternalDB(t, dialect, dsn)
+				*managed = true
+			}
+			require.NoError(t, db.AutoMigrate(&releasedDisplayOrderToken{}))
+			require.False(t, db.Migrator().HasColumn(&model.Token{}, "display_order"))
+			for _, id := range []int{41, 42} {
+				require.NoError(t, db.Table("tokens").Create(map[string]any{"id": id, "user_id": 7, "key": fmt.Sprintf("released-key-%d", id), "name": fmt.Sprintf("released-%d", id), "remain_quota": 100 + id}).Error)
+			}
+			for migration := range 2 {
+				require.NoError(t, db.AutoMigrate(&model.Token{}))
+				var keys []model.Token
+				require.NoError(t, db.Order("id").Find(&keys).Error)
+				require.Len(t, keys, 2)
+				assert.Equal(t, "released-key-41", keys[0].Key)
+				assert.Equal(t, 141, keys[0].RemainQuota)
+				if migration == 0 {
+					fresh := &model.Token{UserId: 7, Name: "new after upgrade", Key: "fresh-after-upgrade"}
+					require.NoError(t, db.Create(fresh).Error)
+					initial, err := model.GetAllUserTokens(7, 0, 10)
+					require.NoError(t, err)
+					require.Len(t, initial, 3)
+					expected := []int{41, 42, fresh.Id}
+					slices.Sort(expected)
+					slices.Reverse(expected)
+					assert.Equal(t, expected, []int{initial[0].Id, initial[1].Id, initial[2].Id}, "NULL and zero ranks share the same default order")
+					require.NoError(t, db.Delete(fresh).Error)
+				} else {
+					assert.Equal(t, 1, keys[0].DisplayOrder, "a second migration preserves saved order")
+					assert.Equal(t, 2, keys[1].DisplayOrder)
+				}
+				require.NoError(t, model.UpdateTokenDisplayOrder(7, []int{41, 42}))
+				ordered, err := model.GetAllUserTokens(7, 0, 10)
+				require.NoError(t, err)
+				assert.Equal(t, 41, ordered[0].Id)
+				require.True(t, db.Migrator().HasIndex(&model.Token{}, "Key"))
+				require.True(t, db.Migrator().HasIndex(&model.Token{}, "UserId"))
+				require.True(t, db.Migrator().HasIndex(&model.Token{}, "DeletedAt"))
+				duplicate := &model.Token{UserId: 8, Key: "released-key-41"}
+				require.Error(t, db.Create(duplicate).Error, "unique credential constraint survives migration")
+			}
+		})
+	}
+}
+
+// Stored token schema from v1.0.0-rc.46, independent of future model additions.
+type releasedDisplayOrderToken struct {
+	Id                 int            `json:"id"`
+	UserId             int            `json:"user_id" gorm:"index"`
+	Key                string         `json:"key" gorm:"type:varchar(128);uniqueIndex"`
+	Status             int            `json:"status" gorm:"default:1"`
+	Name               string         `json:"name" gorm:"index" `
+	CreatedTime        int64          `json:"created_time" gorm:"bigint"`
+	AccessedTime       int64          `json:"accessed_time" gorm:"bigint"`
+	ExpiredTime        int64          `json:"expired_time" gorm:"bigint;default:-1"` // -1 means never expired
+	RemainQuota        int            `json:"remain_quota" gorm:"default:0"`
+	UnlimitedQuota     bool           `json:"unlimited_quota"`
+	ModelLimitsEnabled bool           `json:"model_limits_enabled"`
+	ModelLimits        string         `json:"model_limits" gorm:"type:text"`
+	AllowIps           *string        `json:"allow_ips" gorm:"default:''"`
+	UsedQuota          int            `json:"used_quota" gorm:"default:0"` // used quota
+	Group              string         `json:"group" gorm:"default:''"`
+	CrossGroupRetry    bool           `json:"cross_group_retry"` // 跨分组重试，仅auto分组有效
+	AutoGroups         string         `json:"-" gorm:"type:text"`
+	DeletedAt          gorm.DeletedAt `gorm:"index"`
+	// 允许用此令牌查询所属用户的额度；新建令牌默认开启，已有令牌升级后保持关闭
+	AllowUserQuotaQuery bool `json:"allow_user_quota_query"`
+}
+
+func (releasedDisplayOrderToken) TableName() string { return "tokens" }

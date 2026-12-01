@@ -427,8 +427,12 @@ func createMiddlewareScopedToken(t *testing.T, userID int, expiresAt int64, scop
 	return raw, token
 }
 
-func middlewareBearerRequest(router *gin.Engine, path, token string) *httptest.ResponseRecorder {
-	request := httptest.NewRequest(http.MethodGet, path, nil)
+func middlewareBearerRequest(router *gin.Engine, path, token string, methods ...string) *httptest.ResponseRecorder {
+	method := http.MethodGet
+	if len(methods) > 0 && methods[0] != "" {
+		method = methods[0]
+	}
+	request := httptest.NewRequest(method, path, nil)
 	request.Header.Set("Authorization", "Bearer "+token)
 	response := httptest.NewRecorder()
 	router.ServeHTTP(response, request)
@@ -451,6 +455,7 @@ func TestUserAuthAppliesAccessTokenRouteRules(t *testing.T) {
 	require.NoError(t, model.DB.Model(admin).Update("role", common.RoleAdminUser).Error)
 	profile, _ := createMiddlewareScopedToken(t, admin.Id, 0, "profile:read")
 	keyRead, _ := createMiddlewareScopedToken(t, admin.Id, 0, "api_key:read")
+	keyWrite, _ := createMiddlewareScopedToken(t, admin.Id, 0, "api_key:write")
 	channel, _ := createMiddlewareScopedToken(t, admin.Id, time.Now().Unix()+3600, "channel:read")
 	expired, _ := createMiddlewareScopedToken(t, admin.Id, time.Now().Unix()-1, "profile:read")
 
@@ -458,6 +463,8 @@ func TestUserAuthAppliesAccessTokenRouteRules(t *testing.T) {
 	router := gin.New()
 	router.GET("/api/user/self", UserAuth(), ok)
 	router.GET("/api/token/concurrency", UserAuth(), ok)
+	router.GET("/api/token/display-order", UserAuth(), ok)
+	router.PUT("/api/token/display-order", UserAuth(), ok)
 	router.GET("/api/user/access_tokens", UserAuth(), ok)
 	router.GET("/api/undeclared", UserAuth(), ok)
 	router.GET("/api/channel/", AdminAuth(), RequirePermission(authz.ChannelRead), ok)
@@ -465,12 +472,18 @@ func TestUserAuthAppliesAccessTokenRouteRules(t *testing.T) {
 	unauthenticated := httptest.NewRecorder()
 	router.ServeHTTP(unauthenticated, httptest.NewRequest(http.MethodGet, "/api/token/concurrency", nil))
 	assert.Equal(t, http.StatusUnauthorized, unauthenticated.Code)
+	unauthenticatedOrder := httptest.NewRecorder()
+	router.ServeHTTP(unauthenticatedOrder, httptest.NewRequest(http.MethodPut, "/api/token/display-order", nil))
+	assert.Equal(t, http.StatusUnauthorized, unauthenticatedOrder.Code)
 
 	for _, test := range []struct {
-		name, path, token, code, reason string
-		status                          int
+		name, path, token, code, reason, method string
+		status                                  int
 	}{
 		{name: "granted scope on a never expiring token", path: "/api/user/self", token: profile, status: http.StatusOK},
+		{name: "key order read scope", path: "/api/token/display-order", token: keyRead, status: http.StatusOK},
+		{name: "key order write scope", path: "/api/token/display-order", method: http.MethodPut, token: keyWrite, status: http.StatusOK},
+		{name: "key order rejects read-only writes", path: "/api/token/display-order", method: http.MethodPut, token: keyRead, status: http.StatusForbidden, code: "ACCESS_TOKEN_SCOPE_DENIED", reason: "scope_denied"},
 		{name: "key concurrency read scope", path: "/api/token/concurrency", token: keyRead, status: http.StatusOK},
 		{name: "key concurrency requires scope", path: "/api/token/concurrency", token: profile, status: http.StatusForbidden, code: "ACCESS_TOKEN_SCOPE_DENIED", reason: "scope_denied"},
 		{name: "missing scope", path: "/api/user/self", token: channel, status: http.StatusForbidden, code: "ACCESS_TOKEN_SCOPE_DENIED", reason: "scope_denied"},
@@ -483,7 +496,7 @@ func TestUserAuthAppliesAccessTokenRouteRules(t *testing.T) {
 		{name: "legacy token on a session route", path: "/api/user/access_tokens", token: legacy, status: http.StatusForbidden, code: "AUTH_SESSION_REQUIRED", reason: "session_required"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			response := middlewareBearerRequest(router, test.path, test.token)
+			response := middlewareBearerRequest(router, test.path, test.token, test.method)
 			assert.Equal(t, test.status, response.Code, response.Body.String())
 			if test.code != "" {
 				assert.Contains(t, response.Body.String(), `"code":"`+test.code+`"`)

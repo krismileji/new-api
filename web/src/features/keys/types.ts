@@ -85,6 +85,7 @@ export interface SearchApiKeysParams extends GetApiKeysParams {
 }
 
 export const API_KEY_SORT_FIELDS = [
+  'custom',
   'id',
   'name',
   'status',

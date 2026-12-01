@@ -13,7 +13,7 @@
 
 | 功能 | 内容 |
 | --- | --- |
-| [API 密钥排序与并发](integration-guide.md#api-密钥排序与并发) | 全量排序、当前请求并发、手动刷新与统计范围 |
+| [API 密钥排序与并发](integration-guide.md#api-密钥排序与并发) | 全量字段排序、持久化拖拽排序、当前请求并发与手动刷新 |
 | [渠道监控](channel-monitor/README.md) | 上游同步与账户、自动任务、变量、余额预估、成本、利润与分析、智能调度、探测和共享限流 |
 | [逻辑归组](channel-logical-group/README.md) | 多个物理渠道共享调度、探测与模型检测身份 |
 | [使用日志](usage-logs/README.md) | 用户侧预览、管理员诊断范围、脱敏和费用来源展示 |
