@@ -26,3 +26,9 @@
 ## 探测策略与共享限额
 
 “禁止自动探测”会阻止相应自动请求；手动执行仍真实访问上游。请求始终按实际物理渠道执行准入，加入共享限流组后还受组总额与资源预留约束。禁探测渠道的业务周期数据见[探测策略](probe-policy.md)，限额口径见[共享限流](shared-limits.md)。
+
+## 输入用量对照
+
+`go run ./cmd/channel-context-check -gateway https://gateway.example.com -model gpt-6.2-sol -reference 12 -channels '34,56'` 通过公开 `/v1/responses` 逐个向指定的物理渠道发送同一份约 22 万 token 的合成对话，并与参考渠道比较。运行前将管理员 API 令牌设置到 `CHANNEL_CONTEXT_TEST_TOKEN` 环境变量，保留 `sk-` 前缀。可用 `-request` 指定另一份独立的 Responses JSON 请求。请求按普通中继调用记账。
+
+每个渠道输出一行 JSON，包括请求 ID、响应 ID、返回模型、输入用量和差额。上游提供逐项归因时，同时输出未归因输入 token。默认额外用量至少达到 10,000 token 且达到参考用量的 10% 时标记“输入用量异常偏高”，可用 `-min-extra` 和 `-min-percent` 调整。返回模型不同的渠道单独标记。结果用于排查上报差额，额外上下文和计数错误仍需结合上游记录区分。

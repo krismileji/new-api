@@ -675,6 +675,7 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 	// Mark the exact upstream transport boundary for channel cost accounting
 	// and channel-test probes. Setup failures return before this point.
 	service.MarkChannelDailyCostRequestDispatched(c)
+	service.BeginChannelContextCheck(c, info, req, nil)
 	resp, err := relayClient.Do(req)
 	service.ProtectTokenUpstreamResponse(c.Request.Context(), info.ChannelId, resp)
 	common2.SetContextKey(c, service.UpstreamRequestWrittenContextKey, requestWritten.Load())

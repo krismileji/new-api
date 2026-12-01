@@ -260,6 +260,7 @@ func (s *responsesWSSession) runRequest(state *responsesWSCallState, message []b
 }
 
 func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState, create responsesWSCreateRequest) (apiErr *types.NewAPIError) {
+	defer service.EndChannelContextCheck(c)
 	policy := service.RequestPolicy(c)
 	modelName := create.Request.Model
 	started := time.Now()
@@ -350,6 +351,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 		}
 		attempt.begin(info)
 		service.MarkChannelDailyCostRequestDispatched(c)
+		service.BeginChannelContextCheck(c, info, nil, payload)
 		if err := s.writeTarget(websocket.TextMessage, payload); err != nil {
 			state.closeCode = websocket.CloseInternalServerErr
 			return types.NewError(err, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
@@ -422,6 +424,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				return types.NewError(context.Canceled, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
 			}
 			service.MarkChannelDailyCostRequestDispatched(c)
+			service.BeginChannelContextCheck(c, info, nil, payload)
 			if err := s.writeTarget(websocket.TextMessage, payload); err != nil {
 				state.closeCode = websocket.CloseInternalServerErr
 				return types.NewError(err, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
@@ -605,6 +608,10 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 					}
 				}
 				accumulator.Observe(&event.ResponsesStreamResponse, incoming.body)
+				if (event.Type == "response.completed" || event.Type == "response.done") &&
+					info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCompleted) {
+					service.RecordResponsesChannelContextCheck(c, event.Response, incoming.body, "response.usage")
+				}
 				service.ObserveTokenAutoDisableJSON(c.Request.Context(), info.ChannelId, http.StatusSwitchingProtocols, incoming.body)
 				if protected := service.TokenAutoDisableError(c.Request.Context()); protected != nil {
 					info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)

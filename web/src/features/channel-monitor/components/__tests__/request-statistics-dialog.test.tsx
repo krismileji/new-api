@@ -32,6 +32,12 @@ const { getRequestStatsMock, getRequestStatsSettingsMock } = vi.hoisted(() => ({
   getRequestStatsMock: vi.fn(),
   getRequestStatsSettingsMock: vi.fn(),
 }))
+const getContextCheckMock = vi.hoisted(() => vi.fn())
+
+vi.mock('../../lib/context-check', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../lib/context-check')>()),
+  getContextCheck: getContextCheckMock,
+}))
 
 vi.mock('../../lib/request-statistics', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../lib/request-statistics')>()),
@@ -94,6 +100,70 @@ function renderDialog() {
 }
 
 describe('用户请求统计弹窗', () => {
+  test('在上下文用量检测页签查看重复异常和渠道样本', async () => {
+    const user = userEvent.setup()
+    getRequestStatsMock.mockResolvedValue(result([userRow]))
+    getRequestStatsSettingsMock.mockResolvedValue({
+      revision: 1,
+      enabled: false,
+    })
+    const channel = {
+      channel_id: 12,
+      model: 'gpt-6.2-sol',
+      protocol: 'responses',
+    }
+    getContextCheckMock.mockResolvedValue({
+      config: {
+        enabled: true,
+        window_minutes: 5,
+        max_checks: 5,
+        anomaly_count: 3,
+        retention_days: 7,
+      },
+      rows: [
+        {
+          ...channel,
+          attribution_anomalies: 3,
+          attribution_checks: 4,
+          estimate_anomalies: 0,
+          estimate_checks: 0,
+          inconclusive: 0,
+          repeated_attribution: true,
+          repeated_estimate: false,
+          max_difference: 135715,
+        },
+      ],
+      recent: [
+        {
+          ...channel,
+          at: 1796119660,
+          request_id: 'context-check-1',
+          response_id: 'resp_upstream',
+          reported: 361906,
+          reference: 226191,
+          difference: 135715,
+          method: 'attribution',
+          anomaly: true,
+        },
+      ],
+      instance_dropped: 0,
+    })
+    renderDialog()
+
+    await user.click(screen.getByRole('tab', { name: '上下文用量检测' }))
+    expect(await screen.findByText('重复归因异常')).toBeVisible()
+    await user.click(screen.getByRole('button', { name: '查看样本' }))
+    await waitFor(() => {
+      expect(getContextCheckMock).toHaveBeenLastCalledWith(
+        expect.anything(),
+        channel
+      )
+    })
+    expect(
+      await screen.findByRole('button', { name: '复制上游响应 ID' })
+    ).toBeVisible()
+  })
+
   test('按用户、API Key、渠道逐层下钻并保留父级筛选', async () => {
     const user = userEvent.setup()
     getRequestStatsMock.mockImplementation(async (query: RequestStatsQuery) => {

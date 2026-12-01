@@ -21,6 +21,7 @@ import {
   type RequestStatsRow,
 } from '../lib/request-statistics'
 import { ContentCapturePanel } from './content-capture-panel'
+import { ContextCheckPanel } from './context-check-panel'
 import { RequestStatisticsHistory } from './request-statistics-history'
 import { RequestStatisticsSettings } from './request-statistics-settings'
 import { RequestStatisticsTable } from './request-statistics-table'
@@ -128,10 +129,11 @@ export default function RequestStatisticsDialog(props: {
       bodyClassName='space-y-4'
     >
       <Tabs value={tab} onValueChange={setTab}>
-        <TabsList>
+        <TabsList className='h-auto max-w-full flex-wrap justify-start'>
           <TabsTrigger value='statistics'>请求统计</TabsTrigger>
           <TabsTrigger value='settings'>统计与自动禁用设置</TabsTrigger>
           <TabsTrigger value='content-capture'>请求内容抓取</TabsTrigger>
+          <TabsTrigger value='context-check'>上下文用量检测</TabsTrigger>
         </TabsList>
         <TabsContent value='statistics' className='space-y-4'>
           <form
@@ -369,6 +371,9 @@ export default function RequestStatisticsDialog(props: {
         </TabsContent>
         <TabsContent value='content-capture' className='pt-3'>
           {tab === 'content-capture' && <ContentCapturePanel />}
+        </TabsContent>
+        <TabsContent value='context-check' className='pt-3'>
+          {tab === 'context-check' && <ContextCheckPanel />}
         </TabsContent>
       </Tabs>
       {history && (

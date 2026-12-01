@@ -203,6 +203,14 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		}
 	}
 
+	if !info.StreamStatus.HasErrors() &&
+		(info.StreamStatus.EndReason == relaycommon.StreamEndReasonDone || info.StreamStatus.EndReason == relaycommon.StreamEndReasonEOF) {
+		input := 0
+		if containStreamUsage {
+			input = usage.PromptTokens
+		}
+		service.RecordChannelContextCheck(c, "chat_completions", model, responseId, input, nil, "")
+	}
 	if !containStreamUsage {
 		usage = service.ResponseText2Usage(c, responseTextBuilder.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
 		usage.CompletionTokens += toolCount * 7
@@ -323,6 +331,9 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 	}
 
 	info.ObserveResponseModel(simpleResponse.Model)
+	if len(simpleResponse.Choices) > 0 {
+		service.RecordChannelContextCheck(c, "chat_completions", simpleResponse.Model, simpleResponse.Id, simpleResponse.Usage.PromptTokens, nil, "")
+	}
 	emptyOutput := checkEmpty && simpleResponse.Usage.CompletionTokens == 0
 	for _, choice := range simpleResponse.Choices {
 		if choice.FinishReason == constant.FinishReasonContentFilter {

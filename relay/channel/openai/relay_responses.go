@@ -50,6 +50,7 @@ func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 
 	info.ObserveResponseModel(responsesResponse.Model)
 	responseBody = rewriteSGLangResponsesCreatedAt(info, responseBody, "created_at", responsesResponse.CreatedAt)
+	service.RecordResponsesChannelContextCheck(c, &responsesResponse, responseBody, "usage")
 
 	// compute usage
 	usage := &dto.Usage{}
@@ -139,6 +140,9 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		accumulator.Observe(&streamResponse, payload)
 		completed := (streamResponse.Type == "response.completed" || streamResponse.Type == "response.done") &&
 			streamResponse.Response != nil && info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCompleted)
+		if completed {
+			service.RecordResponsesChannelContextCheck(c, streamResponse.Response, payload, "response.usage")
+		}
 		if info.RetryEmptyResponse {
 			pending = append(pending, responsesStreamFrame{kind: streamResponse.Type, data: data})
 			if completed {

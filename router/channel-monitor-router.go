@@ -17,6 +17,8 @@ func registerChannelMonitorRoutes(apiRouter *gin.RouterGroup) {
 	{
 		registerChannelModelDetectionRoutes(monitorRoute)
 		monitorRoute.GET("/request-stats", controller.GetChannelMonitorRequestStats)
+		monitorRoute.GET("/request-stats/context-check", controller.GetChannelMonitorContextCheck)
+		monitorRoute.PUT("/request-stats/context-check", controller.SaveChannelMonitorContextCheck)
 		monitorRoute.GET("/request-stats/settings", controller.GetChannelMonitorRequestStatsSettings)
 		monitorRoute.PUT("/request-stats/settings", controller.SaveChannelMonitorRequestStatsSettings)
 		monitorRoute.GET("/request-stats/auto-disable/settings", controller.GetChannelMonitorRequestStatsSettings)

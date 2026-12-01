@@ -225,6 +225,12 @@ func main() {
 	}
 	service.StartSystemTaskRunner()
 	service.StartChannelMonitorAggregationWorker()
+	contextCheckCtx, stopContextChecks := context.WithCancel(context.Background())
+	defer stopContextChecks()
+	var contextChecksDone <-chan struct{}
+	if common.RedisEnabled {
+		contextChecksDone = service.StartChannelContextChecks(contextCheckCtx)
+	}
 
 	if os.Getenv("BATCH_UPDATE_ENABLED") == "true" {
 		common.BatchUpdateEnabled = true
@@ -298,6 +304,13 @@ func main() {
 	defer cancel()
 	if err := srv.Shutdown(ctx); err != nil {
 		common.SysError(common.LogText("server forced to shutdown: %v", err))
+	}
+	stopContextChecks()
+	if contextChecksDone != nil {
+		select {
+		case <-contextChecksDone:
+		case <-ctx.Done():
+		}
 	}
 	if common.MemoryCacheEnabled {
 		if err := model.StopChannelSmartScheduleRefreshWorker(ctx); err != nil {
