@@ -23,7 +23,7 @@ export type ContextCheckTarget = {
   protocol: keyof typeof contextCheckProtocolNames
 }
 
-export type ContextCheckRow = ContextCheckTarget & {
+type ContextCheckInputRow = ContextCheckTarget & {
   checked: number
   attribution_checks: number
   estimate_checks: number
@@ -35,6 +35,16 @@ export type ContextCheckRow = ContextCheckTarget & {
   max_difference: number
 }
 
+const emptyOutputCounts = {
+  output_estimate_checks: 0,
+  output_inconclusive: 0,
+  output_estimate_anomalies: 0,
+  repeated_output_estimate: false,
+  max_output_difference: 0,
+}
+
+export type ContextCheckRow = ContextCheckInputRow & typeof emptyOutputCounts
+
 export type ContextCheckSample = ContextCheckTarget & {
   request_id: string
   response_id?: string
@@ -44,6 +54,19 @@ export type ContextCheckSample = ContextCheckTarget & {
   difference: number
   method: 'attribution' | 'estimate' | ''
   anomaly: boolean
+  output?: {
+    reported?: number
+    reasoning?: number
+    reference?: number
+    difference: number
+    anomaly: boolean
+    reason?:
+      | 'usage_unavailable'
+      | 'response_unavailable'
+      | 'unsupported_output'
+      | 'unsupported_output_reasoning'
+      | 'invalid_output_reasoning'
+  }
   reason?:
     | 'body_unavailable'
     | 'stateful_input'
@@ -60,6 +83,10 @@ export type ContextCheckReport = {
   summary_since?: number
 }
 
+type ContextCheckReportResponse = Omit<ContextCheckReport, 'rows'> & {
+  rows: (ContextCheckInputRow & Partial<typeof emptyOutputCounts>)[]
+}
+
 const endpoint = '/api/channel_monitor/request-stats/context-check'
 const config = { skipBusinessError: true, skipErrorHandler: true }
 export const contextCheckQueryKey = ['channel-monitor-context-check']
@@ -67,16 +94,19 @@ export const contextCheckQueryKey = ['channel-monitor-context-check']
 export async function getContextCheck(
   signal?: AbortSignal,
   target?: ContextCheckTarget
-) {
-  return requireServerSuccess(
+): Promise<ContextCheckReport> {
+  const report = requireServerSuccess(
     (
-      await api.get<ChannelMonitorApiResponse<ContextCheckReport>>(endpoint, {
-        ...config,
-        params: target,
-        signal,
-      })
+      await api.get<ChannelMonitorApiResponse<ContextCheckReportResponse>>(
+        endpoint,
+        { ...config, params: target, signal }
+      )
     ).data
   ).data
+  return {
+    ...report,
+    rows: report.rows.map((row) => ({ ...emptyOutputCounts, ...row })),
+  }
 }
 
 export async function saveContextCheck(values: ContextCheckConfig) {

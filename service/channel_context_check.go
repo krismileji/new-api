@@ -62,6 +62,8 @@ type contextCheckSample struct {
 	Method     string `json:"method"`
 	Anomaly    bool   `json:"anomaly"`
 	Reason     string `json:"reason,omitempty"`
+
+	Output *contextCheckOutput `json:"output,omitempty"`
 }
 
 type contextCheckCandidate struct {
@@ -70,6 +72,8 @@ type contextCheckCandidate struct {
 	body        []byte
 	upload      *contextCheckUpload
 	attribution string
+
+	output contextCheckOutputCapture
 }
 
 // On sampled HTTP requests this copies bytes already read by the transport.
@@ -235,14 +239,14 @@ func EndChannelContextCheck(c *gin.Context) {
 	}
 }
 
-func RecordClaudeChannelContextCheck(c *gin.Context, model, responseID string, uncached, cached, cacheWrite int) {
+func RecordClaudeChannelContextCheck(c *gin.Context, model, responseID string, uncached, cached, cacheWrite int, response []byte) {
 	const maxReported = 1<<31 - 1
-	if uncached < 0 || uncached > maxReported || cached < 0 || cached > maxReported-uncached ||
-		cacheWrite < 0 || cacheWrite > maxReported-uncached-cached {
-		RecordChannelContextCheck(c, "claude_messages", model, responseID, 0, nil, "")
-		return
+	reported := 0
+	if uncached >= 0 && uncached <= maxReported && cached >= 0 && cached <= maxReported-uncached &&
+		cacheWrite >= 0 && cacheWrite <= maxReported-uncached-cached {
+		reported = uncached + cached + cacheWrite
 	}
-	RecordChannelContextCheck(c, "claude_messages", model, responseID, uncached+cached+cacheWrite, nil, "")
+	RecordChannelContextCheck(c, "claude_messages", model, responseID, reported, response, "usage")
 }
 
 func RecordResponsesChannelContextCheck(c *gin.Context, response *dto.OpenAIResponsesResponse, raw []byte, usagePath string) {
@@ -263,6 +267,16 @@ func RecordResponsesChannelContextCheck(c *gin.Context, response *dto.OpenAIResp
 	RecordChannelContextCheck(c, "responses", response.Model, response.ID, reported, raw, usagePath)
 }
 
+func RecordChatChannelContextCheckStream(c *gin.Context, model, responseID string, reported int, receivedDone bool) {
+	if receivedDone {
+		value, _ := c.Get(contextCheckCandidateKey)
+		if candidate, ok := value.(*contextCheckCandidate); ok {
+			candidate.output.completed = true
+		}
+	}
+	RecordChannelContextCheck(c, "chat_completions", model, responseID, reported, nil, "")
+}
+
 func RecordChannelContextCheck(c *gin.Context, protocol, model, responseID string, reported int, response []byte, usagePath string) {
 	value, _ := c.Get(contextCheckCandidateKey)
 	candidate, ok := value.(*contextCheckCandidate)
@@ -281,6 +295,9 @@ func RecordChannelContextCheck(c *gin.Context, protocol, model, responseID strin
 	sample.Model = strings.ToValidUTF8(sample.Model[:min(len(sample.Model), 256)], "")
 	sample.ResponseID = strings.ToValidUTF8(responseID[:min(len(responseID), 256)], "")
 	sample.Protocol, sample.Reported, sample.At = protocol, reported, time.Now().Unix()
+	if len(response) > 0 {
+		candidate.output.observeResponse(protocol, response, usagePath)
+	}
 	if reported <= 0 || reported > 1<<31-1 {
 		sample.Reason = "usage_unavailable"
 		sample.Reported = 0
@@ -294,6 +311,16 @@ func RecordChannelContextCheck(c *gin.Context, protocol, model, responseID strin
 		contextChecks.dropped.Add(1)
 		<-contextChecks.slots
 	}
+}
+
+// AppendChannelContextCheckStreamResponse captures output text and usage for admitted samples.
+func AppendChannelContextCheckStreamResponse(c *gin.Context, protocol, data string) {
+	value, _ := c.Get(contextCheckCandidateKey)
+	candidate, ok := value.(*contextCheckCandidate)
+	if !ok || data == "" {
+		return
+	}
+	candidate.output.observeStream(protocol, data)
 }
 
 var claimContextCheck = redis.NewScript(`
@@ -414,6 +441,8 @@ func processContextCheck(ctx context.Context, candidate *contextCheckCandidate) 
 		}
 	}
 	sample.classify()
+	output := candidate.output.estimate(sample.Protocol, sample.Model)
+	sample.Output = &output
 	data, err := common.Marshal(sample)
 	if err != nil {
 		contextChecks.dropped.Add(1)

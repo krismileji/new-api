@@ -215,6 +215,33 @@ func TestChannelGroupMonitorUnavailableDatabaseMatrix(t *testing.T) {
 			require.Len(t, items, 1)
 			assert.Equal(t, 11, items[0].CompletedCount)
 			assert.Equal(t, 10, items[0].ConsecutiveFailure)
+
+			t.Run("no usable key", func(t *testing.T) {
+				channel.Key = "disabled-key"
+				channel.ChannelInfo = model.ChannelInfo{
+					IsMultiKey: true, MultiKeyStatusList: map[int]int{0: common.ChannelStatusAutoDisabled},
+				}
+				require.NoError(t, db.Model(&channel).Select("key", "channel_info").Updates(&channel).Error)
+				user := model.User{Username: "group-monitor-review", Role: common.RoleRootUser, Status: common.UserStatusEnabled, Group: "default"}
+				require.NoError(t, db.Create(&user).Error)
+				for _, cached := range []bool{false, true} {
+					common.MemoryCacheEnabled = cached
+					if cached {
+						model.InitChannelCache()
+					}
+					claim := model.ChannelGroupMonitorClaim{
+						RunId: fmt.Sprintf("no-usable-key-%t", cached), Config: config, Trigger: model.ChannelGroupMonitorTriggerManual,
+					}
+					require.NoError(t, runChannelGroupMonitorGroup(t.Context(), claim, group, candidates, user.Id, nil))
+					var execution model.ChannelGroupMonitorExecution
+					require.NoError(t, db.Where("run_id = ?", claim.RunId).First(&execution).Error)
+					assert.Equal(t, model.ChannelGroupMonitorResultUnavailable, execution.Result)
+					assert.Equal(t, "no_available_route", execution.ErrorCode)
+					assert.Zero(t, execution.ChannelId)
+					assert.False(t, execution.RequestDispatched)
+				}
+			})
+
 			// Removing the relationship really invalidates the configuration.
 			require.NoError(t, db.Where("channel_id = ?", channel.Id).Delete(&model.Ability{}).Error)
 			candidates, err = getChannelGroupMonitorCandidateModels(t.Context(), false)
@@ -306,20 +333,19 @@ func TestChannelGroupMonitorProbeContextUsesConfiguredGroup(t *testing.T) {
 	assert.Equal(t, "vip", common.GetContextKeyString(target, constant.ContextKeyUsingGroup))
 }
 
-func TestChannelGroupMonitorAttemptLogInfoCapturesRetryChain(t *testing.T) {
-	other := make(map[string]interface{})
+func TestChannelGroupMonitorAttemptLogInfoCapturesChannelSelection(t *testing.T) {
+	other := make(map[string]any)
 	appendChannelGroupMonitorAttemptLogInfo(other, channelGroupMonitorAttemptLogInfo{
-		RunId: "group-run-1", Attempt: 2, RetryIndex: 1,
+		RunId: "group-run-1", Attempt: 2,
 		AttemptedChannelIds: []int{11, 12},
 	}, model.ChannelStatusProbeResultUpstreamFailure)
 
 	assert.Equal(t, true, other[model.ChannelMonitorGroupProbeLogKey])
 	assert.Equal(t, "group-run-1", other["channel_monitor_probe_run_id"])
 	assert.Equal(t, 2, other["channel_monitor_probe_attempt"])
-	assert.Equal(t, 1, other["channel_monitor_probe_retry_index"])
 	assert.Equal(t, []int{11, 12}, other["channel_monitor_probe_attempted_channels"])
 	assert.Equal(t, model.ChannelStatusProbeResultUpstreamFailure, other["channel_monitor_probe_result"])
-	adminInfo, ok := other["admin_info"].(map[string]interface{})
+	adminInfo, ok := other["admin_info"].(map[string]any)
 	require.True(t, ok)
 	assert.NotContains(t, adminInfo, "use_channel")
 }

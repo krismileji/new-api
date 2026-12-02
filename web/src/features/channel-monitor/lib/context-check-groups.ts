@@ -20,7 +20,8 @@ export const contextCheckResultLabels = {
   all: '全部结果',
   repeated: '重复异常',
   attribution: '归因异常',
-  estimate: '估算疑似偏高',
+  estimate: '输入疑似偏高',
+  output: '输出疑似偏高',
   inconclusive: '无法判定',
 } as const
 
@@ -43,13 +44,19 @@ export function matchesContextCheckResult(
 ): boolean {
   switch (result) {
     case 'repeated':
-      return row.repeated_attribution || row.repeated_estimate
+      return (
+        row.repeated_attribution ||
+        row.repeated_estimate ||
+        row.repeated_output_estimate
+      )
     case 'attribution':
       return row.attribution_anomalies > 0
     case 'estimate':
       return row.estimate_anomalies > 0
+    case 'output':
+      return row.output_estimate_anomalies > 0
     case 'inconclusive':
-      return row.inconclusive > 0
+      return row.inconclusive > 0 || row.output_inconclusive > 0
     default:
       return true
   }
@@ -57,10 +64,12 @@ export function matchesContextCheckResult(
 
 function resultPriority(counts: ContextCheckCounts): number {
   if (counts.repeated_attribution) return 5
-  if (counts.repeated_estimate) return 4
+  if (counts.repeated_estimate || counts.repeated_output_estimate) return 4
   if (counts.attribution_anomalies > 0) return 3
-  if (counts.estimate_anomalies > 0) return 2
-  return counts.inconclusive > 0 ? 1 : 0
+  if (counts.estimate_anomalies > 0 || counts.output_estimate_anomalies > 0) {
+    return 2
+  }
+  return counts.inconclusive > 0 || counts.output_inconclusive > 0 ? 1 : 0
 }
 
 function compareContextCheckResults(
@@ -69,7 +78,8 @@ function compareContextCheckResults(
 ): number {
   return (
     resultPriority(second) - resultPriority(first) ||
-    second.max_difference - first.max_difference
+    Math.max(second.max_difference, second.max_output_difference) -
+      Math.max(first.max_difference, first.max_output_difference)
   )
 }
 
@@ -106,10 +116,18 @@ export function groupContextCheckRows(
     model.estimate_anomalies += row.estimate_anomalies
     model.estimate_checks += row.estimate_checks
     model.inconclusive += row.inconclusive
+    model.output_estimate_checks += row.output_estimate_checks
+    model.output_inconclusive += row.output_inconclusive
+    model.output_estimate_anomalies += row.output_estimate_anomalies
     model.max_difference = Math.max(model.max_difference, row.max_difference)
+    model.max_output_difference = Math.max(
+      model.max_output_difference,
+      row.max_output_difference
+    )
     // Each repeated flag is already evaluated for a single upstream protocol.
     model.repeated_attribution ||= row.repeated_attribution
     model.repeated_estimate ||= row.repeated_estimate
+    model.repeated_output_estimate ||= row.repeated_output_estimate
   }
 
   return Array.from(byChannel, ([id, byModel]) => {

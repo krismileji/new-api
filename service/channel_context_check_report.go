@@ -32,6 +32,12 @@ type contextCheckRow struct {
 	RepeatedAttribution  bool   `json:"repeated_attribution"`
 	RepeatedEstimate     bool   `json:"repeated_estimate"`
 	MaxDifference        int    `json:"max_difference"`
+
+	OutputEstimateChecks    int  `json:"output_estimate_checks"`
+	OutputInconclusive      int  `json:"output_inconclusive"`
+	OutputEstimateAnomalies int  `json:"output_estimate_anomalies"`
+	RepeatedOutputEstimate  bool `json:"repeated_output_estimate"`
+	MaxOutputDifference     int  `json:"max_output_difference"`
 }
 
 type ChannelContextCheckFilter struct {
@@ -66,7 +72,8 @@ func GetChannelContextCheckReport(ctx context.Context, filter ChannelContextChec
 		if filter.ChannelID != 0 && (sample.ChannelID != filter.ChannelID || sample.Model != filter.Model || sample.Protocol != filter.Protocol) {
 			continue
 		}
-		if (filter.ChannelID != 0 || sample.Anomaly || sample.Method == "") && len(report.Recent) < 100 {
+		if (filter.ChannelID != 0 || sample.Anomaly || sample.Method == "" ||
+			(sample.Output != nil && (sample.Output.Anomaly || sample.Output.Reason != ""))) && len(report.Recent) < 100 {
 			report.Recent = append(report.Recent, sample)
 		}
 		if filter.ChannelID != 0 && len(report.Recent) == 100 {
@@ -97,10 +104,22 @@ func GetChannelContextCheckReport(ctx context.Context, filter ChannelContextChec
 			row.Inconclusive++
 		}
 		row.MaxDifference = max(row.MaxDifference, sample.Difference)
+		if sample.Output != nil {
+			if sample.Output.Reference != nil {
+				row.OutputEstimateChecks++
+				if sample.Output.Anomaly {
+					row.OutputEstimateAnomalies++
+				}
+			} else {
+				row.OutputInconclusive++
+			}
+			row.MaxOutputDifference = max(row.MaxOutputDifference, sample.Output.Difference)
+		}
 	}
 	for _, row := range grouped {
 		row.RepeatedAttribution = row.AttributionAnomalies >= config.AnomalyCount
 		row.RepeatedEstimate = row.EstimateAnomalies >= config.AnomalyCount
+		row.RepeatedOutputEstimate = row.OutputEstimateAnomalies >= config.AnomalyCount
 		report.Rows = append(report.Rows, *row)
 	}
 	slices.SortFunc(report.Rows, func(a, b contextCheckRow) int {
@@ -110,17 +129,16 @@ func GetChannelContextCheckReport(ctx context.Context, filter ChannelContextChec
 			}
 			return 1
 		}
-		if a.RepeatedEstimate != b.RepeatedEstimate {
-			if a.RepeatedEstimate {
+		aRepeated := a.RepeatedEstimate || a.RepeatedOutputEstimate
+		bRepeated := b.RepeatedEstimate || b.RepeatedOutputEstimate
+		if aRepeated != bRepeated {
+			if aRepeated {
 				return -1
 			}
 			return 1
 		}
-		if a.MaxDifference != b.MaxDifference {
-			if a.MaxDifference > b.MaxDifference {
-				return -1
-			}
-			return 1
+		if order := cmp.Compare(max(b.MaxDifference, b.MaxOutputDifference), max(a.MaxDifference, a.MaxOutputDifference)); order != 0 {
+			return order
 		}
 		if a.ChannelID != b.ChannelID {
 			if a.ChannelID < b.ChannelID {

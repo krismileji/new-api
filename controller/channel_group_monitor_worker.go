@@ -35,7 +35,6 @@ type channelGroupMonitorAttemptResultContextKey struct{}
 type channelGroupMonitorAttemptLogInfo struct {
 	RunId               string
 	Attempt             int
-	RetryIndex          int
 	AttemptedChannelIds []int
 }
 
@@ -103,9 +102,6 @@ func appendChannelGroupMonitorAttemptLogInfo(
 	}
 	if info.Attempt > 0 {
 		other["channel_monitor_probe_attempt"] = info.Attempt
-	}
-	if info.RetryIndex > 0 {
-		other["channel_monitor_probe_retry_index"] = info.RetryIndex
 	}
 	if len(info.AttemptedChannelIds) > 0 {
 		other["channel_monitor_probe_attempted_channels"] = info.AttemptedChannelIds
@@ -357,66 +353,41 @@ func runChannelGroupMonitorGroup(
 	probeRoutingContext.Set(common.RequestIdKey, probeRequestID)
 	common.SetContextKey(probeRoutingContext, constant.ContextKeyRequestStartTime, probeStartedAt)
 	probeRoutingContext.Set(channelTestContextKey, true)
-	retryParam := &service.RetryParam{
+	selection := &service.RetryParam{
 		Ctx: probeRoutingContext, TokenGroup: group.GroupName, ModelName: group.ProbeModel,
-		RequestPath: "/v1/responses", Retry: common.GetPointer(0),
+		RequestPath:      "/v1/responses",
 		SelectionOptions: service.ChannelSelectionOptionsForRequest(probeRoutingContext, 0),
 	}
-	retryRouting := newRelayRetryRouting()
-	fastFailureRetryBudget := &relayFastFailureRetryBudget{}
+	routing := newRelayRetryRouting()
 	probeCtx := withChannelGroupMonitorTestContext(ctx, group.GroupName)
 	probeCtx = context.WithValue(probeCtx, common.RequestIdKey, probeRequestID)
 	probeCtx = context.WithValue(probeCtx, constant.ContextKeyRequestStartTime, probeStartedAt)
-	var pendingChannel *model.Channel
 	var finalOutcome *channelStatusProbeOutcome
-	attemptNumber := 0
-	attemptedChannelIds := make([]int, 0, common.RetryTimes+1)
-	finalRetryLogPending := false
-	finalRetryAttemptDuration := time.Duration(0)
-	var finalRetryChannelError *types.ChannelError
-	var finalRetryLogContext *gin.Context
-	var finalRetryError *types.NewAPIError
-	for retryParam.GetRetry() <= common.RetryTimes {
-		channel := pendingChannel
-		pendingChannel = nil
-		if channel == nil {
-			selected, _, selectionErr := retryRouting.selectChannel(retryParam)
-			if selectionErr != nil {
-				execution.Result = model.ChannelGroupMonitorResultLocalFailure
-				execution.ErrorCode = "route_selection_failed"
-				execution.ErrorMessage = truncateChannelGroupMonitorText(common.MaskSensitiveInfo(selectionErr.Error()), 512)
-				// A routing failure is the final logical result. Do not let a
-				// previous upstream attempt overwrite it below.
-				finalOutcome = nil
-				break
-			}
-			channel = selected
+	var checkedGroupPolicy, routeBlocked bool
+	var attemptedChannelIds []int
+	for {
+		channel, _, selectionErr := routing.selectChannelCurrentRound(selection)
+		if selectionErr != nil {
+			execution.Result = model.ChannelGroupMonitorResultLocalFailure
+			execution.ErrorCode = "route_selection_failed"
+			execution.ErrorMessage = truncateChannelGroupMonitorText(common.MaskSensitiveInfo(selectionErr.Error()), 512)
+			execution.FinishedAt = common.GetTimestamp()
+			break
 		}
 		if channel == nil {
-			// Normal relay requests turn a vanished same-channel fast retry into
-			// an ordinary retry, then select another route. Preserve that
-			// behavior for group probes instead of silently keeping the prior
-			// physical attempt as the final result.
-			if retryRouting.takeSameChannelRetryUnavailable() {
-				previousError := channelGroupMonitorOutcomeErrorValue(finalOutcome)
-				if previousError != nil && shouldRetry(probeRoutingContext, previousError, common.RetryTimes-retryParam.GetRetry()) {
-					retryParam.IsRetry = true
-					retryParam.IncreaseRetry()
-					fastFailureRetryBudget.resetChannelVisit()
-					continue
-				}
-			}
-			if finalOutcome == nil {
+			if finalOutcome == nil || routeBlocked {
 				execution.Result = model.ChannelGroupMonitorResultUnavailable
 				execution.ErrorCode = "no_available_route"
 				execution.ErrorMessage = "当前没有可分配的探测路由"
+				execution.FinishedAt = common.GetTimestamp()
 			}
 			break
 		}
 
 		// Resolve business availability before skipping active probes. A group
 		// with no route is unavailable even when its members use passive data.
-		if attemptNumber == 0 {
+		if !checkedGroupPolicy {
+			checkedGroupPolicy = true
 			if claim.Trigger == model.ChannelGroupMonitorTriggerScheduled {
 				passive, policyErr := channelGroupUsesOnlyPassiveMonitoring(ctx, group.GroupName, group.ProbeModel)
 				if passive || policyErr != nil {
@@ -438,150 +409,52 @@ func runChannelGroupMonitorGroup(
 			}
 		}
 
-		attemptNumber++
 		attemptedChannelIds = append(attemptedChannelIds, channel.Id)
 		attemptCtx := withChannelGroupMonitorAttemptLogInfo(probeCtx, channelGroupMonitorAttemptLogInfo{
 			RunId:               claim.RunId,
-			Attempt:             attemptNumber,
-			RetryIndex:          retryParam.GetRetry(),
+			Attempt:             len(attemptedChannelIds),
 			AttemptedChannelIds: attemptedChannelIds,
 		})
 		endpointType := selectChannelGroupMonitorEndpointType(channel)
 		outcome := executeChannelStatusProbeModelWithEndpoint(
 			attemptCtx, channel, testUserId, group.ProbeModel, endpointType,
 		)
+		probeError := channelGroupMonitorOutcomeError(outcome)
+		if !outcome.ProbeResult.requestDispatched {
+			policySkipped := channelProbePolicyOutcomeSkipped(outcome)
+			channelBusy := outcome.Result == model.ChannelStatusProbeResultSkipped && outcome.ErrorCode == "channel_busy"
+			noAvailableKey := probeError != nil && types.IsChannelError(probeError) &&
+				probeError.GetErrorCode() == types.ErrorCodeChannelNoAvailableKey && !types.IsSkipRetryError(probeError)
+			if policySkipped {
+				attemptedChannelIds = attemptedChannelIds[:len(attemptedChannelIds)-1]
+				if finalOutcome == nil || outcome.ErrorCode == "probe_policy_unavailable" {
+					finalOutcome = &outcome
+				}
+			}
+			if policySkipped || channelBusy || noAvailableKey {
+				routeBlocked = routeBlocked || channelBusy || noAvailableKey
+				routing.exclude(channel.Id)
+				continue
+			}
+		}
 		execution.ChannelId = channel.Id
 		finalOutcome = &outcome
-		if outcome.Result == model.ChannelStatusProbeResultSuccess {
-			finalRetryLogPending = false
-			finalRetryChannelError = nil
-			finalRetryLogContext = nil
-			finalRetryError = nil
-			break
-		}
-
-		// A saturated channel is a same-round routing condition. It must not
-		// consume an ordinary retry, but another channel should be attempted when
-		// one is available, just as the normal relay path does.
-		if outcome.Result == model.ChannelStatusProbeResultSkipped && (outcome.ErrorCode == "channel_busy" || channelProbePolicyOutcomeSkipped(outcome)) {
-			if channelProbePolicyOutcomeSkipped(outcome) {
-				attemptNumber--
-				attemptedChannelIds = attemptedChannelIds[:len(attemptedChannelIds)-1]
+		if probeError != nil {
+			logContext := outcome.ProbeResult.context
+			if logContext == nil {
+				logContext = probeRoutingContext
 			}
-			retryRouting.exclude(channel.Id)
-			selected, _, selectionErr := retryRouting.selectChannelCurrentRound(retryParam)
-			if selectionErr != nil {
-				execution.Result = model.ChannelGroupMonitorResultLocalFailure
-				execution.ErrorCode = "route_selection_failed"
-				execution.ErrorMessage = truncateChannelGroupMonitorText(common.MaskSensitiveInfo(selectionErr.Error()), 512)
-				finalOutcome = nil
-				break
-			}
-			if selected == nil {
-				if channelProbePolicyOutcomeSkipped(outcome) {
-					break
-				}
-				execution.Result = model.ChannelGroupMonitorResultUnavailable
-				execution.ErrorCode = "no_available_route"
-				execution.ErrorMessage = "当前没有可分配的探测路由"
-				finalOutcome = nil
-				break
-			}
-			pendingChannel = selected
-			continue
-		}
-
-		probeError := channelGroupMonitorOutcomeError(outcome)
-		// Normal relay routing skips a channel with no usable key before dispatch
-		// and tries another candidate in the same round. This does not consume the
-		// configured upstream retry budget because no request reached upstream.
-		if !outcome.ProbeResult.requestDispatched &&
-			probeError != nil &&
-			types.IsChannelError(probeError) &&
-			probeError.GetErrorCode() == types.ErrorCodeChannelNoAvailableKey &&
-			!types.IsSkipRetryError(probeError) {
-			retryRouting.exclude(channel.Id)
-			selected, _, selectionErr := retryRouting.selectChannelCurrentRound(retryParam)
-			if selectionErr != nil {
-				execution.Result = model.ChannelGroupMonitorResultLocalFailure
-				execution.ErrorCode = "route_selection_failed"
-				execution.ErrorMessage = truncateChannelGroupMonitorText(common.MaskSensitiveInfo(selectionErr.Error()), 512)
-				finalOutcome = nil
-				break
-			}
-			if selected == nil {
-				break
-			}
-			pendingChannel = selected
-			continue
-		}
-		ordinaryRetryable := shouldRetry(probeRoutingContext, probeError, common.RetryTimes-retryParam.GetRetry())
-		attemptDuration := time.Duration(0)
-		if outcome.ProbeResult.attemptDuration != nil {
-			attemptDuration = *outcome.ProbeResult.attemptDuration
-		}
-		responseStarted := outcome.ProbeResult.firstResponseMilliseconds != nil
-		retryDecision, retryDelay := fastFailureRetryBudget.decide(
-			group.GroupName, group.ProbeModel, channel.Id, attemptDuration,
-			!responseStarted && isFastFailureSameChannelRetryable(probeRoutingContext, probeError),
-			!responseStarted && ordinaryRetryable,
-		)
-		logContext := outcome.ProbeResult.context
-		if logContext == nil {
-			logContext = probeRoutingContext
-		}
-		if probeError != nil && logContext != nil {
 			if logContext.Request != nil {
 				logContext.Request = logContext.Request.WithContext(
 					withChannelGroupMonitorAttemptResult(logContext.Request.Context(), outcome.Result),
 				)
 			}
-			attemptDurationForLog := outcome.ProbeResult.attemptDuration
-			channelError := newRelayChannelError(logContext, channel)
 			processChannelErrorWithTiming(
-				logContext,
-				*channelError,
-				probeError,
-				retryDecision != relayRetryNone,
-				attemptNumber > 1,
-				attemptDurationForLog,
-				false,
+				logContext, *newRelayChannelError(logContext, channel), probeError,
+				false, false, outcome.ProbeResult.attemptDuration, false,
 			)
-			finalRetryLogPending = retryDecision != relayRetryNone
-			if finalRetryLogPending {
-				if attemptDurationForLog != nil {
-					finalRetryAttemptDuration = *attemptDurationForLog
-				} else {
-					finalRetryAttemptDuration = 0
-				}
-				finalRetryChannelError = channelError
-				finalRetryLogContext = logContext
-				finalRetryError = probeError
-			} else {
-				finalRetryChannelError = nil
-				finalRetryLogContext = nil
-				finalRetryError = nil
-			}
 		}
-		if retryDecision == relayRetryNone {
-			break
-		}
-		retryParam.IsRetry = true
-		if retryDecision == relayRetryFastFailureSameChannel {
-			retryRouting.retrySameChannel(channel, group.GroupName)
-			if !waitForRelayFastFailureRetry(probeRoutingContext.Request.Context(), retryDelay) {
-				break
-			}
-		} else {
-			retryParam.IncreaseRetry()
-			retryRouting.exclude(channel.Id)
-		}
-	}
-	if finalRetryLogPending && finalRetryChannelError != nil && finalRetryLogContext != nil && finalRetryError != nil {
-		processChannelErrorWithTiming(
-			finalRetryLogContext, *finalRetryChannelError, finalRetryError, false, false,
-			&finalRetryAttemptDuration, true,
-		)
+		break
 	}
 	applyChannelGroupMonitorFinalOutcome(&execution, finalOutcome)
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -601,13 +474,6 @@ func applyChannelGroupMonitorTimeout(execution *model.ChannelGroupMonitorExecuti
 	if claim.DeadlineAt > 0 {
 		execution.FinishedAt = claim.DeadlineAt
 	}
-}
-
-func channelGroupMonitorOutcomeErrorValue(outcome *channelStatusProbeOutcome) *types.NewAPIError {
-	if outcome == nil {
-		return nil
-	}
-	return channelGroupMonitorOutcomeError(*outcome)
 }
 
 func newChannelGroupMonitorRoutingContext(parent context.Context, testUserId int, groupName string) *gin.Context {

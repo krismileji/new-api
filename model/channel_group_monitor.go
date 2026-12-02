@@ -104,9 +104,9 @@ type ChannelGroupMonitorState struct {
 	UpdatedAt          int64    `json:"updated_at" gorm:"bigint"`
 }
 
-// ChannelGroupMonitorExecution stores one logical probe. Upstream retries may
-// have multiple physical attempts, but only their final result is exposed in
-// group health and success-rate calculations.
+// ChannelGroupMonitorExecution stores one logical probe. Each execution sends
+// at most one upstream request, and its result is used for group health and
+// success-rate calculations.
 type ChannelGroupMonitorExecution struct {
 	Id                 int64    `json:"id" gorm:"index:idx_channel_group_monitor_execution_group_finished,priority:3,sort:desc"`
 	RunId              string   `json:"run_id" gorm:"type:varchar(64);not null;uniqueIndex:idx_channel_group_monitor_execution_run_group"`

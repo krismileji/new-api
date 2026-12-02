@@ -10,6 +10,8 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/tokenkit"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/go-redis/redis/v8"
@@ -39,24 +41,35 @@ func TestChannelContextCheckSamples(t *testing.T) {
 	contextChecks.config.Store(&active)
 
 	const body = `{"model":"gpt-6.2-sol","input":"a synthetic request"}`
-	const terminal = `{"response":{"usage":{"input_tokens":361906,"attribution":{"items":{"msg":{"input_tokens":220777}},"request_fields":{"instructions":{"input_tokens":5414}}}}}}`
+	const chatBody = `{"model":"gpt-6.2-sol","messages":[{"role":"user","content":"a synthetic request"}]}`
+	const terminal = `{"type":"response.completed","response":{"status":"completed","model":"gpt-6.2-sol","output":[{"type":"message","content":[{"type":"output_text","text":"Hello world"}]}],"usage":{"input_tokens":361906,"output_tokens":1002,"output_tokens_details":{"reasoning_tokens":0},"attribution":{"items":{"msg":{"input_tokens":220777}},"request_fields":{"instructions":{"input_tokens":5414}}}}}}`
+	var completed dto.ResponsesStreamResponse
+	require.NoError(t, common.UnmarshalJsonStr(terminal, &completed))
 	for i, requestID := range []string{"a", "b", "c"} {
+		path, requestBody := "/v1/responses", body
+		if i == 2 {
+			path, requestBody = "/v1/chat/completions", chatBody
+		}
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
-		c.Request = httptest.NewRequest("POST", "/v1/responses", nil)
-		req := httptest.NewRequest("POST", "/v1/responses", strings.NewReader(body))
+		c.Request = httptest.NewRequest("POST", path, nil)
+		req := httptest.NewRequest("POST", path, strings.NewReader(requestBody))
 		req.Header.Set("Content-Type", "application/json")
 		info := &relaycommon.RelayInfo{RequestId: requestID, ChannelMeta: &relaycommon.ChannelMeta{ChannelId: 77}}
 		BeginChannelContextCheck(c, info, req, nil)
 		sent, err := io.ReadAll(req.Body)
 		require.NoError(t, err)
-		assert.Equal(t, body, string(sent))
+		assert.Equal(t, requestBody, string(sent))
 		if i == 2 {
-			RecordChannelContextCheck(c, "chat_completions", "gpt-6.2-sol", requestID, 350000, nil, "")
+			AppendChannelContextCheckStreamResponse(c, "chat_completions",
+				`{"choices":[{"index":0,"delta":{"content":"private output fixture"},"finish_reason":"stop"}],"obfuscation":"`+strings.Repeat("x", contextCheckMaxBody)+`"}`)
+			AppendChannelContextCheckStreamResponse(c, "chat_completions",
+				`{"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":50000,"completion_tokens_details":{"reasoning_tokens":10000}}}`)
+			RecordChatChannelContextCheckStream(c, "gpt-6.2-sol", requestID, 12, false)
 		} else {
-			RecordChannelContextCheck(c, "responses", "gpt-6.2-sol", requestID, 361906, []byte(terminal), "response.usage")
+			RecordResponsesChannelContextCheck(c, completed.Response, []byte(terminal), "response.usage")
 		}
 		// A repeated terminal event for one physical attempt is ignored.
-		RecordChannelContextCheck(c, "responses", "gpt-6.2-sol", requestID, 361906, []byte(terminal), "response.usage")
+		RecordResponsesChannelContextCheck(c, completed.Response, []byte(terminal), "response.usage")
 		require.Len(t, contextChecks.jobs, 1)
 		processContextCheck(ctx, <-contextChecks.jobs)
 		<-contextChecks.slots
@@ -73,8 +86,16 @@ func TestChannelContextCheckSamples(t *testing.T) {
 	assert.Equal(t, 2, report.Rows[0].AttributionAnomalies)
 	assert.True(t, report.Rows[0].RepeatedAttribution)
 	assert.Equal(t, 135715, report.Rows[0].MaxDifference)
-	assert.Equal(t, 1, report.Rows[1].Inconclusive)
-	assert.False(t, report.Rows[1].RepeatedEstimate)
+	assert.Equal(t, 2, report.Rows[0].OutputEstimateAnomalies)
+	assert.True(t, report.Rows[0].RepeatedOutputEstimate)
+	assert.Equal(t, 1000, report.Rows[0].MaxOutputDifference)
+	chat := report.Rows[1]
+	require.Equal(t, "chat_completions", chat.Protocol)
+	assert.Equal(t, 1, chat.EstimateChecks)
+	assert.Zero(t, chat.EstimateAnomalies)
+	assert.Equal(t, 1, chat.OutputEstimateChecks)
+	assert.Equal(t, 1, chat.OutputEstimateAnomalies)
+	assert.False(t, chat.RepeatedOutputEstimate)
 	require.Len(t, report.Recent, 3)
 	detail, err := GetChannelContextCheckReport(ctx, ChannelContextCheckFilter{ChannelID: 77, Model: "gpt-6.2-sol", Protocol: "responses"})
 	require.NoError(t, err)
@@ -83,6 +104,7 @@ func TestChannelContextCheckSamples(t *testing.T) {
 	require.NoError(t, err)
 	for _, entry := range entries {
 		assert.NotContains(t, entry, "a synthetic request")
+		assert.NotContains(t, entry, "private output fixture")
 	}
 
 	stale := contextCheckSample{ChannelID: 78, At: time.Now().Add(-48 * time.Hour).Unix()}
@@ -100,6 +122,147 @@ func TestChannelContextCheckSamples(t *testing.T) {
 	cardinality, err := client.ZCard(ctx, contextCheckSamplesKey).Result()
 	require.NoError(t, err)
 	assert.EqualValues(t, 3, cardinality)
+}
+
+func TestChannelContextCheckOutputEstimates(t *testing.T) {
+	for _, test := range []struct {
+		name, protocol, model, path, body string
+		stream                            bool
+		reported, reasoning               int
+		visible                           string
+		anomaly                           bool
+		reason                            string
+	}{
+		{
+			name: "chat text", protocol: "chat_completions", model: "gpt-4.1", path: "usage", stream: false,
+			body:     `{"choices":[{"index":0,"message":{"content":"Hello world"}}],"usage":{"completion_tokens":1002}}`,
+			reported: 1002, reasoning: 0, visible: "Hello world", anomaly: true, reason: "",
+		},
+		{
+			name: "chat stream", protocol: "chat_completions", model: "gpt-4.1", path: "usage", stream: true,
+			body: `{"choices":[{"index":0,"delta":{"content":"Hel"}}]}
+{"choices":[{"index":0,"delta":{"content":"lo world"},"finish_reason":"stop"}]}
+{"choices":[],"usage":{"completion_tokens":2}}`,
+			reported: 2, reasoning: 0, visible: "Hello world", anomaly: false, reason: "",
+		},
+		{
+			name: "chat stream ends before all choices finish", protocol: "chat_completions", model: "gpt-4.1", path: "usage", stream: true,
+			body: `{"choices":[{"index":0,"delta":{"content":"first"},"finish_reason":"stop"},{"index":1,"delta":{"content":"partial"}}]}
+{"choices":[],"usage":{"completion_tokens":1500}}`,
+			reported: 1500, reason: "response_unavailable",
+		},
+		{
+			name: "chat content filtered", protocol: "chat_completions", model: "gpt-4.1", path: "usage",
+			body:     `{"choices":[{"message":{"content":"Partial text"},"finish_reason":"content_filter"}],"usage":{"completion_tokens":1500}}`,
+			reported: 1500, reason: "unsupported_output",
+		},
+		{
+			name: "output above the capture limit keeps reported usage", protocol: "chat_completions", model: "gpt-4.1", stream: true,
+			body: `{"choices":[{"index":0,"delta":{"content":"` + strings.Repeat("x", contextCheckMaxBody+1) + `"},"finish_reason":"stop"}]}
+{"choices":[],"usage":{"completion_tokens":20000}}`,
+			reported: 20000, reason: "response_unavailable",
+		},
+		{
+			name: "explicit zero", protocol: "chat_completions", model: "gpt-4.1", path: "usage", stream: false,
+			body:     `{"choices":[{"index":0,"message":{"content":""}}],"usage":{"completion_tokens":0}}`,
+			reported: 0, reasoning: 0, visible: "", anomaly: false, reason: "",
+		},
+		{
+			name: "empty output with inflated usage", protocol: "chat_completions", model: "gpt-4.1", path: "usage",
+			body:     `{"choices":[{"index":0,"message":{"content":""}}],"usage":{"completion_tokens":1000}}`,
+			reported: 1000, anomaly: true,
+		},
+		{
+			name: "Responses HTTP", protocol: "responses", model: "gpt-4.1", path: "usage", stream: false,
+			body:     `{"output":[{"type":"message","content":[{"type":"output_text","text":"Hello world"}]}],"usage":{"output_tokens":2}}`,
+			reported: 2, reasoning: 0, visible: "Hello world", anomaly: false, reason: "",
+		},
+		{
+			name: "Responses terminal event", protocol: "responses", model: "gpt-6.2-sol", path: "response.usage", stream: false,
+			body:     `{"type":"response.completed","response":{"output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"Excluded summary"}]},{"type":"message","content":[{"type":"output_text","text":"Hello world"}]}],"usage":{"output_tokens":15002,"output_tokens_details":{"reasoning_tokens":15000}}}}`,
+			reported: 15002, reasoning: 15000, visible: "Hello world", anomaly: false, reason: "",
+		},
+		{
+			name: "Claude stream", protocol: "claude_messages", model: "claude-sonnet-5", path: "usage", stream: true,
+			body: `{"type":"message_start","message":{"usage":{"output_tokens":0}}}
+{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}
+{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Excluded summary"}}
+{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}
+{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Hello world"}}
+{"type":"message_delta","usage":{"output_tokens":10004,"output_tokens_details":{"thinking_tokens":10000}}}
+{"type":"message_stop"}`,
+			reported: 10004, reasoning: 10000, visible: "Hello world", anomaly: false, reason: "",
+		},
+		{
+			name: "Claude stream without final usage", protocol: "claude_messages", model: "claude-sonnet-5", path: "usage", stream: true,
+			body: `{"type":"message_start","message":{"usage":{"output_tokens":0}}}
+{"type":"message_delta"}
+{"type":"message_stop"}`,
+			reported: -1, reasoning: 0, visible: "", anomaly: false, reason: "usage_unavailable",
+		},
+		{
+			name: "Claude stream refusal", protocol: "claude_messages", model: "claude-sonnet-5", stream: true,
+			body: `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Partial text"}}
+{"type":"message_delta","delta":{"stop_reason":"refusal"},"usage":{"output_tokens":1500}}
+{"type":"message_stop"}`,
+			reported: 1500, reason: "unsupported_output",
+		},
+		{
+			name: "reasoning without breakdown", protocol: "claude_messages", model: "claude-sonnet-5", path: "usage", stream: false,
+			body:     `{"content":[{"type":"redacted_thinking"},{"type":"text","text":"Hello world"}],"usage":{"output_tokens":15000}}`,
+			reported: 15000, reasoning: 0, visible: "", anomaly: false, reason: "unsupported_output_reasoning",
+		},
+		{
+			name: "invalid reasoning count", protocol: "responses", model: "gpt-6.2-sol", path: "usage", stream: false,
+			body:     `{"output":[{"type":"reasoning"}],"usage":{"output_tokens":10,"output_tokens_details":{"reasoning_tokens":11}}}`,
+			reported: 10, reasoning: 0, visible: "", anomaly: false, reason: "invalid_output_reasoning",
+		},
+		{
+			name: "zero reasoning count with reasoning content", protocol: "chat_completions", model: "gpt-6.2-sol", path: "usage",
+			body:     `{"choices":[{"message":{"content":"Hello world","reasoning_content":"Reasoning text"}}],"usage":{"completion_tokens":1002,"completion_tokens_details":{"reasoning_tokens":0}}}`,
+			reported: 1002, reason: "invalid_output_reasoning",
+		},
+		{
+			name: "multimodal output", protocol: "chat_completions", model: "gpt-4.1", path: "usage", stream: false,
+			body:     `{"choices":[{"message":{"audio":{"transcript":"Hello world"}}}],"usage":{"completion_tokens":20000}}`,
+			reported: 20000, reasoning: 0, visible: "", anomaly: false, reason: "unsupported_output",
+		},
+		{
+			name: "hidden reasoning without breakdown", protocol: "chat_completions", model: "gpt-6.2-sol", path: "usage",
+			body:     `{"choices":[{"message":{"content":"Hello world"}}],"usage":{"completion_tokens":15002}}`,
+			reported: 15002, reason: "unsupported_output_reasoning",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var captured contextCheckOutputCapture
+			if test.stream {
+				for frame := range strings.SplitSeq(test.body, "\n") {
+					captured.observeStream(test.protocol, frame)
+				}
+			} else {
+				captured.observeResponse(test.protocol, []byte(test.body), test.path)
+			}
+			output := captured.estimate(test.protocol, test.model)
+			require.Equal(t, test.reason, output.Reason)
+			if test.reported < 0 {
+				assert.Nil(t, output.Reported)
+			} else {
+				require.NotNil(t, output.Reported)
+				assert.Equal(t, test.reported, *output.Reported)
+			}
+			assert.Equal(t, test.reasoning, output.Reasoning)
+			assert.Equal(t, test.anomaly, output.Anomaly)
+			if test.reason == "" {
+				require.NotNil(t, output.Reference)
+				reference := tokenkit.Count(test.model, test.visible)
+				assert.Equal(t, reference, *output.Reference)
+				assert.Equal(t, test.reported-test.reasoning-reference, output.Difference)
+			} else {
+				assert.Nil(t, output.Reference)
+			}
+		})
+	}
 }
 
 func TestChannelContextCheckEstimates(t *testing.T) {

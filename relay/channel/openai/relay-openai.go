@@ -155,6 +155,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 			}
 		}
 		if len(data) > 0 {
+			service.AppendChannelContextCheckStreamResponse(c, "chat_completions", data)
 			if lastStreamData != "" {
 				secondLastStreamData = lastStreamData
 			}
@@ -209,7 +210,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		if containStreamUsage {
 			input = usage.PromptTokens
 		}
-		service.RecordChannelContextCheck(c, "chat_completions", model, responseId, input, nil, "")
+		service.RecordChatChannelContextCheckStream(c, model, responseId, input, info.StreamStatus.EndReason == relaycommon.StreamEndReasonDone)
 	}
 	if !containStreamUsage {
 		usage = service.ResponseText2Usage(c, responseTextBuilder.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
@@ -332,7 +333,8 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 
 	info.ObserveResponseModel(simpleResponse.Model)
 	if len(simpleResponse.Choices) > 0 {
-		service.RecordChannelContextCheck(c, "chat_completions", simpleResponse.Model, simpleResponse.Id, simpleResponse.Usage.PromptTokens, nil, "")
+		service.RecordChannelContextCheck(c, "chat_completions", simpleResponse.Model, simpleResponse.Id,
+			simpleResponse.Usage.PromptTokens, responseBody, "usage")
 	}
 	emptyOutput := checkEmpty && simpleResponse.Usage.CompletionTokens == 0
 	for _, choice := range simpleResponse.Choices {

@@ -35,7 +35,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestRunChannelGroupMonitorGroupRetriesLikeRelay(t *testing.T) {
+func TestRunChannelGroupMonitorGroupDoesNotRetryDispatchedProbe(t *testing.T) {
 	db := setupChannelMonitorControllerTestDB(t)
 	withSelfUseModeEnabled(t)
 	service.InitHttpClient()
@@ -47,7 +47,7 @@ func TestRunChannelGroupMonitorGroupRetriesLikeRelay(t *testing.T) {
 	t.Cleanup(func() { constant.StreamingTimeout = originalStreamingTimeout })
 
 	originalRetryTimes := common.RetryTimes
-	common.RetryTimes = 1
+	common.RetryTimes = 10
 	t.Cleanup(func() { common.RetryTimes = originalRetryTimes })
 
 	user := model.User{
@@ -57,17 +57,11 @@ func TestRunChannelGroupMonitorGroupRetriesLikeRelay(t *testing.T) {
 	require.NoError(t, db.Create(&user).Error)
 
 	var requestCount atomic.Int64
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		requestCount.Add(1)
 		w.Header().Set("Content-Type", "text/event-stream")
-		if requestCount.Load() == 1 {
-			w.WriteHeader(http.StatusBadGateway)
-			_, err := w.Write([]byte(`{"error":{"message":"temporary failure"}}`))
-			assert.NoError(t, err)
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-		_, err := fmt.Fprint(w, "data: {\"id\":\"probe\",\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, err := w.Write([]byte(`{"error":{"message":"temporarily unavailable"}}`))
 		assert.NoError(t, err)
 	}))
 	t.Cleanup(upstream.Close)
@@ -102,33 +96,18 @@ func TestRunChannelGroupMonitorGroupRetriesLikeRelay(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	assert.Equal(t, int64(2), requestCount.Load())
+	assert.Equal(t, int64(1), requestCount.Load())
 	var execution model.ChannelGroupMonitorExecution
 	require.NoError(t, db.Where("run_id = ?", claim.RunId).First(&execution).Error)
-	assert.Equal(t, model.ChannelGroupMonitorResultSuccess, execution.Result)
+	assert.Equal(t, model.ChannelGroupMonitorResultUpstreamFailure, execution.Result)
+	assert.True(t, execution.RequestDispatched)
 	var logs []model.Log
 	require.NoError(t, db.Where("other LIKE ?", "%group-monitor-retry-run%").Order("created_at ASC").Find(&logs).Error)
-	require.Len(t, logs, 2)
-	var errorLog, consumeLog *model.Log
-	for index := range logs {
-		log := &logs[index]
-		if log.Type == model.LogTypeError {
-			errorLog = log
-		}
-		if log.Type == model.LogTypeConsume {
-			consumeLog = log
-		}
-	}
-	require.NotNil(t, errorLog)
-	require.NotNil(t, consumeLog)
-	assert.NotEqual(t, errorLog.ChannelId, consumeLog.ChannelId)
-	assert.True(t, errorLog.IsRetryAttempt)
-	assert.Equal(t, errorLog.RequestId, consumeLog.RequestId)
-	var other map[string]any
-	require.NoError(t, common.UnmarshalJsonStr(consumeLog.Other, &other))
-	adminInfo, ok := other["admin_info"].(map[string]any)
-	require.True(t, ok)
-	assert.Equal(t, []any{fmt.Sprintf("%d", errorLog.ChannelId), fmt.Sprintf("%d", consumeLog.ChannelId)}, adminInfo["use_channel"])
+	require.Len(t, logs, 1)
+	assert.Equal(t, model.LogTypeError, logs[0].Type)
+	assert.False(t, logs[0].IsRetryAttempt)
+	assert.Equal(t, execution.ChannelId, logs[0].ChannelId)
+	assert.Equal(t, execution.RequestId, logs[0].RequestId)
 }
 
 func TestRunChannelGroupMonitorGroupSkipsSetupFailureWithoutRetryBudget(t *testing.T) {
@@ -210,4 +189,24 @@ func TestRunChannelGroupMonitorGroupSkipsSetupFailureWithoutRetryBudget(t *testi
 	assert.Equal(t, model.LogTypeConsume, logs[0].Type)
 	assert.Equal(t, 1212, logs[0].ChannelId)
 	assert.NotEmpty(t, logs[0].RequestId)
+
+	// The first member still has no usable key, and the remaining member only
+	// accepts manual probes. The group is unavailable for a scheduled probe.
+	require.NoError(t, db.Create(&model.ChannelRatioMonitor{
+		ChannelId: 1212, AutoProbeDisabled: true,
+	}).Error)
+	claim.RunId = "group-monitor-exhausted-run"
+	claim.Trigger = model.ChannelGroupMonitorTriggerScheduled
+	require.NoError(t, runChannelGroupMonitorGroup(
+		t.Context(), claim,
+		model.ChannelGroupMonitorGroup{GroupName: "default", ProbeModel: "gpt-4.1"},
+		map[string][]string{"default": {"gpt-4.1"}}, user.Id, nil,
+	))
+	var exhausted model.ChannelGroupMonitorExecution
+	require.NoError(t, db.Where("run_id = ?", claim.RunId).First(&exhausted).Error)
+	assert.Equal(t, int64(1), requestCount.Load())
+	assert.Equal(t, model.ChannelGroupMonitorResultUnavailable, exhausted.Result)
+	assert.Equal(t, "no_available_route", exhausted.ErrorCode)
+	assert.False(t, exhausted.RequestDispatched)
+	assert.Zero(t, exhausted.ChannelId)
 }

@@ -173,6 +173,11 @@ const detectedRow = {
   repeated_attribution: true,
   repeated_estimate: false,
   max_difference: 135715,
+  output_estimate_checks: 4,
+  output_inconclusive: 0,
+  output_estimate_anomalies: 3,
+  repeated_output_estimate: true,
+  max_output_difference: 46250,
 }
 
 const estimatedRow = {
@@ -185,6 +190,10 @@ const estimatedRow = {
   estimate_checks: 3,
   repeated_attribution: false,
   max_difference: 46250,
+  output_estimate_checks: 3,
+  output_estimate_anomalies: 0,
+  repeated_output_estimate: false,
+  max_output_difference: 0,
 }
 
 const detectedSample = {
@@ -197,6 +206,13 @@ const detectedSample = {
   difference: 135715,
   method: 'attribution',
   anomaly: true,
+  output: {
+    reported: 50000,
+    reasoning: 10000,
+    reference: 3500,
+    difference: 36500,
+    anomaly: true,
+  },
 } as const
 const olderSample = {
   ...detectedSample,
@@ -226,7 +242,13 @@ function mockContextCheck() {
         protocol: 'claude_messages',
         estimate_anomalies: 1,
       },
-      { ...estimatedRow, channel_id: 31, estimate_anomalies: 0 },
+      {
+        ...estimatedRow,
+        channel_id: 31,
+        estimate_anomalies: 0,
+        output_estimate_anomalies: 1,
+        max_output_difference: 1500,
+      },
       { ...estimatedRow, channel_id: 77, model: '', estimate_anomalies: 0 },
     ],
     recent: [{ ...olderSample, channel_id: 88 }],
@@ -258,6 +280,7 @@ describe('用户请求统计弹窗', () => {
     ).toBeVisible()
     const repeated = screen.getByRole('button', { name: /^gpt-6\.2-sol/ })
     expect(within(repeated).getByText('重复归因异常')).toBeVisible()
+    expect(within(repeated).getByText('重复输出疑似偏高')).toBeVisible()
     expect(within(repeated).getByText('3 / 4')).toBeVisible()
     const belowThreshold = screen.getByRole('button', { name: /^gpt-5\.5/ })
     expect(within(belowThreshold).getByText('3 / 6')).toBeVisible()
@@ -299,6 +322,16 @@ describe('用户请求统计弹窗', () => {
     expect(
       screen.queryByRole('button', { name: /#31/ })
     ).not.toBeInTheDocument()
+    await user.selectOptions(
+      screen.getByRole('combobox', { name: '检测结果' }),
+      'output'
+    )
+    await user.click(screen.getByRole('button', { name: /主线路.*#31/ }))
+    expect(
+      within(screen.getByRole('button', { name: /^gpt-6\.2-sol/ })).getByText(
+        '输出疑似偏高'
+      )
+    ).toBeVisible()
   })
 
   test('展开模型后按协议加载样本，范围可切换并能从请求 ID 查日志', async () => {
@@ -320,6 +353,9 @@ describe('用户请求统计弹窗', () => {
     expect(sample).toBeVisible()
     await user.click(sample)
     expect(screen.getByText('context-check-1')).toBeVisible()
+    expect(screen.getByText('上游上报输出 Token')).toBeVisible()
+    expect(screen.getByText('50,000')).toBeVisible()
+    expect(screen.getByText('扣除推理后的输出差额')).toBeVisible()
     expect(
       screen.getByRole('button', { name: '复制上游响应 ID' })
     ).toBeVisible()

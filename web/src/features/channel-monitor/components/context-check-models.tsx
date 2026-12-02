@@ -29,7 +29,7 @@ import {
 import { ContextCheckSamples } from './context-check-samples'
 
 const modelColumns =
-  'grid-cols-3 gap-x-3 gap-y-1.5 md:grid-cols-[minmax(0,1.8fr)_repeat(3,minmax(0,0.65fr))]'
+  'grid-cols-4 gap-x-3 gap-y-1.5 md:grid-cols-[minmax(0,1.8fr)_repeat(4,minmax(0,0.65fr))]'
 
 function checkFraction(matched: number, checked: number): string {
   return checked > 0
@@ -69,8 +69,9 @@ export function ContextCheckModels(props: {
           aria-hidden='true'
         >
           <span className='text-left'>实际模型</span>
-          <span>归因异常</span>
-          <span>估算疑似</span>
+          <span>输入归因</span>
+          <span>输入疑似</span>
+          <span>输出疑似</span>
           <span>无法判定</span>
         </div>
         <ul className='divide-y' aria-label='实际模型'>
@@ -87,7 +88,7 @@ export function ContextCheckModels(props: {
                     modelColumns
                   )}
                 >
-                  <span className='col-span-3 flex min-w-0 items-start gap-2 md:col-span-1'>
+                  <span className='col-span-4 flex min-w-0 items-start gap-2 md:col-span-1'>
                     <ChevronRight
                       className='text-muted-foreground mt-0.5 size-3.5 group-aria-expanded:rotate-90'
                       aria-hidden='true'
@@ -126,12 +127,24 @@ export function ContextCheckModels(props: {
                             className='text-xs'
                           />
                         )}
+                        {model.output_estimate_anomalies > 0 && (
+                          <StatusBadge
+                            label={
+                              model.repeated_output_estimate
+                                ? '重复输出疑似偏高'
+                                : '输出疑似偏高'
+                            }
+                            variant='orange'
+                            copyable={false}
+                            className='text-xs'
+                          />
+                        )}
                       </span>
                     </span>
                   </span>
                   <span className='text-xs tabular-nums md:text-right'>
                     <span className='text-muted-foreground block md:sr-only'>
-                      归因异常
+                      输入归因
                     </span>
                     <span>
                       {checkFraction(
@@ -142,7 +155,7 @@ export function ContextCheckModels(props: {
                   </span>
                   <span className='text-xs tabular-nums md:text-right'>
                     <span className='text-muted-foreground block md:sr-only'>
-                      估算疑似
+                      输入疑似
                     </span>
                     <span>
                       {checkFraction(
@@ -153,9 +166,23 @@ export function ContextCheckModels(props: {
                   </span>
                   <span className='text-xs tabular-nums md:text-right'>
                     <span className='text-muted-foreground block md:sr-only'>
+                      输出疑似
+                    </span>
+                    <span>
+                      {checkFraction(
+                        model.output_estimate_anomalies,
+                        model.output_estimate_checks
+                      )}
+                    </span>
+                  </span>
+                  <span className='text-xs tabular-nums md:text-right'>
+                    <span className='text-muted-foreground block md:sr-only'>
                       无法判定
                     </span>
-                    <span>{formatNumber(model.inconclusive)}</span>
+                    <span>
+                      {formatNumber(model.inconclusive)} 输入 ·{' '}
+                      {formatNumber(model.output_inconclusive)} 输出
+                    </span>
                   </span>
                 </CollapsibleTrigger>
                 <CollapsibleContent className='space-y-3 border-t px-3 py-2.5'>
@@ -252,9 +279,19 @@ function ContextCheckModelDetails(props: {
         )}{' '}
         · 估算疑似{' '}
         {checkFraction(selected.estimate_anomalies, selected.estimate_checks)} ·
-        无法判定 {formatNumber(selected.inconclusive)} · 最大差额{' '}
+        输出疑似{' '}
+        {checkFraction(
+          selected.output_estimate_anomalies,
+          selected.output_estimate_checks
+        )}{' '}
+        · 无法判定 {formatNumber(selected.inconclusive)} 输入 ·{' '}
+        {formatNumber(selected.output_inconclusive)} 输出 · 最大输入差额{' '}
         {selected.attribution_checks + selected.estimate_checks > 0
           ? `${formatNumber(selected.max_difference)} Token`
+          : '—'}
+        · 最大输出差额{' '}
+        {selected.output_estimate_checks > 0
+          ? `${formatNumber(selected.max_output_difference)} Token`
           : '—'}
       </p>
       <ContextCheckSamples

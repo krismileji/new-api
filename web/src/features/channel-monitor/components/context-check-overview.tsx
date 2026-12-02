@@ -129,10 +129,12 @@ export function ContextCheckOverview(props: {
                     const affected = channel.models.filter(
                       (model) =>
                         model.attribution_anomalies > 0 ||
-                        model.estimate_anomalies > 0
+                        model.estimate_anomalies > 0 ||
+                        model.output_estimate_anomalies > 0
                     ).length
                     const unresolved = channel.models.some(
-                      (model) => model.inconclusive > 0
+                      (model) =>
+                        model.inconclusive > 0 || model.output_inconclusive > 0
                     )
                     let status = '样本未见异常'
                     if (affected > 0) {

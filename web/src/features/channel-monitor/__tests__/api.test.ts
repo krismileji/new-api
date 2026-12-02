@@ -41,6 +41,71 @@ import {
   updateChannelMonitorSmartScheduleChannelPrimaryRule,
   updateChannelMonitorSmartScheduleRouteConfig,
 } from '../api'
+import { getContextCheck } from '../lib/context-check'
+
+test('keeps input-only context check reports usable during a rolling upgrade', async () => {
+  const originalAdapter = api.defaults.adapter
+  const inputOnlyRow = {
+    channel_id: 7,
+    model: 'gpt-4.1',
+    protocol: 'chat_completions',
+    checked: 3,
+    attribution_checks: 0,
+    estimate_checks: 3,
+    inconclusive: 0,
+    attribution_anomalies: 0,
+    estimate_anomalies: 2,
+    repeated_attribution: false,
+    repeated_estimate: false,
+    max_difference: 30000,
+  }
+  const outputRow = {
+    output_estimate_checks: 2,
+    output_inconclusive: 1,
+    output_estimate_anomalies: 1,
+    repeated_output_estimate: true,
+    max_output_difference: 1500,
+  }
+  const adapter: AxiosAdapter = async (config) => ({
+    data: {
+      success: true,
+      data: {
+        config: {
+          enabled: true,
+          window_minutes: 5,
+          max_checks: 5,
+          anomaly_count: 1,
+          retention_days: 7,
+        },
+        rows: [inputOnlyRow, { ...inputOnlyRow, ...outputRow, channel_id: 8 }],
+        recent: [],
+        instance_dropped: 0,
+      },
+    },
+    status: 200,
+    statusText: 'OK',
+    headers: {},
+    config,
+  })
+  api.defaults.adapter = adapter
+
+  try {
+    const report = await getContextCheck()
+    assert.deepEqual(report.rows, [
+      {
+        ...inputOnlyRow,
+        output_estimate_checks: 0,
+        output_inconclusive: 0,
+        output_estimate_anomalies: 0,
+        repeated_output_estimate: false,
+        max_output_difference: 0,
+      },
+      { ...inputOnlyRow, ...outputRow, channel_id: 8 },
+    ])
+  } finally {
+    api.defaults.adapter = originalAdapter
+  }
+})
 
 test('saves the configured status display window', async () => {
   const originalAdapter = api.defaults.adapter

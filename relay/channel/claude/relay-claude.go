@@ -96,6 +96,7 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 	if claudeError := claudeResponse.GetClaudeError(); claudeError != nil && claudeError.Type != "" {
 		return types.WithClaudeError(*claudeError, http.StatusInternalServerError)
 	}
+	service.AppendChannelContextCheckStreamResponse(c, "claude_messages", data)
 	if claudeResponse.Type == "message_start" && claudeResponse.Message != nil {
 		info.ObserveResponseModel(claudeResponse.Message.Model)
 	}
@@ -276,7 +277,7 @@ func HandleStreamFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, clau
 	if claudeInfo.Done && claudeInfo.Usage != nil {
 		usage := claudeInfo.Usage
 		service.RecordClaudeChannelContextCheck(c, info.UpstreamModelName, claudeInfo.ResponseId,
-			usage.PromptTokens, usage.PromptTokensDetails.CachedTokens, usage.PromptTokensDetails.CacheCreationTokensTotal())
+			usage.PromptTokens, usage.PromptTokensDetails.CachedTokens, usage.PromptTokensDetails.CacheCreationTokensTotal(), nil)
 	}
 	// Claude input_tokens excludes cache reads and writes, so a fully cached
 	// prompt reports zero input; the prompt is uncounted only when the total
@@ -377,7 +378,7 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 	if claudeResponse.Usage != nil {
 		usage := claudeResponse.Usage
 		service.RecordClaudeChannelContextCheck(c, claudeResponse.Model, claudeResponse.Id,
-			usage.InputTokens, usage.CacheReadInputTokens, usage.GetCacheCreationTotalTokens())
+			usage.InputTokens, usage.CacheReadInputTokens, usage.GetCacheCreationTotalTokens(), data)
 		claudeInfo.Usage.PromptTokens = claudeResponse.Usage.InputTokens
 		claudeInfo.Usage.CompletionTokens = claudeResponse.Usage.OutputTokens
 		claudeInfo.Usage.TotalTokens = claudeResponse.Usage.InputTokens + claudeResponse.Usage.OutputTokens
@@ -390,6 +391,8 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 		claudeInfo.Usage.PromptTokensDetails.CachedCreationTokens = claudeResponse.Usage.CacheCreationInputTokens
 		claudeInfo.Usage.ClaudeCacheCreation5mTokens = claudeResponse.Usage.GetCacheCreation5mTokens()
 		claudeInfo.Usage.ClaudeCacheCreation1hTokens = claudeResponse.Usage.GetCacheCreation1hTokens()
+	} else {
+		service.RecordClaudeChannelContextCheck(c, claudeResponse.Model, claudeResponse.Id, 0, 0, 0, data)
 	}
 	var responseData []byte
 	switch info.RelayFormat {
