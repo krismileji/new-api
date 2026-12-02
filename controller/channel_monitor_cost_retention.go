@@ -47,8 +47,6 @@ type channelMonitorCostRetentionTaskResult struct {
 	SmartScheduleProbeTaskCutoff        int64 `json:"smart_schedule_probe_task_cutoff"`
 	CleanupTaskRetentionDays            int   `json:"cleanup_task_retention_days"`
 	CleanupTaskCutoff                   int64 `json:"cleanup_task_cutoff"`
-	ModelDetectionTaskRetentionDays     int   `json:"model_detection_task_retention_days"`
-	ModelDetectionTaskCutoff            int64 `json:"model_detection_task_cutoff"`
 	ChannelTestTaskRetentionDays        int   `json:"channel_test_task_retention_days"`
 	ChannelTestTaskCutoff               int64 `json:"channel_test_task_cutoff"`
 	ModelUpdateTaskRetentionDays        int   `json:"model_update_task_retention_days"`
@@ -61,13 +59,10 @@ type channelMonitorCostRetentionTaskResult struct {
 	GroupMonitorRetentionCutoff         int64 `json:"group_monitor_retention_cutoff"`
 	StatusProbeExecutionsDeleted        int64 `json:"status_probe_executions_deleted"`
 	GroupMonitorExecutionsDeleted       int64 `json:"group_monitor_executions_deleted"`
-	ModelDetectionRetentionDays         int   `json:"model_detection_retention_days"`
-	ModelDetectionCutoff                int64 `json:"model_detection_cutoff"`
 	BudgetExhausted                     bool  `json:"budget_exhausted"`
 	model.ChannelMonitorDailyRetentionResult
 	model.ChannelMonitorCostRetentionResult
 	model.ChannelMonitorHistoryRetentionResult
-	model.ChannelModelDetectionRetentionResult
 }
 
 type channelMonitorCleanupSettings struct {
@@ -216,13 +211,11 @@ func loadChannelMonitorRetentionSettings(ctx context.Context) (channelMonitorSet
 		SmartScheduleTaskRetentionDays:        defaultChannelMonitorSmartScheduleTaskRetentionDays,
 		SmartScheduleProbeTaskRetentionDays:   defaultChannelMonitorSmartScheduleProbeTaskRetentionDays,
 		CleanupTaskRetentionDays:              defaultChannelMonitorCleanupTaskRetentionDays,
-		ModelDetectionTaskRetentionDays:       defaultChannelMonitorModelDetectionTaskRetentionDays,
 		ChannelTestTaskRetentionDays:          defaultChannelMonitorChannelTestTaskRetentionDays,
 		ModelUpdateTaskRetentionDays:          defaultChannelMonitorModelUpdateTaskRetentionDays,
 		RatioHistoryRetentionDays:             defaultChannelMonitorRatioHistoryRetentionDays,
 		StatusProbeHistoryRetentionDays:       defaultChannelMonitorStatusProbeHistoryRetentionDays,
 		GroupMonitorRetentionDays:             defaultChannelMonitorGroupMonitorRetentionDays,
-		ModelDetectionRetentionDays:           model.ChannelModelDetectionDefaultRetentionDays,
 		SmartSchedulePerformanceWindowMinutes: defaultChannelMonitorSmartSchedulePerformanceWindowMinutes,
 	}
 	var options []model.Option
@@ -238,13 +231,11 @@ func loadChannelMonitorRetentionSettings(ctx context.Context) (channelMonitorSet
 		channelMonitorSmartScheduleTaskRetentionDaysOption,
 		channelMonitorSmartScheduleProbeTaskRetentionDaysOption,
 		channelMonitorCleanupTaskRetentionDaysOption,
-		channelMonitorModelDetectionTaskRetentionDaysOption,
 		channelMonitorChannelTestTaskRetentionDaysOption,
 		channelMonitorModelUpdateTaskRetentionDaysOption,
 		channelMonitorRatioHistoryRetentionDaysOption,
 		channelMonitorStatusProbeHistoryRetentionDaysOption,
 		channelMonitorGroupMonitorRetentionDaysOption,
-		channelMonitorModelDetectionRetentionDaysOption,
 		channelMonitorSmartSchedulePerformanceWindowOption,
 		channelMonitorSmartScheduleGroupPoliciesOption,
 	}
@@ -322,12 +313,6 @@ func loadChannelMonitorRetentionSettings(ctx context.Context) (channelMonitorSet
 				return channelMonitorSettings{}, fmt.Errorf("渠道监控保留配置 %s 无效", option.Key)
 			}
 			settings.CleanupTaskRetentionDays = days
-		case channelMonitorModelDetectionTaskRetentionDaysOption:
-			days, err := strconv.Atoi(option.Value)
-			if err != nil || days < minChannelMonitorCostRetentionDays || days > maxChannelMonitorCostRetentionDays {
-				return channelMonitorSettings{}, fmt.Errorf("渠道监控保留配置 %s 无效", option.Key)
-			}
-			settings.ModelDetectionTaskRetentionDays = days
 		case channelMonitorChannelTestTaskRetentionDaysOption:
 			days, err := strconv.Atoi(option.Value)
 			if err != nil || days < minChannelMonitorCostRetentionDays || days > maxChannelMonitorCostRetentionDays {
@@ -359,13 +344,6 @@ func loadChannelMonitorRetentionSettings(ctx context.Context) (channelMonitorSet
 				return channelMonitorSettings{}, fmt.Errorf("渠道监控保留配置 %s 无效", option.Key)
 			}
 			settings.GroupMonitorRetentionDays = days
-		case channelMonitorModelDetectionRetentionDaysOption:
-			days, err := strconv.Atoi(option.Value)
-			if err != nil || days < model.ChannelModelDetectionMinRetentionDays ||
-				days > model.ChannelModelDetectionMaxRetentionDays {
-				return channelMonitorSettings{}, fmt.Errorf("渠道监控保留配置 %s 无效", option.Key)
-			}
-			settings.ModelDetectionRetentionDays = days
 		case channelMonitorSmartSchedulePerformanceWindowOption:
 			minutes, err := strconv.Atoi(option.Value)
 			if err == nil && isChannelMonitorSmartScheduleWindowSupported(minutes) {
@@ -441,13 +419,10 @@ func (channelMonitorCostRetentionTaskHandler) Run(ctx context.Context, task *mod
 	smartScheduleTaskCutoff := channelMonitorHistoryRetentionCutoff(now, settings.SmartScheduleTaskRetentionDays)
 	smartScheduleProbeTaskCutoff := channelMonitorHistoryRetentionCutoff(now, settings.SmartScheduleProbeTaskRetentionDays)
 	cleanupTaskCutoff := channelMonitorHistoryRetentionCutoff(now, settings.CleanupTaskRetentionDays)
-	modelDetectionTaskCutoff := channelMonitorHistoryRetentionCutoff(now, settings.ModelDetectionTaskRetentionDays)
 	channelTestTaskCutoff := channelMonitorHistoryRetentionCutoff(now, settings.ChannelTestTaskRetentionDays)
 	modelUpdateTaskCutoff := channelMonitorHistoryRetentionCutoff(now, settings.ModelUpdateTaskRetentionDays)
 	statusProbeHistoryCutoff := channelMonitorHistoryRetentionCutoff(now, settings.StatusProbeHistoryRetentionDays)
 	groupMonitorRetentionCutoff := channelMonitorHistoryRetentionCutoff(now, settings.GroupMonitorRetentionDays)
-	modelDetectionRetentionDays := settings.ModelDetectionRetentionDays
-	modelDetectionCutoff := channelMonitorHistoryRetentionCutoff(now, modelDetectionRetentionDays)
 	result := channelMonitorCostRetentionTaskResult{
 		RetentionDays:                       settings.CostRetentionDays,
 		Cutoff:                              costCutoff,
@@ -473,38 +448,17 @@ func (channelMonitorCostRetentionTaskHandler) Run(ctx context.Context, task *mod
 		SmartScheduleProbeTaskCutoff:        smartScheduleProbeTaskCutoff,
 		CleanupTaskRetentionDays:            settings.CleanupTaskRetentionDays,
 		CleanupTaskCutoff:                   cleanupTaskCutoff,
-		ModelDetectionTaskRetentionDays:     settings.ModelDetectionTaskRetentionDays,
 		ChannelTestTaskRetentionDays:        settings.ChannelTestTaskRetentionDays,
 		ChannelTestTaskCutoff:               channelTestTaskCutoff,
 		ModelUpdateTaskRetentionDays:        settings.ModelUpdateTaskRetentionDays,
 		ModelUpdateTaskCutoff:               modelUpdateTaskCutoff,
-		ModelDetectionTaskCutoff:            modelDetectionTaskCutoff,
 		RatioHistoryRetentionDays:           settings.RatioHistoryRetentionDays,
 		RatioHistoryCutoff:                  historyCutoffs.RatioHistory,
 		StatusProbeHistoryRetentionDays:     settings.StatusProbeHistoryRetentionDays,
 		StatusProbeHistoryCutoff:            statusProbeHistoryCutoff,
 		GroupMonitorRetentionDays:           settings.GroupMonitorRetentionDays,
 		GroupMonitorRetentionCutoff:         groupMonitorRetentionCutoff,
-		ModelDetectionRetentionDays:         modelDetectionRetentionDays,
-		ModelDetectionCutoff:                modelDetectionCutoff,
 	}
-	modelDetectionDeleted, err := model.DeleteChannelModelDetectionHistoryBefore(
-		ctx,
-		modelDetectionCutoff,
-		batchSize,
-		cleanupBudget.Slice(5),
-	)
-	result.ChannelModelDetectionRetentionResult = modelDetectionDeleted
-	if err != nil {
-		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, result, err)
-		return
-	}
-	if modelDetectionDeleted.CostEventRowsDeleted > 0 ||
-		modelDetectionDeleted.ExecutionRowsDeleted > 0 ||
-		modelDetectionDeleted.RunRowsDeleted > 0 {
-		service.NotifyChannelModelDetectionOverviewChanged()
-	}
-	result.BudgetExhausted = modelDetectionDeleted.Incomplete
 	historyDeleted, err := model.DeleteChannelMonitorHistoryBeforeWithTaskCutoffs(
 		ctx,
 		historyCutoffs,
@@ -512,7 +466,6 @@ func (channelMonitorCostRetentionTaskHandler) Run(ctx context.Context, task *mod
 			model.SystemTaskTypeChannelRatioMonitor,
 			upstreamAutomationTaskType,
 			upstreamAccountBalanceTaskType,
-			model.SystemTaskTypeChannelModelDetection,
 			model.SystemTaskTypeChannelTest,
 			model.SystemTaskTypeModelUpdate,
 			channelMonitorSmartScheduleTaskType,
@@ -520,15 +473,14 @@ func (channelMonitorCostRetentionTaskHandler) Run(ctx context.Context, task *mod
 			channelMonitorCostRetentionTaskType,
 		},
 		map[string]int64{
-			model.SystemTaskTypeChannelRatioMonitor:   ratioMonitorTaskCutoff,
-			upstreamAutomationTaskType:                ratioMonitorTaskCutoff,
-			upstreamAccountBalanceTaskType:            ratioMonitorTaskCutoff,
-			model.SystemTaskTypeChannelModelDetection: modelDetectionTaskCutoff,
-			model.SystemTaskTypeChannelTest:           channelTestTaskCutoff,
-			model.SystemTaskTypeModelUpdate:           modelUpdateTaskCutoff,
-			channelMonitorSmartScheduleTaskType:       smartScheduleTaskCutoff,
-			channelMonitorSmartScheduleProbeTaskType:  smartScheduleProbeTaskCutoff,
-			channelMonitorCostRetentionTaskType:       cleanupTaskCutoff,
+			model.SystemTaskTypeChannelRatioMonitor:  ratioMonitorTaskCutoff,
+			upstreamAutomationTaskType:               ratioMonitorTaskCutoff,
+			upstreamAccountBalanceTaskType:           ratioMonitorTaskCutoff,
+			model.SystemTaskTypeChannelTest:          channelTestTaskCutoff,
+			model.SystemTaskTypeModelUpdate:          modelUpdateTaskCutoff,
+			channelMonitorSmartScheduleTaskType:      smartScheduleTaskCutoff,
+			channelMonitorSmartScheduleProbeTaskType: smartScheduleProbeTaskCutoff,
+			channelMonitorCostRetentionTaskType:      cleanupTaskCutoff,
 		},
 		batchSize,
 		cleanupBudget.Slice(4),

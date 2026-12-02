@@ -12,7 +12,7 @@ import (
 )
 
 // Logical channel groups are an administrative identity shared only by the
-// smart-scheduling, status-probe, and model-detection flows. Physical channel
+// smart-scheduling and status-probe flows. Physical channel
 // data (credentials, billing, monitoring, balance, ratio, and concurrency)
 // remains keyed by Channel.Id.
 const (
@@ -28,15 +28,15 @@ const (
 )
 
 var (
-	ErrChannelLogicalGroupInvalidName       = errors.New("逻辑渠道组名称不能为空")
-	ErrChannelLogicalGroupInvalidRemark    = errors.New("逻辑渠道组备注过长")
-	ErrChannelLogicalGroupInvalidStatus    = errors.New("逻辑渠道组状态无效")
-	ErrChannelLogicalGroupInvalidRevision  = errors.New("逻辑渠道组 revision 无效")
-	ErrChannelLogicalGroupInvalidWeight    = errors.New("逻辑渠道组成员 weight 超出范围")
-	ErrChannelLogicalGroupInvalidMember    = errors.New("逻辑渠道组成员无效")
-	ErrChannelLogicalGroupDuplicateMember  = errors.New("逻辑渠道组成员不能重复")
-	ErrChannelLogicalGroupEmptyMembers     = errors.New("逻辑渠道组至少需要一个成员")
-	ErrChannelLogicalGroupRevisionConflict  = errors.New("逻辑渠道组 revision 冲突")
+	ErrChannelLogicalGroupInvalidName        = errors.New("逻辑渠道组名称不能为空")
+	ErrChannelLogicalGroupInvalidRemark      = errors.New("逻辑渠道组备注过长")
+	ErrChannelLogicalGroupInvalidStatus      = errors.New("逻辑渠道组状态无效")
+	ErrChannelLogicalGroupInvalidRevision    = errors.New("逻辑渠道组 revision 无效")
+	ErrChannelLogicalGroupInvalidWeight      = errors.New("逻辑渠道组成员 weight 超出范围")
+	ErrChannelLogicalGroupInvalidMember      = errors.New("逻辑渠道组成员无效")
+	ErrChannelLogicalGroupDuplicateMember    = errors.New("逻辑渠道组成员不能重复")
+	ErrChannelLogicalGroupEmptyMembers       = errors.New("逻辑渠道组至少需要一个成员")
+	ErrChannelLogicalGroupRevisionConflict   = errors.New("逻辑渠道组 revision 冲突")
 	ErrChannelLogicalGroupInvalidFingerprint = errors.New("逻辑渠道组成员地址摘要无效")
 )
 

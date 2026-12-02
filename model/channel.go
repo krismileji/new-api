@@ -55,7 +55,7 @@ type Channel struct {
 	HeaderOverride    *string `json:"header_override" gorm:"type:text"`
 	Remark            *string `json:"remark" gorm:"type:varchar(255)" validate:"max=255"`
 	// LogicalChannelID identifies the optional logical channel group used by
-	// shared scheduling, status probing, and model detection. Ordinary channel
+	// shared scheduling and status probing. Ordinary channel
 	// monitoring, costs, balance, ratio, and concurrency continue to use Id.
 	LogicalChannelID *int64 `json:"-" gorm:"bigint;index"`
 	// add after v0.8.5

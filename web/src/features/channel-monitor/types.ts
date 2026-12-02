@@ -812,14 +812,12 @@ export type ChannelMonitorSettings = {
   smart_schedule_task_retention_days: number
   smart_schedule_probe_task_retention_days: number
   cleanup_task_retention_days: number
-  model_detection_task_retention_days: number
   channel_test_task_retention_days: number
   model_update_task_retention_days: number
   task_keep_latest_count?: number
   ratio_history_retention_days: number
   status_probe_history_retention_days: number
   group_monitor_retention_days: number
-  model_detection_retention_days: number
   cleanup_enabled: boolean
   cleanup_batch_size: number
   cleanup_budget_seconds: number

@@ -590,7 +590,7 @@ func updateChannelUpstreamModelSettings(channel *model.Channel, settings dto.Cha
 		return err
 	}
 	if updateModels {
-		service.NotifyChannelModelDetectionOverviewChanged()
+		model.NotifyChannelStatusProbeOverviewChanged()
 	}
 	return nil
 }

@@ -16,8 +16,6 @@ func TestUpdateGroupedChannelPartialPatchPreservesEffectiveAddress(t *testing.T)
 	db := setupModelListControllerTestDB(t)
 	require.NoError(t, db.AutoMigrate(
 		&model.ChannelLogicalGroup{}, &model.ChannelLogicalGroupMember{},
-		&model.ChannelModelDetectionConfig{}, &model.ChannelModelDetectionTarget{},
-		&model.ChannelModelDetectionLogicalConfig{}, &model.ChannelModelDetectionLogicalTarget{},
 	))
 	address := "https://shared.example.com/v1"
 	weight := uint(10)

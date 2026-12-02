@@ -7,7 +7,7 @@ import (
 )
 
 // LogicalChannelSelectionSnapshot is the immutable relation snapshot used by
-// the shared smart-scheduling, status-probe, and model-detection paths. It is
+// the shared smart-scheduling and status-probe paths. It is
 // an alias so callers can make the selection boundary explicit without
 // copying the runtime snapshot returned by GetLogicalChannelSelectionSnapshot.
 type LogicalChannelSelectionSnapshot = LogicalChannelGroupSnapshot

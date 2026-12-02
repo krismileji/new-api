@@ -2,7 +2,7 @@ package service
 
 import "github.com/QuantumNous/new-api/model"
 
-// Runtime snapshot aliases keep scheduling, status-probe and model-detection
+// Runtime snapshot aliases keep scheduling and status-probe
 // callers on a service-level contract while the cache remains model-owned.
 type LogicalChannelIdentity = model.LogicalChannelIdentity
 type LogicalChannelMemberSnapshot = model.LogicalChannelMemberSnapshot

@@ -508,21 +508,22 @@ func migrateDB() error {
 		&ChannelGroupMonitorConfig{},
 		&ChannelGroupMonitorState{},
 		&ChannelGroupMonitorExecution{},
-		&ChannelModelDetectionGlobalConfig{},
-		&ChannelModelDetectionConfig{},
-		&ChannelModelDetectionTarget{},
-		&ChannelModelDetectionLogicalConfig{},
-		&ChannelModelDetectionLogicalTarget{},
-		&ChannelModelDetectionBatch{},
-		&ChannelModelDetectionRun{},
-		&ChannelModelDetectionExecution{},
-		&ChannelModelDetectionCostEvent{},
 		&CasbinRule{},
 		&AuthzRole{},
 		&UserAccessToken{},
 	)
 	if err != nil {
 		return err
+	}
+	if err := DB.Model(&SystemTask{}).
+		Where("type = ? AND status IN ?", SystemTaskTypeChannelModelDetection, activeSystemTaskStatuses()).
+		Updates(map[string]any{
+			"status":     SystemTaskStatusFailed,
+			"active_key": nil,
+			"error":      "模型检测功能已下线",
+			"updated_at": common.GetTimestamp(),
+		}).Error; err != nil {
+		return fmt.Errorf("结束旧模型检测任务: %w", err)
 	}
 	if err := InitializeUserAuthVersions(); err != nil {
 		return err

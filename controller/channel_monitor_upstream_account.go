@@ -322,7 +322,7 @@ func SaveChannelMonitorUpstreamAccount(c *gin.Context) {
 			_ = service.ConfigureChannelBalanceEstimate(c.Request.Context(), member)
 		}
 	}
-	service.NotifyChannelModelDetectionOverviewChanged()
+	model.NotifyChannelStatusProbeOverviewChanged()
 	recordManageAudit(c, "channel.upstream_account_save", map[string]any{"account_id": account.ID, "channel_ids": input.ChannelIDs})
 	view, err := channelMonitorAccountView(c.Request.Context(), account)
 	if err != nil {

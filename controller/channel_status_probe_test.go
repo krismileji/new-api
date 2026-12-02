@@ -426,7 +426,7 @@ func setupChannelStatusProbeControllerTest(t *testing.T) *model.Channel {
 	t.Helper()
 	drainChannelStatusProbeWorkerWake()
 	db := setupChannelMonitorControllerTestDB(t)
-	notifyChannelStatusProbeOverviewChanged()
+	model.NotifyChannelStatusProbeOverviewChanged()
 	require.NoError(t, db.AutoMigrate(
 		&model.ChannelStatusProbeConfig{},
 		&model.ChannelStatusProbeState{},

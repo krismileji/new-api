@@ -76,7 +76,6 @@ import { cn } from '@/lib/utils'
 import {
   fetchChannelMonitorUpstreamBalance,
   fetchChannelMonitorUpstreamRatio,
-  getChannelModelDetectionOverview,
   getChannelMonitorTodaySuccess,
   updateChannelMonitorSmartScheduleChannelConfig,
   updateMonitoredChannelStatus,
@@ -128,13 +127,11 @@ import {
   formatChannelMonitorResolutionRate,
   formatMonitorRatio,
 } from './lib/format'
-import { isChannelModelDetectionRunActive } from './lib/model-detection'
 import { aggregateChannelMonitorPerformanceByChannel } from './lib/performance'
 import { formatProfitMoney } from './lib/profit-format'
 import {
   CHANNEL_MONITOR_MANUAL_REFRESH_QUERY_OPTIONS,
   CHANNEL_MONITOR_SMART_SCHEDULE_QUERY_KEY,
-  getChannelMonitorActiveRefetchInterval,
   getChannelMonitorManualRefreshScopeKey,
   getChannelMonitorOverviewQueryOptions,
   getChannelMonitorPerformanceQueryOptions,
@@ -164,8 +161,6 @@ import {
   DEFAULT_CHANNEL_MONITOR_DAILY_METRIC_RETENTION_DAYS,
   DEFAULT_CHANNEL_MONITOR_EXECUTION_DETAIL_RETENTION_DAYS,
   DEFAULT_CHANNEL_MONITOR_GROUP_MONITOR_RETENTION_DAYS,
-  DEFAULT_CHANNEL_MONITOR_MODEL_DETECTION_RETENTION_DAYS,
-  DEFAULT_CHANNEL_MONITOR_MODEL_DETECTION_TASK_RETENTION_DAYS,
   DEFAULT_CHANNEL_MONITOR_MODEL_UPDATE_TASK_RETENTION_DAYS,
   DEFAULT_CHANNEL_MONITOR_RATIO_MONITOR_TASK_RETENTION_DAYS,
   DEFAULT_CHANNEL_MONITOR_RATIO_HISTORY_RETENTION_DAYS,
@@ -259,17 +254,11 @@ const LazyChannelStatusProbeView = lazy(() =>
     default: module.ChannelStatusProbeView,
   }))
 )
-const LazyChannelModelDetectionView = lazy(() =>
-  import('./components/channel-model-detection-workspace').then((module) => ({
-    default: module.ChannelModelDetectionWorkspace,
-  }))
-)
 type MonitorView =
   | 'channels'
   | 'groups'
   | 'models'
   | 'status-probe'
-  | 'model-detection'
   | 'smart-schedule'
 type ChannelUpstreamFilter = 'all' | ChannelMonitorUpstreamType
 type ChannelDialogType =
@@ -328,8 +317,6 @@ const DEFAULT_CHANNEL_MONITOR_SETTINGS: ChannelMonitorSettings = {
     DEFAULT_CHANNEL_MONITOR_SMART_SCHEDULE_PROBE_TASK_RETENTION_DAYS,
   cleanup_task_retention_days:
     DEFAULT_CHANNEL_MONITOR_CLEANUP_TASK_RETENTION_DAYS,
-  model_detection_task_retention_days:
-    DEFAULT_CHANNEL_MONITOR_MODEL_DETECTION_TASK_RETENTION_DAYS,
   channel_test_task_retention_days:
     DEFAULT_CHANNEL_MONITOR_CHANNEL_TEST_TASK_RETENTION_DAYS,
   model_update_task_retention_days:
@@ -340,8 +327,6 @@ const DEFAULT_CHANNEL_MONITOR_SETTINGS: ChannelMonitorSettings = {
     DEFAULT_CHANNEL_MONITOR_STATUS_PROBE_HISTORY_RETENTION_DAYS,
   group_monitor_retention_days:
     DEFAULT_CHANNEL_MONITOR_GROUP_MONITOR_RETENTION_DAYS,
-  model_detection_retention_days:
-    DEFAULT_CHANNEL_MONITOR_MODEL_DETECTION_RETENTION_DAYS,
   cleanup_enabled: DEFAULT_CHANNEL_MONITOR_CLEANUP_ENABLED,
   cleanup_batch_size: DEFAULT_CHANNEL_MONITOR_CLEANUP_BATCH_SIZE,
   cleanup_budget_seconds: DEFAULT_CHANNEL_MONITOR_CLEANUP_BUDGET_SECONDS,
@@ -570,22 +555,6 @@ function ChannelMonitorContent() {
   const smartScheduleDetailQuery = useQuery({
     ...getChannelMonitorSmartScheduleQueryOptions(true),
     enabled: view === 'smart-schedule',
-  })
-  const modelDetectionQuery = useQuery({
-    queryKey: ['channel-monitor', 'model-detection', 'overview'],
-    queryFn: getChannelModelDetectionOverview,
-    enabled: view === 'model-detection',
-    staleTime: 0,
-    ...CHANNEL_MONITOR_MANUAL_REFRESH_QUERY_OPTIONS,
-    refetchOnMount: 'always',
-    refetchInterval: (modelDetectionOverviewQuery) =>
-      getChannelMonitorActiveRefetchInterval(
-        modelDetectionOverviewQuery.state.data?.data.channels.some(
-          (channel) =>
-            channel.active_run != null &&
-            isChannelModelDetectionRunActive(channel.active_run.status)
-        ) ?? false
-      ),
   })
   const groupMonitorSettingsQuery = useQuery({
     queryKey: ['channel-monitor', 'group-monitor', 'settings'],
@@ -1206,9 +1175,7 @@ function ChannelMonitorContent() {
               smartScheduleHasProbing={smartScheduleHasProbing}
             />
 
-            {view !== 'smart-schedule' &&
-            view !== 'status-probe' &&
-            view !== 'model-detection' ? (
+            {view !== 'smart-schedule' && view !== 'status-probe' ? (
               <div className='flex w-full flex-col gap-2 sm:flex-row sm:flex-wrap lg:max-w-5xl lg:justify-end'>
                 {view === 'channels' && (
                   <ToggleGroup
@@ -1429,9 +1396,7 @@ function ChannelMonitorContent() {
             ) : null}
           </div>
 
-          {view !== 'smart-schedule' &&
-          view !== 'status-probe' &&
-          view !== 'model-detection' ? (
+          {view !== 'smart-schedule' && view !== 'status-probe' ? (
             <ChannelMonitorPrivate fallback={null}>
               <ChannelMonitorPerformanceCoverageAlert
                 coverage={performanceQuery.data?.data.metric_coverage}
@@ -1607,41 +1572,6 @@ function ChannelMonitorContent() {
                     channelOrder={channelDisplayOrder}
                     groupOrder={groupOrder}
                     onActionComplete={refreshChannelMonitorAfterAction}
-                  />
-                </Suspense>
-              )}
-            </ChannelMonitorPrivate>
-          </TabsContent>
-          <TabsContent value='model-detection'>
-            <ChannelMonitorPrivate fallback={<ChannelMonitorPrivacyNotice />}>
-              {view === 'model-detection' && (
-                <Suspense
-                  fallback={
-                    <div className='grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3'>
-                      {Array.from({ length: 6 }, (_, index) => (
-                        <Skeleton
-                          key={index}
-                          className='h-[25rem] rounded-lg'
-                        />
-                      ))}
-                    </div>
-                  }
-                >
-                  <LazyChannelModelDetectionView
-                    channelOrder={channelDisplayOrder}
-                    groupOrder={groupOrder}
-                    onActionComplete={refreshChannelMonitorAfterAction}
-                    overview={modelDetectionQuery.data?.data}
-                    loading={modelDetectionQuery.isLoading}
-                    refreshing={modelDetectionQuery.isFetching}
-                    error={
-                      modelDetectionQuery.isError
-                        ? '模型检测数据加载失败，请稍后重试'
-                        : null
-                    }
-                    onRefresh={() => {
-                      void modelDetectionQuery.refetch()
-                    }}
                   />
                 </Suspense>
               )}
@@ -1904,7 +1834,7 @@ function ChannelMonitorContent() {
         )}
         {settingsOpen && (
           <ChannelMonitorSettingsDialog
-            key={`${settings.round_timeout_minutes}:${settings.auto_update_interval_minutes}:${settings.auto_update_retry_count}:${autoUpdateRetryDelaySeconds}:${settings.upstream_request_timeout_seconds ?? DEFAULT_CHANNEL_MONITOR_UPSTREAM_REQUEST_TIMEOUT_SECONDS}:${autoUpdateConsecutiveFailureLimit}:${settings.sync_failure_alert_threshold ?? DEFAULT_SYNC_FAILURE_ALERT_THRESHOLD}:${settings.auto_disable_on_update_failure}:${settings.auto_disable_failure_rounds}:${settings.auto_enable_on_cost_ratio_recovery}:${settings.auto_enable_on_balance_recovery}:${settings.cost_retention_days}:${settings.route_metric_retention_days}:${settings.duration_bucket_retention_days}:${settings.daily_metric_retention_days}:${settings.execution_detail_retention_days}:${settings.task_retention_days}:${settings.ratio_monitor_task_retention_days}:${settings.smart_schedule_task_retention_days}:${settings.smart_schedule_probe_task_retention_days}:${settings.cleanup_task_retention_days}:${settings.model_detection_task_retention_days}:${settings.channel_test_task_retention_days}:${settings.model_update_task_retention_days}:${settings.task_keep_latest_count}:${settings.ratio_history_retention_days}:${settings.status_probe_history_retention_days}:${settings.group_monitor_retention_days}:${settings.model_detection_retention_days}:${settings.email_notification_enabled}:${settings.notification_email}:${settings.email_notification_types.join(',')}:${settings.error_message_mapping}:${settings.error_message_whitelist ?? ''}:${settings.error_message_keywords}:${settings.retry_exclude_keywords ?? ''}:${settings.retry_include_keywords ?? ''}:${settings.probe_response_enabled}:${settings.probe_response_allowed_ips ?? ''}:${settings.probe_response_match_input ?? DEFAULT_PROBE_RESPONSE_MATCH_INPUT}:${settings.probe_response_text ?? DEFAULT_PROBE_RESPONSE_TEXT}:${settings.probe_response_min_delay_ms ?? DEFAULT_PROBE_RESPONSE_MIN_DELAY_MS}:${settings.probe_response_max_delay_ms ?? DEFAULT_PROBE_RESPONSE_MAX_DELAY_MS}:${settings.probe_response_input_tokens ?? DEFAULT_PROBE_RESPONSE_INPUT_TOKENS}:${settings.probe_response_cache_write_tokens ?? DEFAULT_PROBE_RESPONSE_CACHE_WRITE_TOKENS}:${settings.probe_response_cached_tokens ?? DEFAULT_PROBE_RESPONSE_CACHED_TOKENS}:${settings.probe_response_output_tokens ?? DEFAULT_PROBE_RESPONSE_OUTPUT_TOKENS}`}
+            key={`${settings.round_timeout_minutes}:${settings.auto_update_interval_minutes}:${settings.auto_update_retry_count}:${autoUpdateRetryDelaySeconds}:${settings.upstream_request_timeout_seconds ?? DEFAULT_CHANNEL_MONITOR_UPSTREAM_REQUEST_TIMEOUT_SECONDS}:${autoUpdateConsecutiveFailureLimit}:${settings.sync_failure_alert_threshold ?? DEFAULT_SYNC_FAILURE_ALERT_THRESHOLD}:${settings.auto_disable_on_update_failure}:${settings.auto_disable_failure_rounds}:${settings.auto_enable_on_cost_ratio_recovery}:${settings.auto_enable_on_balance_recovery}:${settings.cost_retention_days}:${settings.route_metric_retention_days}:${settings.duration_bucket_retention_days}:${settings.daily_metric_retention_days}:${settings.execution_detail_retention_days}:${settings.task_retention_days}:${settings.ratio_monitor_task_retention_days}:${settings.smart_schedule_task_retention_days}:${settings.smart_schedule_probe_task_retention_days}:${settings.cleanup_task_retention_days}:${settings.channel_test_task_retention_days}:${settings.model_update_task_retention_days}:${settings.task_keep_latest_count}:${settings.ratio_history_retention_days}:${settings.status_probe_history_retention_days}:${settings.group_monitor_retention_days}:${settings.email_notification_enabled}:${settings.notification_email}:${settings.email_notification_types.join(',')}:${settings.error_message_mapping}:${settings.error_message_whitelist ?? ''}:${settings.error_message_keywords}:${settings.retry_exclude_keywords ?? ''}:${settings.retry_include_keywords ?? ''}:${settings.probe_response_enabled}:${settings.probe_response_allowed_ips ?? ''}:${settings.probe_response_match_input ?? DEFAULT_PROBE_RESPONSE_MATCH_INPUT}:${settings.probe_response_text ?? DEFAULT_PROBE_RESPONSE_TEXT}:${settings.probe_response_min_delay_ms ?? DEFAULT_PROBE_RESPONSE_MIN_DELAY_MS}:${settings.probe_response_max_delay_ms ?? DEFAULT_PROBE_RESPONSE_MAX_DELAY_MS}:${settings.probe_response_input_tokens ?? DEFAULT_PROBE_RESPONSE_INPUT_TOKENS}:${settings.probe_response_cache_write_tokens ?? DEFAULT_PROBE_RESPONSE_CACHE_WRITE_TOKENS}:${settings.probe_response_cached_tokens ?? DEFAULT_PROBE_RESPONSE_CACHED_TOKENS}:${settings.probe_response_output_tokens ?? DEFAULT_PROBE_RESPONSE_OUTPUT_TOKENS}`}
             settings={settings}
             open
             onOpenChange={setSettingsOpen}

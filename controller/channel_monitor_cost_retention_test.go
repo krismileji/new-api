@@ -47,7 +47,6 @@ func TestChannelMonitorHistoryRetentionSettingsUsePersistedDays(t *testing.T) {
 		wantTask                   int
 		wantRatioHistory           int
 		wantStatusProbe            int
-		wantModelDetection         int
 		wantRouteMetric            int
 		wantAPIKeyMetric           int
 		wantDurationBucket         int
@@ -56,7 +55,6 @@ func TestChannelMonitorHistoryRetentionSettingsUsePersistedDays(t *testing.T) {
 		wantSmartScheduleTask      int
 		wantSmartScheduleProbeTask int
 		wantCleanupTask            int
-		wantModelDetectionTask     int
 		wantChannelTestTask        int
 		wantModelUpdateTask        int
 		wantGroupMonitor           int
@@ -68,7 +66,6 @@ func TestChannelMonitorHistoryRetentionSettingsUsePersistedDays(t *testing.T) {
 			wantTask:                   defaultChannelMonitorTaskRetentionDays,
 			wantRatioHistory:           defaultChannelMonitorRatioHistoryRetentionDays,
 			wantStatusProbe:            defaultChannelMonitorStatusProbeHistoryRetentionDays,
-			wantModelDetection:         model.ChannelModelDetectionDefaultRetentionDays,
 			wantRouteMetric:            defaultChannelMonitorRouteMetricRetentionDays,
 			wantAPIKeyMetric:           defaultChannelMonitorAPIKeyMetricRetentionDays,
 			wantDurationBucket:         defaultChannelMonitorDurationBucketRetentionDays,
@@ -77,7 +74,6 @@ func TestChannelMonitorHistoryRetentionSettingsUsePersistedDays(t *testing.T) {
 			wantSmartScheduleTask:      defaultChannelMonitorSmartScheduleTaskRetentionDays,
 			wantSmartScheduleProbeTask: defaultChannelMonitorSmartScheduleProbeTaskRetentionDays,
 			wantCleanupTask:            defaultChannelMonitorCleanupTaskRetentionDays,
-			wantModelDetectionTask:     defaultChannelMonitorModelDetectionTaskRetentionDays,
 			wantChannelTestTask:        defaultChannelMonitorChannelTestTaskRetentionDays,
 			wantModelUpdateTask:        defaultChannelMonitorModelUpdateTaskRetentionDays,
 			wantGroupMonitor:           defaultChannelMonitorGroupMonitorRetentionDays,
@@ -89,7 +85,6 @@ func TestChannelMonitorHistoryRetentionSettingsUsePersistedDays(t *testing.T) {
 				channelMonitorTaskRetentionDaysOption:                   "180",
 				channelMonitorRatioHistoryRetentionDaysOption:           "730",
 				channelMonitorStatusProbeHistoryRetentionDaysOption:     "21",
-				channelMonitorModelDetectionRetentionDaysOption:         "45",
 				channelMonitorRouteMetricRetentionDaysOption:            "21",
 				channelMonitorAPIKeyMetricRetentionDaysOption:           "5",
 				channelMonitorDurationBucketRetentionDaysOption:         "15",
@@ -98,7 +93,6 @@ func TestChannelMonitorHistoryRetentionSettingsUsePersistedDays(t *testing.T) {
 				channelMonitorSmartScheduleTaskRetentionDaysOption:      "22",
 				channelMonitorSmartScheduleProbeTaskRetentionDaysOption: "33",
 				channelMonitorCleanupTaskRetentionDaysOption:            "44",
-				channelMonitorModelDetectionTaskRetentionDaysOption:     "66",
 				channelMonitorChannelTestTaskRetentionDaysOption:        "77",
 				channelMonitorModelUpdateTaskRetentionDaysOption:        "88",
 				channelMonitorGroupMonitorRetentionDaysOption:           "55",
@@ -107,7 +101,6 @@ func TestChannelMonitorHistoryRetentionSettingsUsePersistedDays(t *testing.T) {
 			wantTask:                   180,
 			wantRatioHistory:           730,
 			wantStatusProbe:            21,
-			wantModelDetection:         45,
 			wantRouteMetric:            21,
 			wantAPIKeyMetric:           5,
 			wantDurationBucket:         15,
@@ -116,7 +109,6 @@ func TestChannelMonitorHistoryRetentionSettingsUsePersistedDays(t *testing.T) {
 			wantSmartScheduleTask:      22,
 			wantSmartScheduleProbeTask: 33,
 			wantCleanupTask:            44,
-			wantModelDetectionTask:     66,
 			wantChannelTestTask:        77,
 			wantModelUpdateTask:        88,
 			wantGroupMonitor:           55,
@@ -128,14 +120,12 @@ func TestChannelMonitorHistoryRetentionSettingsUsePersistedDays(t *testing.T) {
 				channelMonitorTaskRetentionDaysOption:                   "3651",
 				channelMonitorRatioHistoryRetentionDaysOption:           "invalid",
 				channelMonitorStatusProbeHistoryRetentionDaysOption:     "91",
-				channelMonitorModelDetectionRetentionDaysOption:         "181",
 				channelMonitorRouteMetricRetentionDaysOption:            "0",
 				channelMonitorAPIKeyMetricRetentionDaysOption:           "3651",
 				channelMonitorRatioMonitorTaskRetentionDaysOption:       "0",
 				channelMonitorSmartScheduleTaskRetentionDaysOption:      "3651",
 				channelMonitorSmartScheduleProbeTaskRetentionDaysOption: "invalid",
 				channelMonitorCleanupTaskRetentionDaysOption:            "0",
-				channelMonitorModelDetectionTaskRetentionDaysOption:     "3651",
 				channelMonitorChannelTestTaskRetentionDaysOption:        "0",
 				channelMonitorModelUpdateTaskRetentionDaysOption:        "3651",
 				channelMonitorGroupMonitorRetentionDaysOption:           "0",
@@ -144,7 +134,6 @@ func TestChannelMonitorHistoryRetentionSettingsUsePersistedDays(t *testing.T) {
 			wantTask:                   defaultChannelMonitorTaskRetentionDays,
 			wantRatioHistory:           defaultChannelMonitorRatioHistoryRetentionDays,
 			wantStatusProbe:            defaultChannelMonitorStatusProbeHistoryRetentionDays,
-			wantModelDetection:         model.ChannelModelDetectionDefaultRetentionDays,
 			wantRouteMetric:            defaultChannelMonitorRouteMetricRetentionDays,
 			wantAPIKeyMetric:           defaultChannelMonitorAPIKeyMetricRetentionDays,
 			wantDurationBucket:         defaultChannelMonitorDurationBucketRetentionDays,
@@ -153,7 +142,6 @@ func TestChannelMonitorHistoryRetentionSettingsUsePersistedDays(t *testing.T) {
 			wantSmartScheduleTask:      defaultChannelMonitorSmartScheduleTaskRetentionDays,
 			wantSmartScheduleProbeTask: defaultChannelMonitorSmartScheduleProbeTaskRetentionDays,
 			wantCleanupTask:            defaultChannelMonitorCleanupTaskRetentionDays,
-			wantModelDetectionTask:     defaultChannelMonitorModelDetectionTaskRetentionDays,
 			wantChannelTestTask:        defaultChannelMonitorChannelTestTaskRetentionDays,
 			wantModelUpdateTask:        defaultChannelMonitorModelUpdateTaskRetentionDays,
 			wantGroupMonitor:           defaultChannelMonitorGroupMonitorRetentionDays,
@@ -168,7 +156,6 @@ func TestChannelMonitorHistoryRetentionSettingsUsePersistedDays(t *testing.T) {
 			wantTask:                   365,
 			wantRatioHistory:           defaultChannelMonitorRatioHistoryRetentionDays,
 			wantStatusProbe:            defaultChannelMonitorStatusProbeHistoryRetentionDays,
-			wantModelDetection:         model.ChannelModelDetectionDefaultRetentionDays,
 			wantRouteMetric:            defaultChannelMonitorRouteMetricRetentionDays,
 			wantAPIKeyMetric:           defaultChannelMonitorAPIKeyMetricRetentionDays,
 			wantDurationBucket:         defaultChannelMonitorDurationBucketRetentionDays,
@@ -177,7 +164,6 @@ func TestChannelMonitorHistoryRetentionSettingsUsePersistedDays(t *testing.T) {
 			wantSmartScheduleTask:      defaultChannelMonitorSmartScheduleTaskRetentionDays,
 			wantSmartScheduleProbeTask: defaultChannelMonitorSmartScheduleProbeTaskRetentionDays,
 			wantCleanupTask:            defaultChannelMonitorCleanupTaskRetentionDays,
-			wantModelDetectionTask:     defaultChannelMonitorModelDetectionTaskRetentionDays,
 			wantChannelTestTask:        defaultChannelMonitorChannelTestTaskRetentionDays,
 			wantModelUpdateTask:        defaultChannelMonitorModelUpdateTaskRetentionDays,
 			wantGroupMonitor:           defaultChannelMonitorGroupMonitorRetentionDays,
@@ -193,7 +179,6 @@ func TestChannelMonitorHistoryRetentionSettingsUsePersistedDays(t *testing.T) {
 			assert.Equal(t, test.wantTask, settings.TaskRetentionDays)
 			assert.Equal(t, test.wantRatioHistory, settings.RatioHistoryRetentionDays)
 			assert.Equal(t, test.wantStatusProbe, settings.StatusProbeHistoryRetentionDays)
-			assert.Equal(t, test.wantModelDetection, settings.ModelDetectionRetentionDays)
 			assert.Equal(t, test.wantRouteMetric, settings.RouteMetricRetentionDays)
 			assert.Equal(t, test.wantAPIKeyMetric, settings.APIKeyMetricRetentionDays)
 			assert.Equal(t, test.wantDurationBucket, settings.DurationBucketRetentionDays)
@@ -202,7 +187,6 @@ func TestChannelMonitorHistoryRetentionSettingsUsePersistedDays(t *testing.T) {
 			assert.Equal(t, test.wantSmartScheduleTask, settings.SmartScheduleTaskRetentionDays)
 			assert.Equal(t, test.wantSmartScheduleProbeTask, settings.SmartScheduleProbeTaskRetentionDays)
 			assert.Equal(t, test.wantCleanupTask, settings.CleanupTaskRetentionDays)
-			assert.Equal(t, test.wantModelDetectionTask, settings.ModelDetectionTaskRetentionDays)
 			assert.Equal(t, test.wantChannelTestTask, settings.ChannelTestTaskRetentionDays)
 			assert.Equal(t, test.wantModelUpdateTask, settings.ModelUpdateTaskRetentionDays)
 			assert.Equal(t, test.wantGroupMonitor, settings.GroupMonitorRetentionDays)
@@ -295,7 +279,6 @@ func TestGetChannelMonitorOverviewReturnsRetentionDefaultsWhenOptionsAreMissing(
 	assert.Equal(t, 7, response.Data.Settings.TaskRetentionDays)
 	assert.Equal(t, 365, response.Data.Settings.RatioHistoryRetentionDays)
 	assert.Equal(t, 7, response.Data.Settings.StatusProbeHistoryRetentionDays)
-	assert.Equal(t, 30, response.Data.Settings.ModelDetectionRetentionDays)
 	assert.Equal(t, 30, response.Data.Settings.RouteMetricRetentionDays)
 	assert.Equal(t, 7, response.Data.Settings.APIKeyMetricRetentionDays)
 	assert.True(t, response.Data.Settings.CleanupEnabled)
@@ -310,7 +293,6 @@ func TestGetChannelMonitorOverviewUsesDatabaseSettingsInsteadOfStaleNodeCache(t 
 	useChannelMonitorOptionMap(t, map[string]string{
 		channelMonitorExecutionDetailRetentionDaysOption: "180",
 		channelMonitorTaskRetentionDaysOption:            "180",
-		channelMonitorModelDetectionRetentionDaysOption:  "7",
 		channelMonitorCleanupEnabledOption:               "true",
 		channelMonitorProbeResponseOption:                "false",
 		"GroupRatio":                                     `{"vip":9}`,
@@ -324,7 +306,6 @@ func TestGetChannelMonitorOverviewUsesDatabaseSettingsInsteadOfStaleNodeCache(t 
 	require.NoError(t, db.Create(&[]model.Option{
 		{Key: channelMonitorExecutionDetailRetentionDaysOption, Value: "30"},
 		{Key: channelMonitorTaskRetentionDaysOption, Value: "120"},
-		{Key: channelMonitorModelDetectionRetentionDaysOption, Value: "45"},
 		{Key: channelMonitorCleanupEnabledOption, Value: "false"},
 		{Key: channelMonitorProbeResponseOption, Value: "true"},
 		{Key: "GroupRatio", Value: `{"vip":1.25}`},
@@ -347,7 +328,6 @@ func TestGetChannelMonitorOverviewUsesDatabaseSettingsInsteadOfStaleNodeCache(t 
 	require.True(t, response.Success)
 	assert.Equal(t, 30, response.Data.Settings.ExecutionDetailRetentionDays)
 	assert.Equal(t, 120, response.Data.Settings.TaskRetentionDays)
-	assert.Equal(t, 45, response.Data.Settings.ModelDetectionRetentionDays)
 	assert.False(t, response.Data.Settings.CleanupEnabled)
 	assert.True(t, response.Data.Settings.ProbeResponseEnabled)
 	assert.Equal(t, map[string]float64{"vip": 1.25}, response.Data.GroupRatios)
@@ -380,7 +360,6 @@ func TestLoadChannelMonitorRetentionSettingsUsesDatabaseInsteadOfStaleNodeCache(
 		channelMonitorTaskRetentionDaysOption:               "7",
 		channelMonitorRatioHistoryRetentionDaysOption:       "7",
 		channelMonitorStatusProbeHistoryRetentionDaysOption: "7",
-		channelMonitorModelDetectionRetentionDaysOption:     "7",
 		channelMonitorRouteMetricRetentionDaysOption:        "7",
 		channelMonitorDurationBucketRetentionDaysOption:     "7",
 		channelMonitorDailyMetricRetentionDaysOption:        "7",
@@ -392,7 +371,6 @@ func TestLoadChannelMonitorRetentionSettingsUsesDatabaseInsteadOfStaleNodeCache(
 		{Key: channelMonitorTaskRetentionDaysOption, Value: "120"},
 		{Key: channelMonitorRatioHistoryRetentionDaysOption, Value: "730"},
 		{Key: channelMonitorStatusProbeHistoryRetentionDaysOption, Value: "21"},
-		{Key: channelMonitorModelDetectionRetentionDaysOption, Value: "45"},
 		{Key: channelMonitorRouteMetricRetentionDaysOption, Value: "21"},
 		{Key: channelMonitorDurationBucketRetentionDaysOption, Value: "15"},
 		{Key: channelMonitorDailyMetricRetentionDaysOption, Value: "15"},
@@ -407,7 +385,6 @@ func TestLoadChannelMonitorRetentionSettingsUsesDatabaseInsteadOfStaleNodeCache(
 	assert.Equal(t, 120, settings.TaskRetentionDays)
 	assert.Equal(t, 730, settings.RatioHistoryRetentionDays)
 	assert.Equal(t, 21, settings.StatusProbeHistoryRetentionDays)
-	assert.Equal(t, 45, settings.ModelDetectionRetentionDays)
 	assert.Equal(t, 21, settings.RouteMetricRetentionDays)
 	assert.Equal(t, 15, settings.DurationBucketRetentionDays)
 	assert.Equal(t, 15, settings.DailyMetricRetentionDays)
@@ -452,13 +429,11 @@ func TestUpdateChannelMonitorSettingsPersistsHistoryRetentionDays(t *testing.T) 
 		"smart_schedule_task_retention_days":       22,
 		"smart_schedule_probe_task_retention_days": 33,
 		"cleanup_task_retention_days":              44,
-		"model_detection_task_retention_days":      66,
 		"channel_test_task_retention_days":         77,
 		"model_update_task_retention_days":         88,
 		"ratio_history_retention_days":             730,
 		"status_probe_history_retention_days":      21,
 		"group_monitor_retention_days":             55,
-		"model_detection_retention_days":           45,
 		"route_metric_retention_days":              21,
 		"duration_bucket_retention_days":           15,
 		"daily_metric_retention_days":              15,
@@ -483,13 +458,11 @@ func TestUpdateChannelMonitorSettingsPersistsHistoryRetentionDays(t *testing.T) 
 	assert.Equal(t, 22, response.Data.SmartScheduleTaskRetentionDays)
 	assert.Equal(t, 33, response.Data.SmartScheduleProbeTaskRetentionDays)
 	assert.Equal(t, 44, response.Data.CleanupTaskRetentionDays)
-	assert.Equal(t, 66, response.Data.ModelDetectionTaskRetentionDays)
 	assert.Equal(t, 77, response.Data.ChannelTestTaskRetentionDays)
 	assert.Equal(t, 88, response.Data.ModelUpdateTaskRetentionDays)
 	assert.Equal(t, 730, response.Data.RatioHistoryRetentionDays)
 	assert.Equal(t, 21, response.Data.StatusProbeHistoryRetentionDays)
 	assert.Equal(t, 55, response.Data.GroupMonitorRetentionDays)
-	assert.Equal(t, 45, response.Data.ModelDetectionRetentionDays)
 	assert.Equal(t, 21, response.Data.RouteMetricRetentionDays)
 	assert.Equal(t, 15, response.Data.DurationBucketRetentionDays)
 	assert.Equal(t, 15, response.Data.DailyMetricRetentionDays)
@@ -508,13 +481,11 @@ func TestUpdateChannelMonitorSettingsPersistsHistoryRetentionDays(t *testing.T) 
 		channelMonitorSmartScheduleTaskRetentionDaysOption:      "22",
 		channelMonitorSmartScheduleProbeTaskRetentionDaysOption: "33",
 		channelMonitorCleanupTaskRetentionDaysOption:            "44",
-		channelMonitorModelDetectionTaskRetentionDaysOption:     "66",
 		channelMonitorChannelTestTaskRetentionDaysOption:        "77",
 		channelMonitorModelUpdateTaskRetentionDaysOption:        "88",
 		channelMonitorRatioHistoryRetentionDaysOption:           "730",
 		channelMonitorStatusProbeHistoryRetentionDaysOption:     "21",
 		channelMonitorGroupMonitorRetentionDaysOption:           "55",
-		channelMonitorModelDetectionRetentionDaysOption:         "45",
 		channelMonitorRouteMetricRetentionDaysOption:            "21",
 		channelMonitorDurationBucketRetentionDaysOption:         "15",
 		channelMonitorDailyMetricRetentionDaysOption:            "15",
@@ -574,8 +545,6 @@ func TestUpdateChannelMonitorSettingsRejectsInvalidHistoryRetentionDays(t *testi
 		{name: "ratio history above maximum", field: "ratio_history_retention_days", value: 3651},
 		{name: "status probe below minimum", field: "status_probe_history_retention_days", value: 0},
 		{name: "status probe above maximum", field: "status_probe_history_retention_days", value: 91},
-		{name: "model detection below minimum", field: "model_detection_retention_days", value: 6},
-		{name: "model detection above maximum", field: "model_detection_retention_days", value: 181},
 		{name: "daily metric protects today and yesterday", field: "daily_metric_retention_days", value: 1},
 		{name: "daily metric above maximum", field: "daily_metric_retention_days", value: 3651},
 		{name: "route metric below minimum", field: "route_metric_retention_days", value: 0},
@@ -706,31 +675,6 @@ func TestChannelMonitorHistoryRetentionCutoffUsesFullDays(t *testing.T) {
 	const now = int64(2_000_000)
 
 	assert.Equal(t, now-14*channelMonitorCostDaySeconds, channelMonitorHistoryRetentionCutoff(now, 14))
-}
-
-func TestChannelMonitorModelDetectionRetentionSettingsUsePersistedBounds(t *testing.T) {
-	tests := []struct {
-		name     string
-		value    string
-		expected int
-	}{
-		{name: "default", expected: model.ChannelModelDetectionDefaultRetentionDays},
-		{name: "minimum", value: "7", expected: model.ChannelModelDetectionMinRetentionDays},
-		{name: "maximum", value: "180", expected: model.ChannelModelDetectionMaxRetentionDays},
-		{name: "below minimum", value: "6", expected: model.ChannelModelDetectionDefaultRetentionDays},
-		{name: "above maximum", value: "181", expected: model.ChannelModelDetectionDefaultRetentionDays},
-		{name: "invalid", value: "invalid", expected: model.ChannelModelDetectionDefaultRetentionDays},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			values := map[string]string{}
-			if test.value != "" {
-				values[channelMonitorModelDetectionRetentionDaysOption] = test.value
-			}
-			useChannelMonitorOptionMap(t, values)
-			assert.Equal(t, test.expected, getChannelMonitorSettings().ModelDetectionRetentionDays)
-		})
-	}
 }
 
 func TestChannelMonitorMinuteRetentionCutoffProtectsLongestScheduleWindow(t *testing.T) {

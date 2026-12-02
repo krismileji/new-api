@@ -77,13 +77,11 @@ export function createChannelMonitorSettingsUpdatePayload(
     smart_schedule_probe_task_retention_days:
       values.smartScheduleProbeTaskRetentionDays,
     cleanup_task_retention_days: values.cleanupTaskRetentionDays,
-    model_detection_task_retention_days: values.modelDetectionTaskRetentionDays,
     channel_test_task_retention_days: values.channelTestTaskRetentionDays,
     model_update_task_retention_days: values.modelUpdateTaskRetentionDays,
     ratio_history_retention_days: values.ratioHistoryRetentionDays,
     status_probe_history_retention_days: values.statusProbeHistoryRetentionDays,
     group_monitor_retention_days: values.groupMonitorRetentionDays,
-    model_detection_retention_days: values.modelDetectionRetentionDays,
     cleanup_enabled: values.cleanupEnabled,
     cleanup_batch_size: values.cleanupBatchSize,
     cleanup_budget_seconds: values.cleanupBudgetSeconds,

@@ -14,7 +14,6 @@ import (
 
 func SetRouter(router *gin.Engine, assets WebAssets) {
 	SetApiRouter(router)
-	SetChannelModelDetectorRouter(router)
 	SetDashboardRouter(router)
 	SetRelayRouter(router)
 	SetTaskPluginProtocolRouter(router)
@@ -35,6 +34,10 @@ func SetRouter(router *gin.Engine, assets WebAssets) {
 			middleware.RouteTag("web"),
 			middleware.AccessTokenAudit(),
 			func(c *gin.Context) {
+				if strings.HasPrefix(c.Request.URL.Path, "/internal/") {
+					c.Status(http.StatusNotFound)
+					return
+				}
 				c.Redirect(http.StatusMovedPermanently, fmt.Sprintf("%s%s", frontendBaseUrl, c.Request.RequestURI))
 			},
 		)

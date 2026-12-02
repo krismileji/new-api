@@ -283,7 +283,7 @@ func refreshUpstreamAccountBalanceUnderLease(ctx context.Context, account model.
 		if statusChanged {
 			model.InitChannelCache()
 			service.ResetProxyClientCache()
-			service.NotifyChannelModelDetectionOverviewChanged()
+			model.NotifyChannelStatusProbeOverviewChanged()
 		}
 	}()
 	for _, member := range members {

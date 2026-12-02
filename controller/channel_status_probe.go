@@ -944,7 +944,7 @@ func UpdateChannelStatusProbeConfig(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	notifyChannelStatusProbeOverviewChanged()
+	model.NotifyChannelStatusProbeOverviewChanged()
 	wakeChannelStatusProbeWorker()
 	response, err := channelStatusProbeConfigToResponse(saved)
 	if err != nil {
@@ -991,7 +991,7 @@ func RunChannelStatusProbeNow(c *gin.Context) {
 		}
 		return
 	}
-	notifyChannelStatusProbeOverviewChanged()
+	model.NotifyChannelStatusProbeOverviewChanged()
 	wakeChannelStatusProbeWorker()
 	c.JSON(http.StatusAccepted, gin.H{
 		"success": true, "message": "", "data": gin.H{"manual_request_id": requestId},

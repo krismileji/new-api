@@ -222,10 +222,6 @@ describe('channel monitor query policy', () => {
 
   test('skips manual performance refresh while a dedicated monitor view is active', () => {
     assert.equal(isChannelMonitorPerformanceQueryActive('status-probe'), false)
-    assert.equal(
-      isChannelMonitorPerformanceQueryActive('model-detection'),
-      false
-    )
     assert.equal(isChannelMonitorPerformanceQueryActive('channels'), true)
   })
 
@@ -333,14 +329,6 @@ describe('channel monitor query policy', () => {
         queryKey: ['channel-monitor', 'status-probe', 'history', 1],
       },
       {
-        name: 'model-overview',
-        queryKey: ['channel-monitor', 'model-detection', 'overview'],
-      },
-      {
-        name: 'model-history',
-        queryKey: ['channel-monitor', 'model-detection', 'history', 1],
-      },
-      {
         name: 'task-history',
         queryKey: ['channel-monitor-task-history', 'ratio', 1],
       },
@@ -392,8 +380,6 @@ describe('channel monitor query policy', () => {
       assert.deepEqual(Object.fromEntries(requestCounts), {
         'status-overview': 1,
         'status-history': 1,
-        'model-overview': 0,
-        'model-history': 0,
         'task-history': 1,
         'schedule-history': 0,
         overview: 1,
@@ -405,14 +391,12 @@ describe('channel monitor query policy', () => {
 
       requestCounts.forEach((_, name) => requestCounts.set(name, 0))
       await refetchChannelMonitorQueries(queryClient, {
-        view: 'model-detection',
+        view: 'smart-schedule',
         smartScheduleHistoryOpen: true,
       })
       assert.deepEqual(Object.fromEntries(requestCounts), {
         'status-overview': 0,
         'status-history': 0,
-        'model-overview': 1,
-        'model-history': 1,
         'task-history': 0,
         'schedule-history': 1,
         overview: 1,

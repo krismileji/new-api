@@ -41,37 +41,6 @@ func TestEmitChannelMonitorSuccessEventSkipsGenericChannelTestEmission(t *testin
 	assert.Zero(t, exists)
 }
 
-func TestEmitChannelMonitorSuccessEventLeavesModelDetectionCostToCostEvent(t *testing.T) {
-	_, client := useChannelMonitorPublisherRedis(t)
-
-	ctx, _ := gin.CreateTestContext(nil)
-	ctx.Set(channelModelDetectionTransportContextKey, &channelModelDetectionTransportState{})
-	info := &relaycommon.RelayInfo{
-		OriginModelName: "model-b",
-		IsChannelTest:   true,
-		StartTime:       time.Now(),
-		ChannelMeta:     &relaycommon.ChannelMeta{ChannelId: 8},
-	}
-
-	status := EmitChannelMonitorSuccessEvent(ctx, info, ChannelMonitorSuccessEventInput{})
-	require.Equal(t, ChannelMonitorEventPublishStatusQueued, status)
-	var messages []redis.XMessage
-	require.Eventually(t, func() bool {
-		var err error
-		messages, err = client.XRange(context.Background(), ChannelMonitorRedisEventStream, "-", "+").Result()
-		return err == nil && len(messages) == 1
-	}, time.Second, time.Millisecond)
-	require.Len(t, messages, 1)
-	event, err := model.UnmarshalChannelMonitorEvent([]byte(fmt.Sprint(
-		messages[0].Values[ChannelMonitorRedisEventFieldPayload],
-	)))
-	require.NoError(t, err)
-	assert.Equal(t, model.ChannelMonitorEventSourceModelDetection, event.Source)
-	assert.Equal(t, model.ChannelMonitorEventCostNone, event.CostStatus)
-	assert.Zero(t, event.SettledCostNanoCNY)
-	assert.Zero(t, event.UnresolvedCostNanoCNY)
-}
-
 func TestEmitChannelMonitorSuccessEventUsesAttemptPerformanceTiming(t *testing.T) {
 	_, client := useChannelMonitorPublisherRedis(t)
 

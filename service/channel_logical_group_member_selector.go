@@ -3,7 +3,7 @@ package service
 import "github.com/QuantumNous/new-api/model"
 
 // LogicalChannelSelectionSnapshot names the frozen member relation consumed
-// by shared scheduling, probing, and model-detection callers. It aliases the
+// by shared scheduling and probing callers. It aliases the
 // model type so no second snapshot representation can drift from the runtime
 // cache contract.
 type LogicalChannelSelectionSnapshot = model.LogicalChannelSelectionSnapshot

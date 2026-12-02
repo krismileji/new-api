@@ -59,13 +59,11 @@ function CostRetentionFieldFixture() {
       smartScheduleTaskRetentionDays: 7,
       smartScheduleProbeTaskRetentionDays: 3,
       cleanupTaskRetentionDays: 7,
-      modelDetectionTaskRetentionDays: 7,
       channelTestTaskRetentionDays: 7,
       modelUpdateTaskRetentionDays: 7,
       ratioHistoryRetentionDays: 365,
       statusProbeHistoryRetentionDays: 7,
       groupMonitorRetentionDays: 7,
-      modelDetectionRetentionDays: 30,
       cleanupEnabled: true,
       cleanupBatchSize: 1000,
       cleanupBudgetSeconds: 10,
@@ -389,7 +387,7 @@ describe('channel monitor settings dialog', () => {
     assert.ok(markup.includes('监控任务保留天数'))
     assert.ok(markup.includes('倍率历史保留天数'))
     assert.ok(markup.includes('状态探测记录保留天数'))
-    assert.ok(markup.includes('模型检测历史保留天数'))
+    assert.doesNotMatch(markup, /模型检测.*保留天数/)
     for (const [name, value] of [
       ['costRetentionDays', '30'],
       ['routeMetricRetentionDays', '30'],
@@ -412,12 +410,7 @@ describe('channel monitor settings dialog', () => {
       markup,
       /<input(?=[^>]*name="statusProbeHistoryRetentionDays")(?=[^>]*min="1")(?=[^>]*max="90")(?=[^>]*value="7")[^>]*>/
     )
-    assert.match(
-      markup,
-      /<input(?=[^>]*name="modelDetectionRetentionDays")(?=[^>]*min="7")(?=[^>]*max="180")(?=[^>]*value="30")[^>]*>/
-    )
     assert.ok(markup.includes('分组监控记录保留天数'))
-    assert.ok(markup.includes('模型检测任务保留天数'))
     assert.ok(markup.includes('aria-label="查看“数据保留”说明"'))
     assert.ok(markup.includes('启用自动清理'))
     assert.ok(markup.includes('aria-label="启用自动清理"'))

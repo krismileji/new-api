@@ -562,7 +562,7 @@ func collectChannelRatioMonitorRound(ctx context.Context, reportProgress func(pr
 	economicInputsChanged := false
 	defer func() {
 		if economicInputsChanged || channelStatusChanged {
-			service.NotifyChannelModelDetectionOverviewChanged()
+			model.NotifyChannelStatusProbeOverviewChanged()
 			_ = requestChannelSmartScheduleRun(ctx)
 		}
 	}()

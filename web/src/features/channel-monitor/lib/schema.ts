@@ -76,16 +76,12 @@ export const DEFAULT_CHANNEL_MONITOR_RATIO_MONITOR_TASK_RETENTION_DAYS = 7
 export const DEFAULT_CHANNEL_MONITOR_SMART_SCHEDULE_TASK_RETENTION_DAYS = 7
 export const DEFAULT_CHANNEL_MONITOR_SMART_SCHEDULE_PROBE_TASK_RETENTION_DAYS = 3
 export const DEFAULT_CHANNEL_MONITOR_CLEANUP_TASK_RETENTION_DAYS = 7
-export const DEFAULT_CHANNEL_MONITOR_MODEL_DETECTION_TASK_RETENTION_DAYS = 7
 export const DEFAULT_CHANNEL_MONITOR_CHANNEL_TEST_TASK_RETENTION_DAYS = 7
 export const DEFAULT_CHANNEL_MONITOR_MODEL_UPDATE_TASK_RETENTION_DAYS = 7
 export const DEFAULT_CHANNEL_MONITOR_RATIO_HISTORY_RETENTION_DAYS = 365
 export const MAX_CHANNEL_MONITOR_STATUS_PROBE_HISTORY_RETENTION_DAYS = 90
 export const DEFAULT_CHANNEL_MONITOR_STATUS_PROBE_HISTORY_RETENTION_DAYS = 7
 export const DEFAULT_CHANNEL_MONITOR_GROUP_MONITOR_RETENTION_DAYS = 7
-export const MIN_CHANNEL_MONITOR_MODEL_DETECTION_RETENTION_DAYS = 7
-export const MAX_CHANNEL_MONITOR_MODEL_DETECTION_RETENTION_DAYS = 180
-export const DEFAULT_CHANNEL_MONITOR_MODEL_DETECTION_RETENTION_DAYS = 30
 export const DEFAULT_CHANNEL_MONITOR_CLEANUP_ENABLED = true
 export const MIN_CHANNEL_MONITOR_CLEANUP_BATCH_SIZE = 1
 export const MAX_CHANNEL_MONITOR_CLEANUP_BATCH_SIZE = 10_000
@@ -1256,12 +1252,6 @@ export function createChannelMonitorSettingsSchema() {
         .min(1)
         .max(3650)
         .default(DEFAULT_CHANNEL_MONITOR_CLEANUP_TASK_RETENTION_DAYS),
-      modelDetectionTaskRetentionDays: z.coerce
-        .number()
-        .int()
-        .min(1)
-        .max(3650)
-        .default(DEFAULT_CHANNEL_MONITOR_MODEL_DETECTION_TASK_RETENTION_DAYS),
       channelTestTaskRetentionDays: z.coerce
         .number()
         .int()
@@ -1308,18 +1298,6 @@ export function createChannelMonitorSettingsSchema() {
           '分组监控记录保留天数不能超过 3650 天'
         )
         .default(DEFAULT_CHANNEL_MONITOR_GROUP_MONITOR_RETENTION_DAYS),
-      modelDetectionRetentionDays: z.coerce
-        .number()
-        .int('模型检测历史保留天数必须是整数')
-        .min(
-          MIN_CHANNEL_MONITOR_MODEL_DETECTION_RETENTION_DAYS,
-          '模型检测历史保留天数不能小于 7 天'
-        )
-        .max(
-          MAX_CHANNEL_MONITOR_MODEL_DETECTION_RETENTION_DAYS,
-          '模型检测历史保留天数不能超过 180 天'
-        )
-        .default(DEFAULT_CHANNEL_MONITOR_MODEL_DETECTION_RETENTION_DAYS),
       cleanupEnabled: z
         .boolean()
         .default(DEFAULT_CHANNEL_MONITOR_CLEANUP_ENABLED),

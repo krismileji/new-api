@@ -5,7 +5,7 @@ import "github.com/QuantumNous/new-api/common"
 // ChannelLogicalGroupGlobalEnableEnv is the process-wide kill switch for the
 // logical-channel grouping rollout. It defaults to enabled so existing
 // installations keep the configured behavior; setting it to false makes new
-// scheduling, status-probe, and model-detection tasks use physical identities.
+// scheduling and status-probe tasks use physical identities.
 const ChannelLogicalGroupGlobalEnableEnv = "CHANNEL_LOGICAL_GROUP_ENABLED"
 
 // IsLogicalChannelGroupingEnabled reports whether the logical-group rollout is

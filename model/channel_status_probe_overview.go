@@ -5,9 +5,22 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"sync/atomic"
 
 	"gorm.io/gorm"
 )
+
+var channelStatusProbeOverviewGeneration atomic.Uint64
+
+// NotifyChannelStatusProbeOverviewChanged prevents a query from reusing an
+// in-flight result from before a channel or probe configuration change.
+func NotifyChannelStatusProbeOverviewChanged() {
+	channelStatusProbeOverviewGeneration.Add(1)
+}
+
+func ChannelStatusProbeOverviewGeneration() uint64 {
+	return channelStatusProbeOverviewGeneration.Load()
+}
 
 // ChannelStatusProbeOverviewRelations is a request-local projection of the
 // current channel and logical-group relationships. It is loaded directly from

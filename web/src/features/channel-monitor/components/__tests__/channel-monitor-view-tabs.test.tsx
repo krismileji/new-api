@@ -26,7 +26,7 @@ import { Tabs } from '@/components/ui/tabs'
 import { ChannelMonitorViewTabs } from '../channel-monitor-view-tabs'
 
 describe('渠道监控视图导航', () => {
-  test('按渠道、智能调度、状态监测、模型检测、分组、模型性能的顺序展示', () => {
+  test('移除模型检测后按原有顺序展示其余视图', () => {
     const markup = renderToStaticMarkup(
       <Tabs defaultValue='channels'>
         <ChannelMonitorViewTabs
@@ -39,14 +39,8 @@ describe('渠道监控视图导航', () => {
         />
       </Tabs>
     )
-    const labels = [
-      '渠道 12',
-      '智能调度 4',
-      '状态监测',
-      '模型检测',
-      '分组 3',
-      '模型性能 5',
-    ]
+    assert.doesNotMatch(markup, /模型检测/)
+    const labels = ['渠道 12', '智能调度 4', '状态监测', '分组 3', '模型性能 5']
     let previousIndex = -1
 
     for (const label of labels) {

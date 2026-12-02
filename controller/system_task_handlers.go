@@ -21,7 +21,6 @@ func RegisterScheduledSystemTasks() {
 	startChannelSmartScheduleStabilityReleaseWorker()
 	startChannelStatusProbeWorker()
 	startChannelGroupMonitorWorker()
-	registerChannelModelDetectionRuntimeTask()
 	service.RegisterSystemTaskHandler(channelTestHandler{})
 	service.RegisterSystemTaskHandler(channelBalanceHandler{})
 	service.RegisterSystemTaskHandler(modelUpdateHandler{})

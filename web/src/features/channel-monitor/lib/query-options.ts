@@ -38,8 +38,6 @@ export const CHANNEL_MONITOR_MANUAL_REFRESH_QUERY_OPTIONS = {
   gcTime: 0,
 } as const
 
-// Keep the active-task interval shared so the status-probe and model-detection
-// views cannot drift apart.
 export const CHANNEL_MONITOR_ACTIVE_REFETCH_INTERVAL_MS = 1000
 
 export const CHANNEL_MONITOR_DIAGNOSTICS_QUERY_KEY = [
@@ -82,7 +80,6 @@ export type ChannelMonitorManualRefreshView =
   | 'groups'
   | 'models'
   | 'status-probe'
-  | 'model-detection'
   | 'smart-schedule'
 
 export type ChannelMonitorManualRefreshScope = {
@@ -126,9 +123,6 @@ function getChannelMonitorManualRefreshTargets(
   ]
   if (scope.view === 'status-probe') {
     targets.push({ queryKey: ['channel-monitor', 'status-probe'] })
-  }
-  if (scope.view === 'model-detection') {
-    targets.push({ queryKey: ['channel-monitor', 'model-detection'] })
   }
   if (scope.taskHistoryOpen) {
     targets.push({ queryKey: CHANNEL_MONITOR_TASK_HISTORY_QUERY_KEY })
@@ -192,7 +186,7 @@ export function getChannelMonitorPerformanceQueryOptions(
 }
 
 export function isChannelMonitorPerformanceQueryActive(view: string) {
-  return view !== 'status-probe' && view !== 'model-detection'
+  return view !== 'status-probe'
 }
 
 export function getChannelStatusProbeHistoryLatestExecutionKey(

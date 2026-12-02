@@ -68,10 +68,6 @@ import type {
   ChannelMonitorAnalyticsResponse,
 } from './types-analytics'
 import type { ChannelMonitorDiagnostics } from './types-diagnostics'
-import type {
-  ChannelModelDetectionApiResponse,
-  ChannelModelDetectionOverview,
-} from './types-model-detection'
 import type { ChannelMonitorRecovery } from './types-recovery'
 
 const channelMonitorRequestConfig = (
@@ -231,13 +227,6 @@ export async function getChannelMonitorConcurrency() {
   const response = await api.get<
     ChannelMonitorApiResponse<ChannelMonitorConcurrencyOverview>
   >('/api/channel_monitor/concurrency', channelMonitorRequestConfig())
-  return ensureChannelMonitorSuccess(response.data)
-}
-
-export async function getChannelModelDetectionOverview() {
-  const response = await api.get<
-    ChannelModelDetectionApiResponse<ChannelModelDetectionOverview>
-  >('/api/channel_monitor/model_detection', channelMonitorRequestConfig())
   return ensureChannelMonitorSuccess(response.data)
 }
 

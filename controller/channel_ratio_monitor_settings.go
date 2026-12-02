@@ -45,13 +45,11 @@ const (
 	channelMonitorSmartScheduleTaskRetentionDaysOption         = "ChannelMonitorSmartScheduleTaskRetentionDays"
 	channelMonitorSmartScheduleProbeTaskRetentionDaysOption    = "ChannelMonitorSmartScheduleProbeTaskRetentionDays"
 	channelMonitorCleanupTaskRetentionDaysOption               = "ChannelMonitorCleanupTaskRetentionDays"
-	channelMonitorModelDetectionTaskRetentionDaysOption        = "ChannelMonitorModelDetectionTaskRetentionDays"
 	channelMonitorChannelTestTaskRetentionDaysOption           = "ChannelMonitorChannelTestTaskRetentionDays"
 	channelMonitorModelUpdateTaskRetentionDaysOption           = "ChannelMonitorModelUpdateTaskRetentionDays"
 	channelMonitorRatioHistoryRetentionDaysOption              = "ChannelMonitorRatioHistoryRetentionDays"
 	channelMonitorStatusProbeHistoryRetentionDaysOption        = "ChannelMonitorStatusProbeHistoryRetentionDays"
 	channelMonitorGroupMonitorRetentionDaysOption              = "ChannelMonitorGroupMonitorRetentionDays"
-	channelMonitorModelDetectionRetentionDaysOption            = "ChannelMonitorModelDetectionRetentionDays"
 	channelMonitorCleanupEnabledOption                         = "ChannelMonitorCleanupEnabled"
 	channelMonitorCleanupBatchSizeOption                       = "ChannelMonitorCleanupBatchSize"
 	channelMonitorCleanupBudgetSecondsOption                   = "ChannelMonitorCleanupBudgetSeconds"
@@ -154,7 +152,6 @@ const (
 	defaultChannelMonitorSmartScheduleTaskRetentionDays        = 7
 	defaultChannelMonitorSmartScheduleProbeTaskRetentionDays   = 3
 	defaultChannelMonitorCleanupTaskRetentionDays              = 7
-	defaultChannelMonitorModelDetectionTaskRetentionDays       = 7
 	defaultChannelMonitorChannelTestTaskRetentionDays          = 7
 	defaultChannelMonitorModelUpdateTaskRetentionDays          = 7
 	defaultChannelMonitorRatioHistoryRetentionDays             = 365
@@ -227,13 +224,11 @@ type channelMonitorSettings struct {
 	SmartScheduleTaskRetentionDays        int                        `json:"smart_schedule_task_retention_days"`
 	SmartScheduleProbeTaskRetentionDays   int                        `json:"smart_schedule_probe_task_retention_days"`
 	CleanupTaskRetentionDays              int                        `json:"cleanup_task_retention_days"`
-	ModelDetectionTaskRetentionDays       int                        `json:"model_detection_task_retention_days"`
 	ChannelTestTaskRetentionDays          int                        `json:"channel_test_task_retention_days"`
 	ModelUpdateTaskRetentionDays          int                        `json:"model_update_task_retention_days"`
 	RatioHistoryRetentionDays             int                        `json:"ratio_history_retention_days"`
 	StatusProbeHistoryRetentionDays       int                        `json:"status_probe_history_retention_days"`
 	GroupMonitorRetentionDays             int                        `json:"group_monitor_retention_days"`
-	ModelDetectionRetentionDays           int                        `json:"model_detection_retention_days"`
 	CleanupEnabled                        bool                       `json:"cleanup_enabled"`
 	CleanupBatchSize                      int                        `json:"cleanup_batch_size"`
 	CleanupBudgetSeconds                  int                        `json:"cleanup_budget_seconds"`
@@ -300,13 +295,11 @@ type channelMonitorSettingsUpdateRequest struct {
 	SmartScheduleTaskRetentionDays        *int                        `json:"smart_schedule_task_retention_days"`
 	SmartScheduleProbeTaskRetentionDays   *int                        `json:"smart_schedule_probe_task_retention_days"`
 	CleanupTaskRetentionDays              *int                        `json:"cleanup_task_retention_days"`
-	ModelDetectionTaskRetentionDays       *int                        `json:"model_detection_task_retention_days"`
 	ChannelTestTaskRetentionDays          *int                        `json:"channel_test_task_retention_days"`
 	ModelUpdateTaskRetentionDays          *int                        `json:"model_update_task_retention_days"`
 	RatioHistoryRetentionDays             *int                        `json:"ratio_history_retention_days"`
 	StatusProbeHistoryRetentionDays       *int                        `json:"status_probe_history_retention_days"`
 	GroupMonitorRetentionDays             *int                        `json:"group_monitor_retention_days"`
-	ModelDetectionRetentionDays           *int                        `json:"model_detection_retention_days"`
 	CleanupEnabled                        *bool                       `json:"cleanup_enabled"`
 	CleanupBatchSize                      *int                        `json:"cleanup_batch_size"`
 	CleanupBudgetSeconds                  *int                        `json:"cleanup_budget_seconds"`
@@ -386,13 +379,11 @@ func loadChannelMonitorSettings(ctx context.Context) (channelMonitorSettings, er
 		channelMonitorSmartScheduleTaskRetentionDaysOption,
 		channelMonitorSmartScheduleProbeTaskRetentionDaysOption,
 		channelMonitorCleanupTaskRetentionDaysOption,
-		channelMonitorModelDetectionTaskRetentionDaysOption,
 		channelMonitorChannelTestTaskRetentionDaysOption,
 		channelMonitorModelUpdateTaskRetentionDaysOption,
 		channelMonitorRatioHistoryRetentionDaysOption,
 		channelMonitorStatusProbeHistoryRetentionDaysOption,
 		channelMonitorGroupMonitorRetentionDaysOption,
-		channelMonitorModelDetectionRetentionDaysOption,
 		channelMonitorCleanupEnabledOption,
 		channelMonitorCleanupBatchSizeOption,
 		channelMonitorCleanupBudgetSecondsOption,
@@ -465,13 +456,11 @@ func channelMonitorSettingsFromOptions(options map[string]string) channelMonitor
 	rawSmartScheduleTaskRetentionDays := options[channelMonitorSmartScheduleTaskRetentionDaysOption]
 	rawSmartScheduleProbeTaskRetentionDays := options[channelMonitorSmartScheduleProbeTaskRetentionDaysOption]
 	rawCleanupTaskRetentionDays := options[channelMonitorCleanupTaskRetentionDaysOption]
-	rawModelDetectionTaskRetentionDays := options[channelMonitorModelDetectionTaskRetentionDaysOption]
 	rawChannelTestTaskRetentionDays := options[channelMonitorChannelTestTaskRetentionDaysOption]
 	rawModelUpdateTaskRetentionDays := options[channelMonitorModelUpdateTaskRetentionDaysOption]
 	rawRatioHistoryRetentionDays := options[channelMonitorRatioHistoryRetentionDaysOption]
 	rawStatusProbeHistoryRetentionDays := options[channelMonitorStatusProbeHistoryRetentionDaysOption]
 	rawGroupMonitorRetentionDays := options[channelMonitorGroupMonitorRetentionDaysOption]
-	rawModelDetectionRetentionDays := options[channelMonitorModelDetectionRetentionDaysOption]
 	rawCleanupEnabled := options[channelMonitorCleanupEnabledOption]
 	rawCleanupBatchSize := options[channelMonitorCleanupBatchSizeOption]
 	rawCleanupBudgetSeconds := options[channelMonitorCleanupBudgetSecondsOption]
@@ -590,7 +579,6 @@ func channelMonitorSettingsFromOptions(options map[string]string) channelMonitor
 	smartScheduleTaskRetentionDays := parseTaskRetentionDays(rawSmartScheduleTaskRetentionDays, defaultChannelMonitorSmartScheduleTaskRetentionDays)
 	smartScheduleProbeTaskRetentionDays := parseTaskRetentionDays(rawSmartScheduleProbeTaskRetentionDays, defaultChannelMonitorSmartScheduleProbeTaskRetentionDays)
 	cleanupTaskRetentionDays := parseTaskRetentionDays(rawCleanupTaskRetentionDays, defaultChannelMonitorCleanupTaskRetentionDays)
-	modelDetectionTaskRetentionDays := parseTaskRetentionDays(rawModelDetectionTaskRetentionDays, defaultChannelMonitorModelDetectionTaskRetentionDays)
 	channelTestTaskRetentionDays := parseTaskRetentionDays(rawChannelTestTaskRetentionDays, defaultChannelMonitorChannelTestTaskRetentionDays)
 	modelUpdateTaskRetentionDays := parseTaskRetentionDays(rawModelUpdateTaskRetentionDays, defaultChannelMonitorModelUpdateTaskRetentionDays)
 	ratioHistoryRetentionDays, err := strconv.Atoi(rawRatioHistoryRetentionDays)
@@ -605,11 +593,6 @@ func channelMonitorSettingsFromOptions(options map[string]string) channelMonitor
 	groupMonitorRetentionDays, err := strconv.Atoi(rawGroupMonitorRetentionDays)
 	if err != nil || groupMonitorRetentionDays < minChannelMonitorCostRetentionDays || groupMonitorRetentionDays > maxChannelMonitorCostRetentionDays {
 		groupMonitorRetentionDays = defaultChannelMonitorGroupMonitorRetentionDays
-	}
-	modelDetectionRetentionDays, err := strconv.Atoi(rawModelDetectionRetentionDays)
-	if err != nil || modelDetectionRetentionDays < model.ChannelModelDetectionMinRetentionDays ||
-		modelDetectionRetentionDays > model.ChannelModelDetectionMaxRetentionDays {
-		modelDetectionRetentionDays = model.ChannelModelDetectionDefaultRetentionDays
 	}
 	cleanupEnabled, err := strconv.ParseBool(rawCleanupEnabled)
 	if err != nil {
@@ -699,13 +682,11 @@ func channelMonitorSettingsFromOptions(options map[string]string) channelMonitor
 		SmartScheduleTaskRetentionDays:        smartScheduleTaskRetentionDays,
 		SmartScheduleProbeTaskRetentionDays:   smartScheduleProbeTaskRetentionDays,
 		CleanupTaskRetentionDays:              cleanupTaskRetentionDays,
-		ModelDetectionTaskRetentionDays:       modelDetectionTaskRetentionDays,
 		ChannelTestTaskRetentionDays:          channelTestTaskRetentionDays,
 		ModelUpdateTaskRetentionDays:          modelUpdateTaskRetentionDays,
 		RatioHistoryRetentionDays:             ratioHistoryRetentionDays,
 		StatusProbeHistoryRetentionDays:       statusProbeHistoryRetentionDays,
 		GroupMonitorRetentionDays:             groupMonitorRetentionDays,
-		ModelDetectionRetentionDays:           modelDetectionRetentionDays,
 		CleanupEnabled:                        cleanupEnabled,
 		CleanupBatchSize:                      cleanupBatchSize,
 		CleanupBudgetSeconds:                  cleanupBudgetSeconds,
@@ -1042,13 +1023,11 @@ func UpdateChannelMonitorSettings(c *gin.Context) {
 		request.SmartScheduleTaskRetentionDays == nil &&
 		request.SmartScheduleProbeTaskRetentionDays == nil &&
 		request.CleanupTaskRetentionDays == nil &&
-		request.ModelDetectionTaskRetentionDays == nil &&
 		request.ChannelTestTaskRetentionDays == nil &&
 		request.ModelUpdateTaskRetentionDays == nil &&
 		request.RatioHistoryRetentionDays == nil &&
 		request.StatusProbeHistoryRetentionDays == nil &&
 		request.GroupMonitorRetentionDays == nil &&
-		request.ModelDetectionRetentionDays == nil &&
 		request.CleanupEnabled == nil &&
 		request.CleanupBatchSize == nil &&
 		request.CleanupBudgetSeconds == nil &&
@@ -1366,7 +1345,6 @@ func UpdateChannelMonitorSettings(c *gin.Context) {
 	setTaskRetention(request.SmartScheduleTaskRetentionDays, &settings.SmartScheduleTaskRetentionDays, channelMonitorSmartScheduleTaskRetentionDaysOption)
 	setTaskRetention(request.SmartScheduleProbeTaskRetentionDays, &settings.SmartScheduleProbeTaskRetentionDays, channelMonitorSmartScheduleProbeTaskRetentionDaysOption)
 	setTaskRetention(request.CleanupTaskRetentionDays, &settings.CleanupTaskRetentionDays, channelMonitorCleanupTaskRetentionDaysOption)
-	setTaskRetention(request.ModelDetectionTaskRetentionDays, &settings.ModelDetectionTaskRetentionDays, channelMonitorModelDetectionTaskRetentionDaysOption)
 	setTaskRetention(request.ChannelTestTaskRetentionDays, &settings.ChannelTestTaskRetentionDays, channelMonitorChannelTestTaskRetentionDaysOption)
 	setTaskRetention(request.ModelUpdateTaskRetentionDays, &settings.ModelUpdateTaskRetentionDays, channelMonitorModelUpdateTaskRetentionDaysOption)
 	if request.RatioHistoryRetentionDays != nil && (*request.RatioHistoryRetentionDays < minChannelMonitorCostRetentionDays ||
@@ -1405,19 +1383,6 @@ func UpdateChannelMonitorSettings(c *gin.Context) {
 	if request.GroupMonitorRetentionDays != nil {
 		settings.GroupMonitorRetentionDays = *request.GroupMonitorRetentionDays
 		values[channelMonitorGroupMonitorRetentionDaysOption] = strconv.Itoa(settings.GroupMonitorRetentionDays)
-	}
-	if request.ModelDetectionRetentionDays != nil &&
-		(*request.ModelDetectionRetentionDays < model.ChannelModelDetectionMinRetentionDays ||
-			*request.ModelDetectionRetentionDays > model.ChannelModelDetectionMaxRetentionDays) {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"success": false,
-			"message": "模型检测历史保留天数必须在 7 到 180 天之间",
-		})
-		return
-	}
-	if request.ModelDetectionRetentionDays != nil {
-		settings.ModelDetectionRetentionDays = *request.ModelDetectionRetentionDays
-		values[channelMonitorModelDetectionRetentionDaysOption] = strconv.Itoa(settings.ModelDetectionRetentionDays)
 	}
 	if request.CleanupEnabled != nil {
 		settings.CleanupEnabled = *request.CleanupEnabled
@@ -1841,13 +1806,11 @@ func UpdateChannelMonitorSettings(c *gin.Context) {
 		"smart_schedule_task_retention_days":         settings.SmartScheduleTaskRetentionDays,
 		"smart_schedule_probe_task_retention_days":   settings.SmartScheduleProbeTaskRetentionDays,
 		"cleanup_task_retention_days":                settings.CleanupTaskRetentionDays,
-		"model_detection_task_retention_days":        settings.ModelDetectionTaskRetentionDays,
 		"channel_test_task_retention_days":           settings.ChannelTestTaskRetentionDays,
 		"model_update_task_retention_days":           settings.ModelUpdateTaskRetentionDays,
 		"ratio_history_retention_days":               settings.RatioHistoryRetentionDays,
 		"status_probe_history_retention_days":        settings.StatusProbeHistoryRetentionDays,
 		"group_monitor_retention_days":               settings.GroupMonitorRetentionDays,
-		"model_detection_retention_days":             settings.ModelDetectionRetentionDays,
 		"cleanup_enabled":                            settings.CleanupEnabled,
 		"cleanup_batch_size":                         settings.CleanupBatchSize,
 		"cleanup_budget_seconds":                     settings.CleanupBudgetSeconds,
@@ -1978,10 +1941,6 @@ func validateChannelMonitorRetentionRequest(request channelMonitorSettingsUpdate
 		maxChannelMonitorCostRetentionDays, "清理任务保留天数必须在 1 到 3650 天之间"); err != nil {
 		return err
 	}
-	if err := validateDays(request.ModelDetectionTaskRetentionDays, minChannelMonitorCostRetentionDays,
-		maxChannelMonitorCostRetentionDays, "模型检测任务保留天数必须在 1 到 3650 天之间"); err != nil {
-		return err
-	}
 	if err := validateDays(request.ChannelTestTaskRetentionDays, minChannelMonitorCostRetentionDays,
 		maxChannelMonitorCostRetentionDays, "渠道测试任务保留天数必须在 1 到 3650 天之间"); err != nil {
 		return err
@@ -2000,10 +1959,6 @@ func validateChannelMonitorRetentionRequest(request channelMonitorSettingsUpdate
 	}
 	if err := validateDays(request.GroupMonitorRetentionDays, minChannelMonitorCostRetentionDays,
 		maxChannelMonitorCostRetentionDays, "分组监控记录保留天数必须在 1 到 3650 天之间"); err != nil {
-		return err
-	}
-	if err := validateDays(request.ModelDetectionRetentionDays, model.ChannelModelDetectionMinRetentionDays,
-		model.ChannelModelDetectionMaxRetentionDays, "模型检测历史保留天数必须在 7 到 180 天之间"); err != nil {
 		return err
 	}
 	if request.TaskRetentionDays != nil && request.ExecutionDetailRetentionDays != nil &&

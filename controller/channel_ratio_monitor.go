@@ -893,7 +893,7 @@ func UpdateChannelMonitorRatio(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	service.NotifyChannelModelDetectionOverviewChanged()
+	model.NotifyChannelStatusProbeOverviewChanged()
 	service.InvalidateChannelDailyCostSnapshot(channelId)
 	if err := applyChannelMonitorRatioPolicy(c.Request.Context(), monitor); err != nil {
 		common.ApiError(c, fmt.Errorf("倍率已保存，但分组策略执行失败: %w", err))
@@ -1194,7 +1194,7 @@ func SaveChannelMonitorUpstreamConfig(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	service.NotifyChannelModelDetectionOverviewChanged()
+	model.NotifyChannelStatusProbeOverviewChanged()
 	service.InvalidateChannelDailyCostSnapshot(channelId)
 	balanceAutoDisabled := false
 	affected := map[int]model.ChannelRatioMonitor{monitor.ChannelId: monitor}
@@ -1805,7 +1805,7 @@ func FetchChannelMonitorUpstreamRatio(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	service.NotifyChannelModelDetectionOverviewChanged()
+	model.NotifyChannelStatusProbeOverviewChanged()
 	monitor = outcome.Monitor
 	balanceAutoDisabled := false
 	if outcome.BalanceRecorded && outcome.Result.Balance.Amount != nil {
@@ -1903,7 +1903,7 @@ func FetchChannelMonitorUpstreamBalance(c *gin.Context) {
 		result = outcome.Result.Balance
 		balanceEvaluation = outcome.BalanceEvaluation
 		monitor = outcome.Monitor
-		service.NotifyChannelModelDetectionOverviewChanged()
+		model.NotifyChannelStatusProbeOverviewChanged()
 	} else {
 		outcome, fetchErr := fetchAndRecordChannelMonitorUpstreamBalance(c.Request.Context(), fetchMonitor, channel.GetKeys(), channel.GetSetting().Proxy, requestTimeout, channelMonitorRefreshOptions{})
 		if fetchErr != nil {
@@ -1914,7 +1914,7 @@ func FetchChannelMonitorUpstreamBalance(c *gin.Context) {
 		ratioRefreshed = outcome.RatioRecorded
 		if ratioRefreshed {
 			monitor = outcome.Monitor
-			service.NotifyChannelModelDetectionOverviewChanged()
+			model.NotifyChannelStatusProbeOverviewChanged()
 		}
 	}
 	if result.Amount == nil {
@@ -1942,7 +1942,7 @@ func FetchChannelMonitorUpstreamBalance(c *gin.Context) {
 	if balanceAutoDisabled {
 		model.InitChannelCache()
 		service.ResetProxyClientCache()
-		service.NotifyChannelModelDetectionOverviewChanged()
+		model.NotifyChannelStatusProbeOverviewChanged()
 	}
 	if ratioRefreshed {
 		if err := applyChannelMonitorRatioPolicy(c.Request.Context(), monitor); err != nil {
@@ -2045,7 +2045,7 @@ func ApplyChannelMonitorUpstreamGroup(c *gin.Context) {
 		common.ApiError(c, errors.New("上游令牌已切换，但本地上游配置已变更，未覆盖新的倍率配置"))
 		return
 	}
-	service.NotifyChannelModelDetectionOverviewChanged()
+	model.NotifyChannelStatusProbeOverviewChanged()
 	service.InvalidateChannelDailyCostSnapshot(channelId)
 	if err := applyChannelMonitorRatioPolicy(c.Request.Context(), updatedMonitor); err != nil {
 		common.ApiError(c, fmt.Errorf("上游令牌已切换且倍率已记录，但分组策略执行失败: %w", err))

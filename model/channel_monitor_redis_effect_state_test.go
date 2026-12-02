@@ -269,7 +269,7 @@ func TestChannelMonitorRedisEffectStateMigrationDialectDDL(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			recorder := &channelModelDetectionMigrationSQLRecorder{}
+			recorder := &channelLogicalGroupDDLRecorder{}
 			db, err := gorm.Open(test.dialector, &gorm.Config{
 				DryRun:               true,
 				DisableAutomaticPing: true,

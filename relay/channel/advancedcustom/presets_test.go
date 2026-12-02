@@ -125,8 +125,6 @@ func TestSGLangRerankRequestAndResponse(t *testing.T) {
 	assert.Equal(t, []dto.RerankResponseResult{{Index: 1, RelevanceScore: 0.9, Document: map[string]any{"text": "second"}}}, decoded.Results)
 	assert.Equal(t, 12, decoded.Usage.PromptTokens)
 	assert.Zero(t, decoded.Usage.CompletionTokens)
-	assert.False(t, service.CalculateChannelModelDetectionQuota(c, info, usage.(*dto.Usage)).Reliable,
-		"SGLang rerank local estimates must not become confirmed downstream cost")
 }
 
 // External DSNs must refer to isolated test databases.
@@ -235,7 +233,6 @@ func TestSGLangRerankCostDatabaseMatrix(t *testing.T) {
 					usage, ok := value.(*dto.Usage)
 					require.True(t, ok)
 					assert.Equal(t, &dto.Usage{PromptTokens: 12, TotalTokens: 12}, usage, "official billing usage stays unchanged")
-					assert.False(t, service.CalculateChannelModelDetectionQuota(ctx, info, usage).Reliable)
 					service.RecordChannelTestDailyCost(ctx, info, 0, nil, usage, true)
 					require.NoError(t, service.FlushChannelDailyCostEvents())
 					var cost model.ChannelDailyCost

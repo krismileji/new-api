@@ -88,13 +88,11 @@
 | `ChannelMonitorSmartScheduleTaskRetentionDays` | `7` | 调度任务 |
 | `ChannelMonitorSmartScheduleProbeTaskRetentionDays` | `3` | 智能探测任务 |
 | `ChannelMonitorCleanupTaskRetentionDays` | `7` | 清理任务 |
-| `ChannelMonitorModelDetectionTaskRetentionDays` | `7` | 模型检测任务 |
 | `ChannelMonitorChannelTestTaskRetentionDays` | `7` | 连通性测试任务 |
 | `ChannelMonitorModelUpdateTaskRetentionDays` | `7` | 模型更新任务 |
 | `ChannelMonitorRatioHistoryRetentionDays` | `365` | 倍率历史 |
 | `ChannelMonitorStatusProbeHistoryRetentionDays` | `7` | 状态探测历史 |
 | `ChannelMonitorGroupMonitorRetentionDays` | `7` | 分组探测执行明细；缓存率历史随业务日统计清理 |
-| `ChannelMonitorModelDetectionRetentionDays` | `30` | 模型检测历史，范围 `7..180` |
 | `ChannelMonitorCleanupEnabled` | `true` | 清理总开关 |
 | `ChannelMonitorCleanupBatchSize` | `1000` | 单批删除行数 |
 | `ChannelMonitorCleanupBudgetSeconds` | `10` | 单轮预算 |
@@ -160,23 +158,13 @@
 
 `GroupDescriptions` 通过既有 `/api/option/` 保存“分组名 → 说明”JSON，默认缺省时从 `UserUsableGroups` 补齐。取消用户可选不再删除独立说明；它不扩大普通用户可用分组。详情见[分组说明保留](group-pricing-descriptions.md)。
 
-## 模型检测
-
-模型检测可配置检测器 URL、运行间隔和渠道目标。管理接口：
-
-- `GET/PUT /api/channel_monitor/model_detection/settings`
-- `GET /api/channel_monitor/model_detection`
-- `PUT /api/channel_monitor/model_detection/channel/:id/config`
-- `POST /api/channel_monitor/model_detection/channel/:id/run`
-- 内部中继 `POST /internal/model-detector/v1/responses`
-
 ## 配置变更影响
 
 - 修改分组倍率或成本换算会更新经济修订号，旧调度任务不能用过期经济数据写回。
 - 修改智能调度策略或总开关会推进 control revision，并可能清理临时流量。
 - 修改清理保留期不会立刻删数据，下一轮清理任务按新截止时间删除。
 - 修改探针 Allowed IPs 为非法值时，运行时关闭本地探针，避免误命中。
-- 关闭逻辑归组或禁用单个逻辑组只影响新请求，不回放已经冻结的探测/检测/调度任务。
+- 关闭逻辑归组或禁用单个逻辑组只影响新请求，不回放已经冻结的探测和调度任务。
 
 ## 独立功能配置
 

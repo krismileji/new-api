@@ -153,9 +153,6 @@ func deleteChannelRowsWithMonitorDataTx(tx *gorm.DB, channelIds []int) (int64, b
 		if err := reapplyChannelSmartScheduleRoutePrimariesTx(tx, pools); err != nil {
 			return 0, false, err
 		}
-		if err := deleteChannelModelDetectionDataTx(tx, existingIds); err != nil {
-			return 0, false, err
-		}
 		if err := deleteChannelMonitorDataTx(tx, existingIds); err != nil {
 			return 0, false, err
 		}

@@ -34,7 +34,7 @@ func (upstreamAccountEditTaskHandler) Run(ctx context.Context, task *model.Syste
 		}
 	}
 	if len(members) > 0 {
-		service.NotifyChannelModelDetectionOverviewChanged()
+		model.NotifyChannelStatusProbeOverviewChanged()
 	}
 	status := model.SystemTaskStatusSucceeded
 	if err != nil {

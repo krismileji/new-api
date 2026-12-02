@@ -757,7 +757,7 @@ export function LogicalGroupsDialog(props: LogicalGroupsDialogProps) {
         <DialogHeader>
           <DialogTitle>同渠道配置</DialogTitle>
           <DialogDescription>
-            将请求地址一致的物理渠道配置为同一逻辑渠道，组内仅共享调度、状态探测和模型检测。
+            将请求地址一致的物理渠道配置为同一逻辑渠道，组内共享调度和状态探测。
           </DialogDescription>
         </DialogHeader>
         <LogicalGroupsPanel

@@ -78,6 +78,6 @@ func UpdateChannelMonitorProbePolicy(c *gin.Context) {
 		"id": channelID, "before": before, "after": after,
 	})
 	refreshChannelPassiveConfiguration()
-	notifyChannelStatusProbeOverviewChanged()
+	model.NotifyChannelStatusProbeOverviewChanged()
 	common.ApiSuccess(c, after)
 }

@@ -169,7 +169,7 @@ function ChannelProbePolicyForm(props: {
                 </FormControl>
               </div>
               <FormDescription>
-                停止状态、分组、智能采样、健康检查和模型检测的自动请求。手动检测仍会真实请求上游。
+                停止状态、分组、智能采样和健康检查的自动请求。手动检测仍会真实请求上游。
               </FormDescription>
             </FormItem>
           )}

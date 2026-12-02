@@ -118,10 +118,8 @@ import {
   MAX_CHANNEL_MONITOR_CLEANUP_CONTINUATION_SECONDS,
   MAX_CHANNEL_MONITOR_CLEANUP_INTERVAL_MINUTES,
   MAX_CHANNEL_MONITOR_COST_RETENTION_DAYS as MAX_CHANNEL_MONITOR_CHANNEL_TEST_TASK_RETENTION_DAYS,
-  MAX_CHANNEL_MONITOR_COST_RETENTION_DAYS as MAX_CHANNEL_MONITOR_MODEL_DETECTION_TASK_RETENTION_DAYS,
   MAX_CHANNEL_MONITOR_COST_RETENTION_DAYS as MAX_CHANNEL_MONITOR_MODEL_UPDATE_TASK_RETENTION_DAYS,
   MAX_CHANNEL_MONITOR_STATUS_PROBE_HISTORY_RETENTION_DAYS,
-  MAX_CHANNEL_MONITOR_MODEL_DETECTION_RETENTION_DAYS,
   MAX_CHANNEL_MONITOR_UPSTREAM_REQUEST_TIMEOUT_SECONDS,
   MIN_CHANNEL_MONITOR_COST_RETENTION_DAYS,
   MIN_CHANNEL_CONCURRENCY_WAIT_SECONDS,
@@ -133,9 +131,7 @@ import {
   MIN_CHANNEL_MONITOR_CLEANUP_CONTINUATION_SECONDS,
   MIN_CHANNEL_MONITOR_CLEANUP_INTERVAL_MINUTES,
   MIN_CHANNEL_MONITOR_COST_RETENTION_DAYS as MIN_CHANNEL_MONITOR_CHANNEL_TEST_TASK_RETENTION_DAYS,
-  MIN_CHANNEL_MONITOR_COST_RETENTION_DAYS as MIN_CHANNEL_MONITOR_MODEL_DETECTION_TASK_RETENTION_DAYS,
   MIN_CHANNEL_MONITOR_COST_RETENTION_DAYS as MIN_CHANNEL_MONITOR_MODEL_UPDATE_TASK_RETENTION_DAYS,
-  MIN_CHANNEL_MONITOR_MODEL_DETECTION_RETENTION_DAYS,
   MIN_AUTO_UPDATE_CONSECUTIVE_FAILURE_LIMIT,
   MIN_SYNC_FAILURE_ALERT_THRESHOLD,
   MIN_CHANNEL_MONITOR_UPSTREAM_REQUEST_TIMEOUT_SECONDS,
@@ -197,13 +193,11 @@ type ChannelMonitorRetentionFieldName =
   | 'smartScheduleTaskRetentionDays'
   | 'smartScheduleProbeTaskRetentionDays'
   | 'cleanupTaskRetentionDays'
-  | 'modelDetectionTaskRetentionDays'
   | 'channelTestTaskRetentionDays'
   | 'modelUpdateTaskRetentionDays'
   | 'ratioHistoryRetentionDays'
   | 'statusProbeHistoryRetentionDays'
   | 'groupMonitorRetentionDays'
-  | 'modelDetectionRetentionDays'
 
 type ChannelMonitorNumberFieldName =
   | 'cleanupBatchSize'
@@ -407,14 +401,6 @@ export function ChannelMonitorRetentionFields(props: {
         />
         <ChannelMonitorRetentionDayField
           form={props.form}
-          name='modelDetectionTaskRetentionDays'
-          label='模型检测任务保留天数'
-          description='保留 channel_model_detection 类型的系统任务记录；它只控制任务记录，不等同于下方的模型检测历史保留期。'
-          min={MIN_CHANNEL_MONITOR_MODEL_DETECTION_TASK_RETENTION_DAYS}
-          max={MAX_CHANNEL_MONITOR_MODEL_DETECTION_TASK_RETENTION_DAYS}
-        />
-        <ChannelMonitorRetentionDayField
-          form={props.form}
           name='channelTestTaskRetentionDays'
           label='渠道测试任务保留天数'
           description='保留 channel_test 类型的渠道测试任务记录；只清理已结束且超过保留期的历史任务。'
@@ -447,14 +433,6 @@ export function ChannelMonitorRetentionFields(props: {
           name='groupMonitorRetentionDays'
           label='分组监控记录保留天数'
           description='保留分组监控每次执行的记录，用于查看分组状态变化和探测结果。'
-        />
-        <ChannelMonitorRetentionDayField
-          form={props.form}
-          name='modelDetectionRetentionDays'
-          label='模型检测历史保留天数'
-          description='保留模型检测轮次、执行结果和成本事件历史；这是模型检测业务历史，不是 system_tasks 任务记录。'
-          min={MIN_CHANNEL_MONITOR_MODEL_DETECTION_RETENTION_DAYS}
-          max={MAX_CHANNEL_MONITOR_MODEL_DETECTION_RETENTION_DAYS}
         />
       </div>
       <FormField
@@ -849,8 +827,6 @@ function ChannelMonitorSettingsForm(props: ChannelMonitorSettingsFormProps) {
       smartScheduleProbeTaskRetentionDays:
         props.settings.smart_schedule_probe_task_retention_days,
       cleanupTaskRetentionDays: props.settings.cleanup_task_retention_days,
-      modelDetectionTaskRetentionDays:
-        props.settings.model_detection_task_retention_days,
       channelTestTaskRetentionDays:
         props.settings.channel_test_task_retention_days,
       modelUpdateTaskRetentionDays:
@@ -859,8 +835,6 @@ function ChannelMonitorSettingsForm(props: ChannelMonitorSettingsFormProps) {
       statusProbeHistoryRetentionDays:
         props.settings.status_probe_history_retention_days,
       groupMonitorRetentionDays: props.settings.group_monitor_retention_days,
-      modelDetectionRetentionDays:
-        props.settings.model_detection_retention_days,
       cleanupEnabled: props.settings.cleanup_enabled,
       cleanupBatchSize: props.settings.cleanup_batch_size,
       cleanupBudgetSeconds: props.settings.cleanup_budget_seconds,
@@ -1477,7 +1451,7 @@ function ChannelMonitorSettingsForm(props: ChannelMonitorSettingsFormProps) {
                   </h3>
                   <ChannelMonitorFieldInfo
                     label='同渠道配置'
-                    description='将请求地址一致的物理渠道配置为同一逻辑渠道，组内仅共享调度、状态探测和模型检测。'
+                    description='将请求地址一致的物理渠道配置为同一逻辑渠道，组内共享调度和状态探测。'
                   />
                 </div>
                 <LogicalGroupsPanel

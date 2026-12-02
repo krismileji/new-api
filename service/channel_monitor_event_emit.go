@@ -48,7 +48,7 @@ func EmitChannelMonitorSuccessEvent(
 	if source == model.ChannelMonitorEventSourceLocalResponse {
 		return ChannelMonitorEventPublishStatusInvalid
 	}
-	if relayInfo.IsChannelTest && source != model.ChannelMonitorEventSourceModelDetection {
+	if relayInfo.IsChannelTest {
 		return ChannelMonitorEventPublishStatusInvalid
 	}
 	event := model.NewChannelMonitorEvent(
@@ -106,13 +106,11 @@ func EmitChannelMonitorSuccessEvent(
 		event.TPS = &value
 	}
 
-	if source != model.ChannelMonitorEventSourceModelDetection {
-		if settledCost := ChannelDailyCostAttemptSettledCost(ctx, relayInfo.ChannelId); settledCost != nil {
-			event.CostStatus = model.ChannelMonitorEventCostSettled
-			event.SettledCostNanoCNY = *settledCost
-		} else {
-			event.CostStatus = model.ChannelMonitorEventCostUnresolved
-		}
+	if settledCost := ChannelDailyCostAttemptSettledCost(ctx, relayInfo.ChannelId); settledCost != nil {
+		event.CostStatus = model.ChannelMonitorEventCostSettled
+		event.SettledCostNanoCNY = *settledCost
+	} else {
+		event.CostStatus = model.ChannelMonitorEventCostUnresolved
 	}
 	status, err := EnqueueChannelMonitorEvent(event)
 	ObserveChannelMonitorEventPublishStatus(channelMonitorPublishContext(ctx), status, err)
@@ -219,9 +217,6 @@ func channelMonitorEventSchedulingEligible(
 func channelMonitorEventSource(ctx *gin.Context) model.ChannelMonitorEventSource {
 	if ctx != nil && ctx.GetBool(ChannelLocalResponseContextKey) {
 		return model.ChannelMonitorEventSourceLocalResponse
-	}
-	if channelModelDetectionTransportStateFromContext(ctx) != nil {
-		return model.ChannelMonitorEventSourceModelDetection
 	}
 	if ctx != nil && ctx.GetBool(model.ChannelMonitorGroupProbeLogKey) {
 		return model.ChannelMonitorEventSourceGroupProbe

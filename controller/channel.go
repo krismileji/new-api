@@ -944,7 +944,7 @@ func AddChannel(c *gin.Context) {
 		return
 	}
 	if len(channels) > 0 {
-		service.NotifyChannelModelDetectionOverviewChanged()
+		model.NotifyChannelStatusProbeOverviewChanged()
 		_ = requestChannelSmartScheduleRun(c.Request.Context())
 	}
 	createAudit := map[string]any{
@@ -989,10 +989,6 @@ func DeleteChannel(c *gin.Context) {
 		channelLookupFailed = true
 	}
 	channel := model.Channel{Id: id}
-	if err := service.CancelChannelModelDetectionRunsForChannels(c.Request.Context(), nil, []int{id}); err != nil {
-		common.ApiError(c, err)
-		return
-	}
 	err = channel.Delete()
 	if err != nil {
 		common.ApiError(c, err)
@@ -1002,7 +998,7 @@ func DeleteChannel(c *gin.Context) {
 		service.RevokeDeletedChannelCredentials([]*model.Channel{existing})
 	}
 	model.InitChannelCache()
-	service.NotifyChannelModelDetectionOverviewChanged()
+	model.NotifyChannelStatusProbeOverviewChanged()
 	if channelLookupFailed {
 		service.ResetProxyClientCache()
 	} else {
@@ -1022,13 +1018,6 @@ func DeleteChannel(c *gin.Context) {
 }
 
 func DeleteDisabledChannel(c *gin.Context) {
-	if err := service.CancelChannelModelDetectionRunsForStatuses(c.Request.Context(), nil, []int64{
-		common.ChannelStatusAutoDisabled,
-		common.ChannelStatusManuallyDisabled,
-	}); err != nil {
-		common.ApiError(c, err)
-		return
-	}
 	var ids []int
 	if err := model.DB.Model(&model.Channel{}).
 		Where("status = ? or status = ?", common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled).
@@ -1050,7 +1039,7 @@ func DeleteDisabledChannel(c *gin.Context) {
 	service.RevokeDeletedChannelCredentials(revoked)
 	model.InitChannelCache()
 	if rows > 0 {
-		service.NotifyChannelModelDetectionOverviewChanged()
+		model.NotifyChannelStatusProbeOverviewChanged()
 		service.ResetProxyClientCache()
 		_ = requestChannelSmartScheduleRun(c.Request.Context())
 	}
@@ -1097,7 +1086,7 @@ func DisableTagChannels(c *gin.Context) {
 		return
 	}
 	model.InitChannelCache()
-	service.NotifyChannelModelDetectionOverviewChanged()
+	model.NotifyChannelStatusProbeOverviewChanged()
 	_ = requestChannelSmartScheduleRun(c.Request.Context())
 	recordManageAudit(c, "channel.tag_disable", map[string]interface{}{
 		"tag": channelTag.Tag,
@@ -1123,7 +1112,7 @@ func EnableTagChannels(c *gin.Context) {
 		return
 	}
 	model.InitChannelCache()
-	service.NotifyChannelModelDetectionOverviewChanged()
+	model.NotifyChannelStatusProbeOverviewChanged()
 	_ = requestChannelSmartScheduleRun(c.Request.Context())
 	recordManageAudit(c, "channel.tag_enable", map[string]interface{}{
 		"tag": channelTag.Tag,
@@ -1173,7 +1162,7 @@ func EditTagChannels(c *gin.Context) {
 		return
 	}
 	model.InitChannelCache()
-	service.NotifyChannelModelDetectionOverviewChanged()
+	model.NotifyChannelStatusProbeOverviewChanged()
 	if (channelTag.Models != nil && *channelTag.Models != "") ||
 		(channelTag.Groups != nil && *channelTag.Groups != "") ||
 		channelTag.Priority != nil || channelTag.Weight != nil {
@@ -1206,10 +1195,6 @@ func DeleteChannelBatch(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	if err := service.CancelChannelModelDetectionRunsForChannels(c.Request.Context(), nil, channelBatch.Ids); err != nil {
-		common.ApiError(c, err)
-		return
-	}
 	deletedCount, err := model.BatchDeleteChannels(channelBatch.Ids)
 	if err != nil {
 		common.ApiError(c, err)
@@ -1218,7 +1203,7 @@ func DeleteChannelBatch(c *gin.Context) {
 	service.RevokeDeletedChannelCredentials(revoked)
 	model.InitChannelCache()
 	if deletedCount > 0 {
-		service.NotifyChannelModelDetectionOverviewChanged()
+		model.NotifyChannelStatusProbeOverviewChanged()
 		service.ResetProxyClientCache()
 		_ = requestChannelSmartScheduleRun(c.Request.Context())
 	}
@@ -1490,7 +1475,7 @@ func UpdateChannel(c *gin.Context) {
 		return
 	}
 	model.InitChannelCache()
-	service.NotifyChannelModelDetectionOverviewChanged()
+	model.NotifyChannelStatusProbeOverviewChanged()
 	if channel.Group != originChannel.Group ||
 		channel.Models != originChannel.Models ||
 		channel.GetPriority() != originChannel.GetPriority() ||
@@ -1556,8 +1541,7 @@ func UpdateChannelStatus(c *gin.Context) {
 		if req.Status != common.ChannelStatusEnabled {
 			closeActiveChannelWebSockets([]int{id})
 		}
-		notifyChannelStatusProbeOverviewChanged()
-		service.NotifyChannelModelDetectionOverviewChanged()
+		model.NotifyChannelStatusProbeOverviewChanged()
 		_ = requestChannelSmartScheduleRun(c.Request.Context())
 		statusLabel := "禁用"
 		if req.Status == common.ChannelStatusEnabled {
@@ -1594,8 +1578,7 @@ func BatchUpdateChannelStatus(c *gin.Context) {
 	}
 	if changedCount > 0 {
 		model.InitChannelCache()
-		notifyChannelStatusProbeOverviewChanged()
-		service.NotifyChannelModelDetectionOverviewChanged()
+		model.NotifyChannelStatusProbeOverviewChanged()
 		_ = requestChannelSmartScheduleRun(c.Request.Context())
 		statusLabel := "禁用"
 		if req.Status == common.ChannelStatusEnabled {

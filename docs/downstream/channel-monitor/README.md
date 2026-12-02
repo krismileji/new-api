@@ -37,7 +37,6 @@ Root 管理入口为 `/channel-monitor`，API 前缀为 `/api/channel_monitor`�
 - [状态探测](status-probe.md)：渠道模型的定时/手动探测、状态与调度样本。
 - [模型广场分组监控](model-market-monitoring.md)：分类、独立开关、无可用路由与配置失效的区分、展示周期、以用户 API Key 最高值展示缓存率、采集阈值、Redis 增量窗口、按分组更新快照、去重期限、重复保存及展示修改保留统计、统计口径变更重置。
 - [探测策略与业务周期监测](probe-policy.md)：禁止自动探测、小输入本地响应和 Redis 被动监测。
-- [模型检测](model-detection.md)：独立检测器、模型核验、证据与成本。
 - [连通性测试](connectivity-test.md)：单次、批量、并发循环测试，沿用渠道视图排序。
 - [全局本地探针响应](local-probe-response.md)：公开接口多组输入与输出一一对应的本地回应，包含 Responses 插件模型，与渠道小输入策略分别配置。
 
@@ -45,6 +44,8 @@ Root 管理入口为 `/channel-monitor`，API 前缀为 `/api/channel_monitor`�
 
 管理 API 统一使用 RootAuth 并禁止 HTTP 缓存。用户接口 `/api/pricing/group-monitor` 遵循 pricing 模块的访问要求，展示配置中的分类与分组；这不授予模型调用权限，也不暴露渠道、Key、成本和错误详情。
 
-逻辑归组、共享余额账户、共享限流组是三种独立关系，不会自动互相建立。逻辑归组只共享调度、探测和检测身份；成本仍归属物理渠道，余额仅在显式关联账户后汇总，并发与 RPM 始终按物理渠道登记。
+逻辑归组、共享余额账户、共享限流组是三种独立关系，不会自动互相建立。逻辑归组共享调度和状态探测身份；成本仍归属物理渠道，余额仅在显式关联账户后汇总，并发与 RPM 始终按物理渠道登记。
+
+既有模型检测记录保存在旧表中，已记账的检测成本继续计入历史报表。
 
 功能依赖见[使用指南](../integration-guide.md)，参数见[配置参考](../configuration-reference.md)。

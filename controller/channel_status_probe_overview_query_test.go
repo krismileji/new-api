@@ -9,7 +9,6 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
-	"github.com/QuantumNous/new-api/service"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -28,7 +27,7 @@ func (ctx *channelStatusProbeObservedContext) Done() <-chan struct{} {
 }
 
 func TestChannelStatusProbeOverviewQueryMergesConcurrentReads(t *testing.T) {
-	channelStatusProbeOverviewQueryGeneration.Add(1)
+	model.NotifyChannelStatusProbeOverviewChanged()
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var buildCount atomic.Int64
@@ -65,7 +64,7 @@ func TestChannelStatusProbeOverviewQueryMergesConcurrentReads(t *testing.T) {
 }
 
 func TestChannelStatusProbeOverviewQueryGenerationFencesInflightReads(t *testing.T) {
-	channelStatusProbeOverviewQueryGeneration.Add(1)
+	model.NotifyChannelStatusProbeOverviewChanged()
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var buildCount atomic.Int64
@@ -83,7 +82,7 @@ func TestChannelStatusProbeOverviewQueryGenerationFencesInflightReads(t *testing
 		firstResult <- err
 	}()
 	<-started
-	notifyChannelStatusProbeOverviewChanged()
+	model.NotifyChannelStatusProbeOverviewChanged()
 
 	secondContext := &channelStatusProbeObservedContext{
 		Context: context.Background(),
@@ -103,7 +102,7 @@ func TestChannelStatusProbeOverviewQueryGenerationFencesInflightReads(t *testing
 }
 
 func TestChannelStatusProbeOverviewQueryDoesNotRetainCompletedResults(t *testing.T) {
-	channelStatusProbeOverviewQueryGeneration.Add(1)
+	model.NotifyChannelStatusProbeOverviewChanged()
 	var buildCount atomic.Int64
 	build := func(context.Context, *gorm.DB, string, int64) (channelStatusProbeOverviewResponse, error) {
 		buildCount.Add(1)
@@ -115,12 +114,6 @@ func TestChannelStatusProbeOverviewQueryDoesNotRetainCompletedResults(t *testing
 	_, err = queryChannelStatusProbeOverviewWithBuild(context.Background(), "model-c", build)
 	require.NoError(t, err)
 	assert.Equal(t, int64(2), buildCount.Load())
-}
-
-func TestChannelStatusProbeOverviewGenerationTracksSharedChannelWrites(t *testing.T) {
-	before := channelStatusProbeOverviewQueryGeneration.Load()
-	service.NotifyChannelModelDetectionOverviewChanged()
-	assert.Equal(t, before+1, channelStatusProbeOverviewQueryGeneration.Load())
 }
 
 func TestChannelStatusProbeOverviewBuildUsesQueryContext(t *testing.T) {

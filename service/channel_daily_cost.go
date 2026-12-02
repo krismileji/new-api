@@ -100,7 +100,6 @@ func MarkChannelDailyCostRequestDispatched(ctx *gin.Context) {
 	if ctx == nil {
 		return
 	}
-	logChannelModelDetectionDispatchError(ctx, markChannelModelDetectionRequestDispatched(ctx))
 	value, exists := ctx.Get(channelDailyCostAttemptContextKey)
 	if !exists {
 		return

@@ -36,12 +36,10 @@ func (r *channelLogicalGroupDDLRecorder) Trace(_ context.Context, _ time.Time, s
 }
 
 const (
-	channelLogicalGroupLegacyChannelID          = 81001
-	channelLogicalGroupLegacyStatusConfigID     = 82001
-	channelLogicalGroupLegacyStatusStateID      = 83001
-	channelLogicalGroupLegacyStatusExecutionID  = 84001
-	channelLogicalGroupLegacyDetectionRunID     = 85001
-	channelLogicalGroupLegacyDetectionExecution = 86001
+	channelLogicalGroupLegacyChannelID         = 81001
+	channelLogicalGroupLegacyStatusConfigID    = 82001
+	channelLogicalGroupLegacyStatusStateID     = 83001
+	channelLogicalGroupLegacyStatusExecutionID = 84001
 )
 
 func channelLogicalGroupMigrationModels() []any {
@@ -56,10 +54,6 @@ func channelLogicalGroupMigrationModels() []any {
 		&ChannelStatusProbeState{},
 		&ChannelStatusProbeLogicalState{},
 		&ChannelStatusProbeExecution{},
-		&ChannelModelDetectionLogicalConfig{},
-		&ChannelModelDetectionLogicalTarget{},
-		&ChannelModelDetectionRun{},
-		&ChannelModelDetectionExecution{},
 	}
 }
 
@@ -74,8 +68,6 @@ func prepareChannelLogicalGroupLegacySchema(t *testing.T, db *gorm.DB) {
 		&ChannelStatusProbeConfig{},
 		&ChannelStatusProbeState{},
 		&ChannelStatusProbeExecution{},
-		&ChannelModelDetectionRun{},
-		&ChannelModelDetectionExecution{},
 	))
 
 	logicalID := int64(88001)
@@ -97,19 +89,6 @@ func prepareChannelLogicalGroupLegacySchema(t *testing.T, db *gorm.DB) {
 			ChannelId: channelLogicalGroupLegacyChannelID, LogicalChannelId: logicalID, LogicalRevision: 7,
 			ActualChannelId: channelLogicalGroupLegacyChannelID, ModelName: "legacy-status-model",
 		},
-		&ChannelModelDetectionRun{
-			Id: channelLogicalGroupLegacyDetectionRunID, RunId: "legacy-detection-run",
-			ChannelId: channelLogicalGroupLegacyChannelID, LogicalChannelID: logicalID, LogicalRevision: 7,
-			LogicalMemberSnapshotJSON: "[{\"channel_id\":81001,\"weight\":1}]",
-			Trigger:                   ChannelModelDetectionTriggerManual, Preset: ChannelModelDetectionPresetMedium,
-			PresetSource: ChannelModelDetectionPresetSourceManualSelected,
-		},
-		&ChannelModelDetectionExecution{
-			Id: channelLogicalGroupLegacyDetectionExecution, RunId: "legacy-detection-run",
-			TargetKey: "legacy-target", TargetId: 1, ChannelId: channelLogicalGroupLegacyChannelID,
-			LogicalChannelID: logicalID, LogicalRevision: 7, RequestModel: "legacy-detection-model",
-			Preset: ChannelModelDetectionPresetMedium,
-		},
 	}
 	for _, row := range legacyRows {
 		require.NoError(t, db.Session(&gorm.Session{SkipHooks: true}).Create(row).Error)
@@ -123,8 +102,6 @@ func prepareChannelLogicalGroupLegacySchema(t *testing.T, db *gorm.DB) {
 		{&ChannelStatusProbeConfig{}, []string{"LogicalChannelId", "LogicalRevision"}},
 		{&ChannelStatusProbeState{}, []string{"LogicalChannelId", "LogicalRevision"}},
 		{&ChannelStatusProbeExecution{}, []string{"LogicalChannelId", "LogicalRevision", "ActualChannelId"}},
-		{&ChannelModelDetectionRun{}, []string{"LogicalChannelID", "LogicalRevision", "LogicalMemberSnapshotJSON"}},
-		{&ChannelModelDetectionExecution{}, []string{"LogicalChannelID", "LogicalRevision", "LogicalTargetId"}},
 	}
 	for _, item := range removedColumns {
 		for _, field := range item.fields {
@@ -154,12 +131,6 @@ func assertChannelLogicalGroupMigration(t *testing.T, db *gorm.DB) {
 		{&ChannelStatusProbeExecution{}, "logical_channel_id"},
 		{&ChannelStatusProbeExecution{}, "logical_revision"},
 		{&ChannelStatusProbeExecution{}, "actual_channel_id"},
-		{&ChannelModelDetectionRun{}, "logical_channel_id"},
-		{&ChannelModelDetectionRun{}, "logical_revision"},
-		{&ChannelModelDetectionRun{}, "logical_member_snapshot_json"},
-		{&ChannelModelDetectionExecution{}, "logical_channel_id"},
-		{&ChannelModelDetectionExecution{}, "logical_revision"},
-		{&ChannelModelDetectionExecution{}, "logical_target_id"},
 	} {
 		assert.True(t, db.Migrator().HasColumn(column.model, column.name), column.name)
 	}
@@ -199,20 +170,6 @@ func assertChannelLogicalGroupMigration(t *testing.T, db *gorm.DB) {
 	assert.Zero(t, statusExecution.LogicalChannelId)
 	assert.Zero(t, statusExecution.LogicalRevision)
 	assert.Zero(t, statusExecution.ActualChannelId)
-
-	var detectionRun ChannelModelDetectionRun
-	require.NoError(t, db.First(&detectionRun, channelLogicalGroupLegacyDetectionRunID).Error)
-	assert.Equal(t, "legacy-detection-run", detectionRun.RunId)
-	assert.Zero(t, detectionRun.LogicalChannelID)
-	assert.Zero(t, detectionRun.LogicalRevision)
-	assert.Empty(t, detectionRun.LogicalMemberSnapshotJSON)
-
-	var detectionExecution ChannelModelDetectionExecution
-	require.NoError(t, db.First(&detectionExecution, channelLogicalGroupLegacyDetectionExecution).Error)
-	assert.Equal(t, "legacy-target", detectionExecution.TargetKey)
-	assert.Zero(t, detectionExecution.LogicalChannelID)
-	assert.Zero(t, detectionExecution.LogicalRevision)
-	assert.Nil(t, detectionExecution.LogicalTargetId)
 }
 
 // TestChannelLogicalGroupSchemaMigrationSQLite exercises the actual migration
@@ -337,10 +294,6 @@ func TestChannelLogicalGroupSchemaDialectDDLIsPortable(t *testing.T) {
 				"channel_status_probe_logical_configs",
 				"channel_status_probe_logical_states",
 				"channel_status_probe_executions",
-				"channel_model_detection_logical_configs",
-				"channel_model_detection_logical_targets",
-				"channel_model_detection_runs",
-				"channel_model_detection_executions",
 			} {
 				assert.Contains(t, ddl, strings.ToUpper(table), table)
 			}
@@ -350,8 +303,6 @@ func TestChannelLogicalGroupSchemaDialectDDLIsPortable(t *testing.T) {
 				"logical_channel_id",
 				"logical_revision",
 				"actual_channel_id",
-				"logical_member_snapshot_json",
-				"logical_target_id",
 				"recovery_success_count",
 				"recovery_success_at",
 				"state_json",

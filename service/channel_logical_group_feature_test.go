@@ -7,7 +7,6 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
 )
 
 func TestUpdateLogicalChannelGroupStatusUsesRevisionAndRestoresPhysicalIdentity(t *testing.T) {
@@ -52,25 +51,4 @@ func TestUpdateLogicalChannelGroupStatusRejectsInvalidStatus(t *testing.T) {
 	setupLogicalChannelGroupServiceDB(t)
 	_, err := UpdateLogicalChannelGroupStatus(1, 1, 99)
 	assert.ErrorIs(t, err, model.ErrChannelLogicalGroupInvalidStatus)
-}
-
-func TestChannelModelDetectionIdentityUsesPhysicalChannelWhenGlobalSwitchIsOff(t *testing.T) {
-	db := setupLogicalChannelGroupServiceDB(t)
-	address := "https://api.example.com/v1"
-	require.NoError(t, db.Create(logicalGroupTestChannel(1601, address, "detector-a")).Error)
-	require.NoError(t, db.Create(logicalGroupTestChannel(1602, address, "detector-b")).Error)
-	group, err := CreateLogicalChannelGroup("detector-feature", "", 0, []LogicalChannelGroupMemberInput{
-		{ChannelID: 1601}, {ChannelID: 1602},
-	})
-	require.NoError(t, err)
-	t.Setenv(model.ChannelLogicalGroupGlobalEnableEnv, "false")
-
-	identity, err := channelModelDetectionLogicalIdentity(db.Session(&gorm.Session{}), 1601, false)
-	require.NoError(t, err)
-	assert.EqualValues(t, 1601, identity.LogicalChannelID)
-	assert.Zero(t, identity.Revision)
-
-	var memberCount int64
-	require.NoError(t, db.Model(&model.ChannelLogicalGroupMember{}).Where("logical_group_id = ?", group.ID).Count(&memberCount).Error)
-	assert.EqualValues(t, 2, memberCount)
 }

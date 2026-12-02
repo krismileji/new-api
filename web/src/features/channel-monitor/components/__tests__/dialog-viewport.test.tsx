@@ -25,7 +25,6 @@ import { channelLimitGroupsKey } from '../../api-limit-groups'
 import type { ChannelMonitorItem, ChannelProbePolicy } from '../../types'
 import type { ChannelPassiveView } from '../../types-passive'
 import { ChannelLimitGroupsDialog } from '../channel-limit-groups-dialog'
-import { ChannelModelDetectionRunDialog } from '../channel-model-detection-run-dialog'
 import { ChannelMonitorOrderDialog } from '../channel-monitor-order-dialog'
 import { ChannelPassiveMonitorPanel } from '../channel-passive-monitor-panel'
 import { ChannelProbePolicyDialog } from '../channel-probe-policy-dialog'
@@ -37,7 +36,7 @@ afterEach(() => {
   client.clear()
 })
 
-test.each(['排序', '共享限流', '手动检测', '探测策略', '业务历史'])(
+test.each(['排序', '共享限流', '探测策略', '业务历史'])(
   '%s 弹窗保留安全区域高度限制和外层滚动，关闭按钮可通过键盘使用',
   async (kind) => {
     client = new QueryClient({
@@ -69,14 +68,6 @@ test.each(['排序', '共享限流', '手动检测', '探测策略', '业务历�
     if (kind === '共享限流') {
       content = (
         <ChannelLimitGroupsDialog channels={[]} onOpenChange={onOpenChange} />
-      )
-    } else if (kind === '手动检测') {
-      content = (
-        <ChannelModelDetectionRunDialog
-          open
-          channel={null}
-          onOpenChange={onOpenChange}
-        />
       )
     } else if (kind === '探测策略') {
       content = (

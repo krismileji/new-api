@@ -21,8 +21,6 @@ func setupLogicalChannelGroupServiceDB(t *testing.T) *gorm.DB {
 	require.NoError(t, err)
 	require.NoError(t, db.AutoMigrate(
 		&model.Channel{}, &model.ChannelLogicalGroup{}, &model.ChannelLogicalGroupMember{},
-		&model.ChannelModelDetectionConfig{}, &model.ChannelModelDetectionTarget{},
-		&model.ChannelModelDetectionLogicalConfig{}, &model.ChannelModelDetectionLogicalTarget{},
 	))
 	model.DB = db
 	common.SetDatabaseTypes(common.DatabaseTypeSQLite, previousLog)

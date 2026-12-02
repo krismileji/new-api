@@ -38,8 +38,6 @@ import {
   DEFAULT_CHANNEL_MONITOR_CLEANUP_ENABLED,
   DEFAULT_CHANNEL_MONITOR_CLEANUP_INTERVAL_MINUTES,
   DEFAULT_CHANNEL_MONITOR_EXECUTION_DETAIL_RETENTION_DAYS,
-  DEFAULT_CHANNEL_MONITOR_MODEL_DETECTION_RETENTION_DAYS,
-  DEFAULT_CHANNEL_MONITOR_MODEL_DETECTION_TASK_RETENTION_DAYS,
   DEFAULT_CHANNEL_MONITOR_CHANNEL_TEST_TASK_RETENTION_DAYS,
   DEFAULT_CHANNEL_MONITOR_MODEL_UPDATE_TASK_RETENTION_DAYS,
   DEFAULT_CHANNEL_MONITOR_RATIO_MONITOR_TASK_RETENTION_DAYS,
@@ -56,7 +54,6 @@ import {
   MAX_CHANNEL_CONCURRENCY_LIMIT,
   MAX_CHANNEL_CONCURRENCY_WAIT_SECONDS,
   MAX_CHANNEL_RPM_LIMIT,
-  MAX_CHANNEL_MONITOR_MODEL_DETECTION_RETENTION_DAYS,
   MAX_CHANNEL_MONITOR_CLEANUP_BATCH_SIZE,
   MAX_CHANNEL_MONITOR_CLEANUP_BUDGET_SECONDS,
   MAX_CHANNEL_MONITOR_CLEANUP_CONTINUATION_SECONDS,
@@ -75,7 +72,6 @@ import {
   MAX_SMART_SCHEDULE_REALTIME_RETENTION_MINUTES,
   MAX_SMART_SCHEDULE_REALTIME_SAMPLE_LIMIT,
   MAX_SMART_SCHEDULE_WINDOW_MINUTES,
-  MIN_CHANNEL_MONITOR_MODEL_DETECTION_RETENTION_DAYS,
   MIN_CHANNEL_MONITOR_CLEANUP_BATCH_SIZE,
   MIN_CHANNEL_MONITOR_CLEANUP_BUDGET_SECONDS,
   MIN_CHANNEL_MONITOR_CLEANUP_CONTINUATION_SECONDS,
@@ -416,13 +412,11 @@ describe('channel monitor settings schema', () => {
         DEFAULT_CHANNEL_MONITOR_SMART_SCHEDULE_TASK_RETENTION_DAYS,
         DEFAULT_CHANNEL_MONITOR_SMART_SCHEDULE_PROBE_TASK_RETENTION_DAYS,
         DEFAULT_CHANNEL_MONITOR_CLEANUP_TASK_RETENTION_DAYS,
-        DEFAULT_CHANNEL_MONITOR_MODEL_DETECTION_TASK_RETENTION_DAYS,
         DEFAULT_CHANNEL_MONITOR_CHANNEL_TEST_TASK_RETENTION_DAYS,
         DEFAULT_CHANNEL_MONITOR_MODEL_UPDATE_TASK_RETENTION_DAYS,
         DEFAULT_CHANNEL_MONITOR_RATIO_HISTORY_RETENTION_DAYS,
         DEFAULT_CHANNEL_MONITOR_STATUS_PROBE_HISTORY_RETENTION_DAYS,
         DEFAULT_CHANNEL_MONITOR_GROUP_MONITOR_RETENTION_DAYS,
-        DEFAULT_CHANNEL_MONITOR_MODEL_DETECTION_RETENTION_DAYS,
         DEFAULT_CHANNEL_MONITOR_CLEANUP_ENABLED,
         DEFAULT_CHANNEL_MONITOR_CLEANUP_BATCH_SIZE,
         DEFAULT_CHANNEL_MONITOR_CLEANUP_BUDGET_SECONDS,
@@ -442,11 +436,9 @@ describe('channel monitor settings schema', () => {
         7,
         7,
         7,
-        7,
         365,
         7,
         7,
-        30,
         true,
         1000,
         10,
@@ -513,7 +505,6 @@ describe('channel monitor settings schema', () => {
     assert.equal(settings.taskRetentionDays, 90)
     assert.equal(settings.ratioHistoryRetentionDays, 365)
     assert.equal(settings.statusProbeHistoryRetentionDays, 7)
-    assert.equal(settings.modelDetectionRetentionDays, 30)
     assert.equal(settings.cleanupEnabled, true)
     assert.equal(settings.cleanupBatchSize, 1000)
     assert.equal(settings.cleanupBudgetSeconds, 10)
@@ -884,27 +875,6 @@ describe('channel monitor settings schema', () => {
         schema.safeParse({
           ...baseSettings,
           statusProbeHistoryRetentionDays: retentionDays,
-        }).success,
-        false
-      )
-    }
-    for (const retentionDays of [
-      MIN_CHANNEL_MONITOR_MODEL_DETECTION_RETENTION_DAYS,
-      MAX_CHANNEL_MONITOR_MODEL_DETECTION_RETENTION_DAYS,
-    ]) {
-      assert.equal(
-        schema.parse({
-          ...baseSettings,
-          modelDetectionRetentionDays: retentionDays,
-        }).modelDetectionRetentionDays,
-        retentionDays
-      )
-    }
-    for (const retentionDays of [6, 1.5, 181]) {
-      assert.equal(
-        schema.safeParse({
-          ...baseSettings,
-          modelDetectionRetentionDays: retentionDays,
         }).success,
         false
       )

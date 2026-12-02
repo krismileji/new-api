@@ -169,8 +169,6 @@ func TestResponsesChannelDailyCostUsageAuthorityDatabaseMatrix(t *testing.T) {
 					// control downstream cost confidence or change user settlement.
 					assert.Nil(t, usage.BillingUsage)
 					if tc.mode == "probe" {
-						calculated := CalculateChannelModelDetectionQuota(ctx, info, usage)
-						assert.Equal(t, !tc.unresolved, calculated.Reliable)
 						RecordChannelTestDailyCost(ctx, info, tc.quota, nil, usage, true)
 					} else {
 						require.Nil(t, PreConsumeBilling(ctx, tc.quota, info))
@@ -219,24 +217,20 @@ func TestResponsesCostConfidenceDoesNotLeakIntoNextCall(t *testing.T) {
 	first := NewResponsesUsageAccumulator(info)
 	first.Observe(&dto.ResponsesStreamResponse{Type: "response.output_text.delta", Delta: "hello"}, nil)
 	firstUsage := first.Finish()
-	assert.False(t, CalculateChannelModelDetectionQuota(ctx, info, firstUsage).Reliable)
+	assert.False(t, channelDailyCostUsageIsAuthoritative(ctx, info, firstUsage))
 	assert.Same(t, firstUsage, first.Finish())
-	assert.False(t, CalculateChannelModelDetectionQuota(ctx, info, firstUsage).Reliable)
+	assert.False(t, channelDailyCostUsageIsAuthoritative(ctx, info, firstUsage))
 
 	next := NewResponsesUsageAccumulator(info)
 	next.Observe(&dto.ResponsesStreamResponse{Type: "response.completed", Response: &dto.OpenAIResponsesResponse{
 		Usage: &dto.Usage{InputTokens: 20, OutputTokens: 5, TotalTokens: 25},
 	}}, nil)
-	result := CalculateChannelModelDetectionQuota(ctx, info, next.Finish())
-	assert.True(t, result.Reliable)
-	assert.Equal(t, int64(25), result.CostBasisQuota)
+	assert.True(t, channelDailyCostUsageIsAuthoritative(ctx, info, next.Finish()))
 
 	// A channel retry can return through a different provider and need not use
 	// a Responses accumulator at all.
 	missing := NewResponsesUsageAccumulator(info)
-	assert.False(t, CalculateChannelModelDetectionQuota(ctx, info, missing.Finish()).Reliable)
+	assert.False(t, channelDailyCostUsageIsAuthoritative(ctx, info, missing.Finish()))
 	info.InitChannelMeta(ctx)
-	result = CalculateChannelModelDetectionQuota(ctx, info, &dto.Usage{PromptTokens: 20, CompletionTokens: 5, TotalTokens: 25})
-	assert.True(t, result.Reliable)
-	assert.Equal(t, int64(25), result.CostBasisQuota)
+	assert.True(t, channelDailyCostUsageIsAuthoritative(ctx, info, &dto.Usage{PromptTokens: 20, CompletionTokens: 5, TotalTokens: 25}))
 }

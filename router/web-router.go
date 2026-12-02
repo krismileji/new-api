@@ -40,6 +40,7 @@ func SetWebRouter(router *gin.Engine, assets WebAssets, pluginDispatcher gin.Han
 		func(c *gin.Context) {
 			if strings.HasPrefix(c.Request.RequestURI, "/v1") ||
 				strings.HasPrefix(c.Request.RequestURI, "/api") ||
+				strings.HasPrefix(c.Request.URL.Path, "/internal/") ||
 				strings.HasPrefix(c.Request.RequestURI, "/assets") ||
 				c.Request.URL.Path == "/static" ||
 				strings.HasPrefix(c.Request.URL.Path, "/static/") {

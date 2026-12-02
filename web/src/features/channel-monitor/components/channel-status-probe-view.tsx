@@ -278,9 +278,6 @@ export const ChannelStatusProbeView = memo(function ChannelStatusProbeView(
         queryClient.invalidateQueries({
           queryKey: ['channel-monitor', 'status-probe'],
         }),
-        queryClient.invalidateQueries({
-          queryKey: ['channel-monitor', 'model-detection'],
-        }),
         onActionComplete?.() ?? Promise.resolve(),
       ]).then(() => undefined),
     [onActionComplete, queryClient]

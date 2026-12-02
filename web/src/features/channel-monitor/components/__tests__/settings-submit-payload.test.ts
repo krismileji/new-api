@@ -40,12 +40,10 @@ type StorageSettingKeys =
   | 'smart_schedule_task_retention_days'
   | 'smart_schedule_probe_task_retention_days'
   | 'cleanup_task_retention_days'
-  | 'model_detection_task_retention_days'
   | 'channel_test_task_retention_days'
   | 'model_update_task_retention_days'
   | 'ratio_history_retention_days'
   | 'status_probe_history_retention_days'
-  | 'model_detection_retention_days'
   | 'cleanup_enabled'
   | 'cleanup_batch_size'
   | 'cleanup_budget_seconds'
@@ -88,13 +86,11 @@ const formValues = {
   smartScheduleTaskRetentionDays: 90,
   smartScheduleProbeTaskRetentionDays: 90,
   cleanupTaskRetentionDays: 90,
-  modelDetectionTaskRetentionDays: 90,
   channelTestTaskRetentionDays: 90,
   modelUpdateTaskRetentionDays: 90,
   ratioHistoryRetentionDays: 365,
   statusProbeHistoryRetentionDays: 7,
   groupMonitorRetentionDays: 7,
-  modelDetectionRetentionDays: 30,
   cleanupEnabled: false,
   cleanupBatchSize: 2500,
   cleanupBudgetSeconds: 45,
@@ -431,8 +427,6 @@ describe('channel monitor settings submit payload', () => {
       'error_message_whitelist',
       'execution_detail_retention_days',
       'group_monitor_retention_days',
-      'model_detection_retention_days',
-      'model_detection_task_retention_days',
       'model_update_task_retention_days',
       'notification_email',
       'probe_response_allowed_ips',
@@ -472,13 +466,11 @@ describe('channel monitor settings submit payload', () => {
     assert.equal(payload.smart_schedule_task_retention_days, 90)
     assert.equal(payload.smart_schedule_probe_task_retention_days, 90)
     assert.equal(payload.cleanup_task_retention_days, 90)
-    assert.equal(payload.model_detection_task_retention_days, 90)
     assert.equal(payload.channel_test_task_retention_days, 90)
     assert.equal(payload.model_update_task_retention_days, 90)
     assert.equal(payload.ratio_history_retention_days, 365)
     assert.equal(payload.status_probe_history_retention_days, 7)
     assert.equal(payload.group_monitor_retention_days, 7)
-    assert.equal(payload.model_detection_retention_days, 30)
     assert.equal(payload.cleanup_enabled, false)
     assert.equal(payload.cleanup_batch_size, 2500)
     assert.equal(payload.cleanup_budget_seconds, 45)

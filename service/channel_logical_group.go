@@ -91,13 +91,6 @@ func CreateLogicalChannelGroup(name, remark string, status int, inputs []Logical
 				return err
 			}
 		}
-		memberIDs := make([]int, 0, len(channels))
-		for _, channel := range channels {
-			memberIDs = append(memberIDs, channel.Id)
-		}
-		if err := model.EnsureChannelModelDetectionLogicalConfigTx(tx, group.Id, memberIDs); err != nil {
-			return err
-		}
 		if err := assignLogicalChannelIDs(tx, nil, channels, channels, group.Id); err != nil {
 			return err
 		}
@@ -108,7 +101,7 @@ func CreateLogicalChannelGroup(name, remark string, status int, inputs []Logical
 		return nil, err
 	}
 	InvalidateLogicalChannelRuntimeCache()
-	NotifyChannelModelDetectionOverviewChanged()
+	model.NotifyChannelStatusProbeOverviewChanged()
 	return result, nil
 }
 
@@ -217,13 +210,6 @@ func ReplaceLogicalChannelGroupMembers(id, expectedRevision int64, inputs []Logi
 		for _, member := range oldMembers {
 			oldIDs = append(oldIDs, member.ChannelID)
 		}
-		newIDs := make([]int, 0, len(channels))
-		for _, channel := range channels {
-			newIDs = append(newIDs, channel.Id)
-		}
-		if err := model.EnsureChannelModelDetectionLogicalConfigTx(tx, id, newIDs); err != nil {
-			return err
-		}
 		now := common.GetTimestamp()
 		newRevision := group.Revision + 1
 		update := tx.Model(&model.ChannelLogicalGroup{}).
@@ -256,7 +242,7 @@ func ReplaceLogicalChannelGroupMembers(id, expectedRevision int64, inputs []Logi
 		return nil, err
 	}
 	InvalidateLogicalChannelRuntimeCache()
-	NotifyChannelModelDetectionOverviewChanged()
+	model.NotifyChannelStatusProbeOverviewChanged()
 	return result, nil
 }
 
@@ -311,7 +297,7 @@ func UpdateLogicalChannelGroupStatus(id, expectedRevision int64, status int) (*L
 		return nil, err
 	}
 	InvalidateLogicalChannelRuntimeCache()
-	NotifyChannelModelDetectionOverviewChanged()
+	model.NotifyChannelStatusProbeOverviewChanged()
 	return result, nil
 }
 
@@ -357,7 +343,7 @@ func DeleteLogicalChannelGroup(id, expectedRevision int64) error {
 		return err
 	}
 	InvalidateLogicalChannelRuntimeCache()
-	NotifyChannelModelDetectionOverviewChanged()
+	model.NotifyChannelStatusProbeOverviewChanged()
 	return nil
 }
 

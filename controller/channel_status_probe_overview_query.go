@@ -4,12 +4,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
-	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
-	"github.com/QuantumNous/new-api/service"
 
 	"golang.org/x/sync/singleflight"
 	"gorm.io/gorm"
@@ -18,11 +16,6 @@ import (
 const channelStatusProbeOverviewQueryTimeout = 30 * time.Second
 
 var channelStatusProbeOverviewQuerySingleflight singleflight.Group
-var channelStatusProbeOverviewQueryGeneration atomic.Uint64
-
-func init() {
-	service.SetChannelStatusProbeOverviewChangeHook(notifyChannelStatusProbeOverviewChanged)
-}
 
 type channelStatusProbeOverviewBuildFunc func(
 	context.Context,
@@ -48,7 +41,7 @@ func queryChannelStatusProbeOverviewWithBuild(
 ) (channelStatusProbeOverviewResponse, error) {
 	for {
 		db := model.DB
-		generation := channelStatusProbeOverviewQueryGeneration.Load()
+		generation := model.ChannelStatusProbeOverviewGeneration()
 		modelDigest := sha256.Sum256([]byte(selectedModel))
 		key := fmt.Sprintf("%p:%d:%x", db, generation, modelDigest)
 		resultChannel := channelStatusProbeOverviewQuerySingleflight.DoChan(key, func() (any, error) {
@@ -61,7 +54,7 @@ func queryChannelStatusProbeOverviewWithBuild(
 		case <-ctx.Done():
 			return channelStatusProbeOverviewResponse{}, ctx.Err()
 		case result := <-resultChannel:
-			if generation != channelStatusProbeOverviewQueryGeneration.Load() || db != model.DB {
+			if generation != model.ChannelStatusProbeOverviewGeneration() || db != model.DB {
 				continue
 			}
 			if result.Err != nil {
@@ -70,10 +63,4 @@ func queryChannelStatusProbeOverviewWithBuild(
 			return result.Val.(channelStatusProbeOverviewResponse), nil
 		}
 	}
-}
-
-// notifyChannelStatusProbeOverviewChanged prevents requests after a write
-// from joining a query that started before that write.
-func notifyChannelStatusProbeOverviewChanged() {
-	channelStatusProbeOverviewQueryGeneration.Add(1)
 }

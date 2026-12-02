@@ -215,9 +215,9 @@ func TestChannelMonitorConsistencyDatabaseMatrix(t *testing.T) {
 	assert.Equal(t, int64(1), count)
 	now := common.GetTimestamp()
 	require.NoError(t, rebuildChannelMonitorReliableDailyCosts(ctx, client, model.ChannelDailyCostDayStart(now)))
-	detection, err := GetChannelModelDetectionOverview(ctx, db, now)
+	costs, err := QueryChannelMonitorRedisDailyCosts(ctx, model.ChannelDailyCostDayStart(now))
 	require.NoError(t, err)
-	assert.Equal(t, "redis_daily", detection.CostSource)
+	assert.Equal(t, "redis_daily", costs.Source)
 	// A second complete startup must keep the new data, existing identities
 	// and all uniqueness guarantees after upgrading the released database.
 	common.RedisEnabled = false
