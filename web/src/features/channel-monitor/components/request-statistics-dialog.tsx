@@ -20,6 +20,7 @@ import {
   type RequestStatsQuery,
   type RequestStatsRow,
 } from '../lib/request-statistics'
+import type { ChannelMonitorItem } from '../types'
 import { ContentCapturePanel } from './content-capture-panel'
 import { ContextCheckPanel } from './context-check-panel'
 import { RequestStatisticsHistory } from './request-statistics-history'
@@ -44,6 +45,7 @@ function requestStatsLevel(
 }
 
 export default function RequestStatisticsDialog(props: {
+  channels: ReadonlyArray<Pick<ChannelMonitorItem, 'id' | 'name'>>
   onOpenChange: (open: boolean) => void
 }) {
   const today = formatChannelMonitorBeijingDate(new Date())
@@ -123,7 +125,11 @@ export default function RequestStatisticsDialog(props: {
       open
       onOpenChange={props.onOpenChange}
       title='用户请求统计'
-      description='按北京时间自然日统计实际派发的业务上游尝试，重试分别计数。此数据用于排查疑似蒸馏，不代表已经认定。'
+      description={
+        tab === 'context-check'
+          ? '对照上游上报的输入 Token 与请求归因或本地估算。'
+          : '按北京时间自然日统计实际派发的业务上游尝试，重试分别计数。此数据用于排查疑似蒸馏，不代表已经认定。'
+      }
       contentClassName='sm:max-w-7xl'
       contentHeight='min(44rem, calc(100dvh - 12rem))'
       bodyClassName='space-y-4'
@@ -373,7 +379,9 @@ export default function RequestStatisticsDialog(props: {
           {tab === 'content-capture' && <ContentCapturePanel />}
         </TabsContent>
         <TabsContent value='context-check' className='pt-3'>
-          {tab === 'context-check' && <ContextCheckPanel />}
+          {tab === 'context-check' && (
+            <ContextCheckPanel channels={props.channels} />
+          )}
         </TabsContent>
       </Tabs>
       {history && (

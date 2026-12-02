@@ -89,6 +89,12 @@ func TestChannelContextCheckSamples(t *testing.T) {
 	raw, err := common.Marshal(stale)
 	require.NoError(t, err)
 	require.NoError(t, client.ZAdd(ctx, contextCheckSamplesKey, &redis.Z{Score: float64(stale.At), Member: raw}).Err())
+	retained, err := GetChannelContextCheckReport(ctx, ChannelContextCheckFilter{})
+	require.NoError(t, err)
+	assert.Greater(t, retained.SummarySince, stale.At)
+	assert.LessOrEqual(t, retained.SummarySince, report.Recent[0].At)
+	assert.Contains(t, retained.Recent, stale)
+	assert.Len(t, retained.Rows, 2)
 	config.RetentionDays = 1
 	require.NoError(t, SaveChannelContextCheckConfig(ctx, config))
 	cardinality, err := client.ZCard(ctx, contextCheckSamplesKey).Result()

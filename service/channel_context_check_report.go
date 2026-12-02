@@ -12,10 +12,11 @@ import (
 )
 
 type ChannelContextCheckReport struct {
-	Config  ChannelContextCheckConfig `json:"config"`
-	Rows    []contextCheckRow         `json:"rows"`
-	Recent  []contextCheckSample      `json:"recent"`
-	Dropped uint64                    `json:"instance_dropped"`
+	Config       ChannelContextCheckConfig `json:"config"`
+	Rows         []contextCheckRow         `json:"rows"`
+	Recent       []contextCheckSample      `json:"recent"`
+	Dropped      uint64                    `json:"instance_dropped"`
+	SummarySince int64                     `json:"summary_since"`
 }
 
 type contextCheckRow struct {
@@ -47,6 +48,7 @@ func GetChannelContextCheckReport(ctx context.Context, filter ChannelContextChec
 	}
 	now := time.Now()
 	since := now.Add(-24 * time.Hour).Unix()
+	report.SummarySince = since
 	minScore := now.Add(-time.Duration(config.RetentionDays) * 24 * time.Hour).Unix()
 	client := common.RedisMonitorReadClient()
 	grouped := make(map[[3]string]*contextCheckRow)

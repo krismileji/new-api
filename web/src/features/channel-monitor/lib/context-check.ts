@@ -11,13 +11,19 @@ export type ContextCheckConfig = {
   retention_days: number
 }
 
-type ContextCheckChannel = {
+export const contextCheckProtocolNames = {
+  responses: 'Responses',
+  chat_completions: 'Chat Completions',
+  claude_messages: 'Claude Messages',
+} as const
+
+export type ContextCheckTarget = {
   channel_id: number
   model: string
-  protocol: 'responses' | 'chat_completions' | 'claude_messages'
+  protocol: keyof typeof contextCheckProtocolNames
 }
 
-export type ContextCheckRow = ContextCheckChannel & {
+export type ContextCheckRow = ContextCheckTarget & {
   checked: number
   attribution_checks: number
   estimate_checks: number
@@ -29,7 +35,7 @@ export type ContextCheckRow = ContextCheckChannel & {
   max_difference: number
 }
 
-export type ContextCheckSample = ContextCheckChannel & {
+export type ContextCheckSample = ContextCheckTarget & {
   request_id: string
   response_id?: string
   at: number
@@ -46,11 +52,12 @@ export type ContextCheckSample = ContextCheckChannel & {
     | 'usage_unavailable'
 }
 
-type ContextCheckReport = {
+export type ContextCheckReport = {
   config: ContextCheckConfig
   rows: ContextCheckRow[]
   recent: ContextCheckSample[]
   instance_dropped: number
+  summary_since?: number
 }
 
 const endpoint = '/api/channel_monitor/request-stats/context-check'
@@ -59,13 +66,13 @@ export const contextCheckQueryKey = ['channel-monitor-context-check']
 
 export async function getContextCheck(
   signal?: AbortSignal,
-  channel?: ContextCheckChannel | null
+  target?: ContextCheckTarget
 ) {
   return requireServerSuccess(
     (
       await api.get<ChannelMonitorApiResponse<ContextCheckReport>>(endpoint, {
         ...config,
-        params: channel,
+        params: target,
         signal,
       })
     ).data

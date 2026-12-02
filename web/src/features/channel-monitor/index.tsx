@@ -1897,6 +1897,7 @@ function ChannelMonitorContent() {
         {requestStatisticsOpen && (
           <Suspense fallback={null}>
             <LazyRequestStatisticsDialog
+              channels={channels}
               onOpenChange={setRequestStatisticsOpen}
             />
           </Suspense>

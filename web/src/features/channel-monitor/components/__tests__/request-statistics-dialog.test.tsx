@@ -17,10 +17,21 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { render, screen, waitFor } from '@testing-library/react'
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  RouterProvider,
+} from '@tanstack/react-router'
+import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { describe, expect, test, vi } from 'vitest'
+import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest'
 
+import type {
+  ContextCheckReport,
+  ContextCheckTarget,
+} from '../../lib/context-check'
 import type {
   RequestStatsQuery,
   RequestStatsResult,
@@ -33,6 +44,29 @@ const { getRequestStatsMock, getRequestStatsSettingsMock } = vi.hoisted(() => ({
   getRequestStatsSettingsMock: vi.fn(),
 }))
 const getContextCheckMock = vi.hoisted(() => vi.fn())
+const originalGetAnimations = Object.getOwnPropertyDescriptor(
+  HTMLElement.prototype,
+  'getAnimations'
+)
+
+beforeAll(() => {
+  Object.defineProperty(HTMLElement.prototype, 'getAnimations', {
+    configurable: true,
+    value: () => [],
+  })
+})
+
+afterAll(() => {
+  if (originalGetAnimations) {
+    Object.defineProperty(
+      HTMLElement.prototype,
+      'getAnimations',
+      originalGetAnimations
+    )
+    return
+  }
+  Reflect.deleteProperty(HTMLElement.prototype, 'getAnimations')
+})
 
 vi.mock('../../lib/context-check', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../lib/context-check')>()),
@@ -88,80 +122,309 @@ function result(items: RequestStatsRow[]): RequestStatsResult {
   }
 }
 
+const channels = [
+  { id: 12, name: '主线路' },
+  { id: 31, name: '主线路' },
+  { id: 88, name: '历史线路' },
+]
+
 function renderDialog() {
+  vi.spyOn(window, 'scrollTo').mockImplementation(() => undefined)
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, gcTime: 0 } },
   })
-  return render(
-    <QueryClientProvider client={client}>
-      <RequestStatisticsDialog onOpenChange={vi.fn()} />
-    </QueryClientProvider>
+  const root = createRootRoute()
+  const dialog = createRoute({
+    getParentRoute: () => root,
+    path: '/',
+    component: () => (
+      <QueryClientProvider client={client}>
+        <RequestStatisticsDialog channels={channels} onOpenChange={vi.fn()} />
+      </QueryClientProvider>
+    ),
+  })
+  const logs = createRoute({
+    getParentRoute: () => root,
+    path: '/usage-logs/$section',
+  })
+  const router = createRouter({
+    routeTree: root.addChildren([dialog, logs]),
+    history: createMemoryHistory({ initialEntries: ['/'] }),
+  })
+  return render(<RouterProvider router={router} />)
+}
+
+const responses = {
+  channel_id: 12,
+  model: 'gpt-6.2-sol',
+  protocol: 'responses',
+} as const
+const chat = { ...responses, protocol: 'chat_completions' } as const
+const summarySince = 1796119660
+
+const detectedRow = {
+  ...responses,
+  checked: 4,
+  attribution_anomalies: 3,
+  attribution_checks: 4,
+  estimate_anomalies: 0,
+  estimate_checks: 0,
+  inconclusive: 0,
+  repeated_attribution: true,
+  repeated_estimate: false,
+  max_difference: 135715,
+}
+
+const estimatedRow = {
+  ...detectedRow,
+  ...chat,
+  checked: 3,
+  attribution_anomalies: 0,
+  attribution_checks: 0,
+  estimate_anomalies: 2,
+  estimate_checks: 3,
+  repeated_attribution: false,
+  max_difference: 46250,
+}
+
+const detectedSample = {
+  ...responses,
+  at: summarySince,
+  request_id: 'context-check-1',
+  response_id: 'resp_upstream',
+  reported: 361906,
+  reference: 226191,
+  difference: 135715,
+  method: 'attribution',
+  anomaly: true,
+} as const
+const olderSample = {
+  ...detectedSample,
+  at: summarySince - 1,
+  request_id: 'context-check-older',
+}
+
+function mockContextCheck() {
+  getRequestStatsMock.mockResolvedValue(result([userRow]))
+  getRequestStatsSettingsMock.mockResolvedValue({ revision: 1, enabled: false })
+  const report: ContextCheckReport = {
+    config: {
+      enabled: true,
+      window_minutes: 5,
+      max_checks: 5,
+      anomaly_count: 3,
+      retention_days: 7,
+    },
+    summary_since: summarySince,
+    rows: [
+      detectedRow,
+      estimatedRow,
+      { ...estimatedRow, model: 'gpt-5.5' },
+      {
+        ...estimatedRow,
+        model: 'gpt-5.5',
+        protocol: 'claude_messages',
+        estimate_anomalies: 1,
+      },
+      { ...estimatedRow, channel_id: 31, estimate_anomalies: 0 },
+      { ...estimatedRow, channel_id: 77, model: '', estimate_anomalies: 0 },
+    ],
+    recent: [{ ...olderSample, channel_id: 88 }],
+    instance_dropped: 0,
+  }
+  getContextCheckMock.mockImplementation(
+    async (_signal: AbortSignal, target?: ContextCheckTarget) => {
+      if (!target) return report
+      const recent =
+        target.protocol === 'responses' ? [detectedSample, olderSample] : []
+      return { ...report, rows: [], recent }
+    }
   )
+  return report
 }
 
 describe('用户请求统计弹窗', () => {
-  test('在上下文用量检测页签查看重复异常和渠道样本', async () => {
+  test('按渠道名称和实际模型分组，跨协议的次数各自判定重复异常', async () => {
     const user = userEvent.setup()
-    getRequestStatsMock.mockResolvedValue(result([userRow]))
-    getRequestStatsSettingsMock.mockResolvedValue({
-      revision: 1,
-      enabled: false,
-    })
-    const channel = {
-      channel_id: 12,
-      model: 'gpt-6.2-sol',
-      protocol: 'responses',
-    }
-    getContextCheckMock.mockResolvedValue({
-      config: {
-        enabled: true,
-        window_minutes: 5,
-        max_checks: 5,
-        anomaly_count: 3,
-        retention_days: 7,
-      },
-      rows: [
-        {
-          ...channel,
-          attribution_anomalies: 3,
-          attribution_checks: 4,
-          estimate_anomalies: 0,
-          estimate_checks: 0,
-          inconclusive: 0,
-          repeated_attribution: true,
-          repeated_estimate: false,
-          max_difference: 135715,
-        },
-      ],
-      recent: [
-        {
-          ...channel,
-          at: 1796119660,
-          request_id: 'context-check-1',
-          response_id: 'resp_upstream',
-          reported: 361906,
-          reference: 226191,
-          difference: 135715,
-          method: 'attribution',
-          anomaly: true,
-        },
-      ],
-      instance_dropped: 0,
-    })
+    mockContextCheck()
     renderDialog()
 
-    await user.click(screen.getByRole('tab', { name: '上下文用量检测' }))
-    expect(await screen.findByText('重复归因异常')).toBeVisible()
-    await user.click(screen.getByRole('button', { name: '查看样本' }))
-    await waitFor(() => {
-      expect(getContextCheckMock).toHaveBeenLastCalledWith(
-        expect.anything(),
-        channel
-      )
-    })
+    await user.click(await screen.findByRole('tab', { name: '上下文用量检测' }))
+    const selected = await screen.findByRole('button', { name: /主线路.*#12/ })
+    expect(selected).toHaveAttribute('aria-current', 'true')
+    expect(screen.getByRole('button', { name: /主线路.*#31/ })).toBeVisible()
     expect(
-      await screen.findByRole('button', { name: '复制上游响应 ID' })
+      screen.getByRole('button', { name: /渠道名称不可用.*#77/ })
     ).toBeVisible()
+    const repeated = screen.getByRole('button', { name: /^gpt-6\.2-sol/ })
+    expect(within(repeated).getByText('重复归因异常')).toBeVisible()
+    expect(within(repeated).getByText('3 / 4')).toBeVisible()
+    const belowThreshold = screen.getByRole('button', { name: /^gpt-5\.5/ })
+    expect(within(belowThreshold).getByText('3 / 6')).toBeVisible()
+    expect(
+      within(belowThreshold).queryByText('重复疑似偏高')
+    ).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '检测设置' })).toHaveAttribute(
+      'aria-expanded',
+      'false'
+    )
+
+    const search = screen.getByRole('searchbox', { name: /渠道名称/ })
+    await user.type(search, '主线路')
+    expect(screen.getByRole('button', { name: /主线路.*#12/ })).toBeVisible()
+    expect(
+      screen.queryByRole('button', { name: /#77/ })
+    ).not.toBeInTheDocument()
+    await user.clear(search)
+    await user.type(search, '#31')
+    expect(screen.getByRole('button', { name: /主线路.*#31/ })).toBeVisible()
+    expect(
+      screen.queryByRole('button', { name: /#12/ })
+    ).not.toBeInTheDocument()
+    await user.clear(search)
+    await user.type(search, 'gpt-5.5')
+    expect(screen.getByRole('button', { name: /^gpt-5\.5/ })).toBeVisible()
+    expect(
+      screen.queryByRole('button', { name: /^gpt-6\.2-sol/ })
+    ).not.toBeInTheDocument()
+    await user.clear(search)
+    await user.selectOptions(
+      screen.getByRole('combobox', { name: '检测结果' }),
+      'repeated'
+    )
+    expect(screen.getByRole('button', { name: /主线路.*#12/ })).toBeVisible()
+    expect(
+      screen.queryByRole('button', { name: /^gpt-5\.5/ })
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: /#31/ })
+    ).not.toBeInTheDocument()
+  })
+
+  test('展开模型后按协议加载样本，范围可切换并能从请求 ID 查日志', async () => {
+    const user = userEvent.setup()
+    mockContextCheck()
+    renderDialog()
+
+    await user.click(await screen.findByRole('tab', { name: '上下文用量检测' }))
+    const model = await screen.findByRole('button', { name: /^gpt-6\.2-sol/ })
+    expect(model).toHaveAttribute('aria-expanded', 'false')
+    expect(getContextCheckMock).toHaveBeenCalledTimes(1)
+    await user.click(model)
+    expect(model).toHaveAttribute('aria-expanded', 'true')
+    expect(getContextCheckMock).toHaveBeenLastCalledWith(
+      expect.anything(),
+      responses
+    )
+    const sample = await screen.findByRole('button', { name: /^查看样本/ })
+    expect(sample).toBeVisible()
+    await user.click(sample)
+    expect(screen.getByText('context-check-1')).toBeVisible()
+    expect(
+      screen.getByRole('button', { name: '复制上游响应 ID' })
+    ).toBeVisible()
+    const logLink = screen.getByRole('link', { name: '查看请求日志' })
+    const logUrl = new URL(
+      logLink.getAttribute('href') ?? '',
+      'http://localhost'
+    )
+    expect(logUrl.pathname).toBe('/usage-logs/common')
+    expect(logUrl.searchParams.get('requestId')).toBe('context-check-1')
+    expect(Number(logUrl.searchParams.get('startTime'))).toBeGreaterThan(0)
+    expect(Number(logUrl.searchParams.get('startTime'))).toBeLessThan(
+      summarySince * 1000
+    )
+    expect(logLink).toHaveAttribute('target', '_blank')
+
+    await user.selectOptions(
+      screen.getByRole('combobox', { name: '样本时间范围' }),
+      'retention'
+    )
+    expect(screen.getAllByRole('button', { name: /^查看样本/ })).toHaveLength(2)
+    await user.click(screen.getByRole('button', { name: 'Chat Completions' }))
+    expect(getContextCheckMock).toHaveBeenLastCalledWith(
+      expect.anything(),
+      chat
+    )
+    expect(await screen.findByText('所选时间内暂无样本')).toBeVisible()
+  })
+
+  test('样本加载失败后可在原模型重试并查看无法判定原因', async () => {
+    const user = userEvent.setup()
+    const report = mockContextCheck()
+    renderDialog()
+
+    await user.click(await screen.findByRole('tab', { name: '上下文用量检测' }))
+    const model = await screen.findByRole('button', { name: /^gpt-6\.2-sol/ })
+    getContextCheckMock.mockRejectedValueOnce(new Error('样本读取失败'))
+    await user.click(model)
+    expect(await screen.findByText('检测样本加载失败')).toBeVisible()
+    expect(model).toHaveAttribute('aria-expanded', 'true')
+    const retried: ContextCheckReport = {
+      ...report,
+      rows: [],
+      recent: [
+        {
+          ...detectedSample,
+          method: '',
+          reason: 'usage_unavailable',
+          reported: 0,
+          reference: 0,
+          difference: 0,
+          anomaly: false,
+          response_id: undefined,
+        },
+      ],
+    }
+    getContextCheckMock.mockResolvedValueOnce(retried)
+    await user.click(screen.getByRole('button', { name: 'Retry' }))
+    await user.click(
+      await screen.findByRole('button', { name: /查看样本.*无法判定/ })
+    )
+    expect(screen.getByText('上游用量缺失或无效')).toBeVisible()
+    expect(
+      screen.queryByRole('button', { name: '复制上游响应 ID' })
+    ).not.toBeInTheDocument()
+  })
+
+  test('从近期问题样本能找到 24 小时内暂无抽检的渠道', async () => {
+    const user = userEvent.setup()
+    mockContextCheck()
+    renderDialog()
+
+    await user.click(await screen.findByRole('tab', { name: '上下文用量检测' }))
+    await user.click(
+      await screen.findByRole('button', { name: '近期问题样本' })
+    )
+    await user.click(screen.getByRole('button', { name: /历史线路.*#88/ }))
+    await user.click(screen.getByRole('button', { name: /^gpt-6\.2-sol/ }))
+    await user.click(screen.getByRole('button', { name: /^查看样本/ }))
+    expect(screen.getByText('context-check-older')).toBeVisible()
+  })
+
+  test('窄屏从模型返回渠道列表时保留搜索并恢复键盘焦点', async () => {
+    const user = userEvent.setup()
+    const originalMatchMedia = window.matchMedia
+    vi.spyOn(window, 'matchMedia').mockImplementation((query) => ({
+      ...originalMatchMedia(query),
+      matches:
+        query === '(max-width: 767px)' || originalMatchMedia(query).matches,
+    }))
+    mockContextCheck()
+    renderDialog()
+
+    await user.click(await screen.findByRole('tab', { name: '上下文用量检测' }))
+    const search = await screen.findByRole('searchbox', { name: /渠道名称/ })
+    await user.type(search, '主线路')
+    const channel = screen.getByRole('button', { name: /主线路.*#31/ })
+    channel.focus()
+    await user.keyboard('{Enter}')
+    expect(screen.getByRole('button', { name: /^gpt-6\.2-sol/ })).toBeVisible()
+    const back = screen.getByRole('button', { name: '返回渠道' })
+    expect(back).toHaveFocus()
+    await user.keyboard('{Enter}')
+    expect(screen.getByRole('button', { name: /主线路.*#31/ })).toHaveFocus()
+    expect(search).toHaveValue('主线路')
   })
 
   test('按用户、API Key、渠道逐层下钻并保留父级筛选', async () => {

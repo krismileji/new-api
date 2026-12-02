@@ -14,6 +14,7 @@ Root 管理入口为 `/channel-monitor`，API 前缀为 `/api/channel_monitor`�
 ## 统计与运行状态
 
 - [用户 API Key 渠道请求统计](user-request-statistics.md)：按用户、API Key、渠道逐级查看每日请求量、流式类型、低输入占比及每个 Key 的历史低输入自动禁用次数，并配置自动禁用、用户自助恢复和邮件通知。
+- [上下文用量检测](user-request-statistics.md#上下文用量检测)按渠道名称和实际模型汇总抽检结果，展开模型后可按协议查看样本和请求日志。
 - [临时请求内容抓取](content-capture.md)：Root 临时开启，在 Redis 中保留最新若干条本轮用户输入和模型回复，可选保留原始报文，按用户汇总和筛选，关闭或到期时清空。
 - [渠道输入用量对照](connectivity-test.md#输入用量对照)：用同一份长上下文请求比较指定渠道的输入用量和归因差额。
 - [成本统计](cost-statistics.md)：金额口径、费用分类、流式及重排估算用量、任务表达式结算与历史查询。
