@@ -148,6 +148,7 @@ import { ChannelMonitorEmailNotificationFields } from './channel-monitor-email-n
 import { ChannelMonitorFieldInfo } from './channel-monitor-field-info'
 import { ChannelMonitorProbeResponseFields } from './channel-monitor-probe-response-fields'
 import { ChannelMonitorSmartScheduleFields } from './channel-monitor-smart-schedule-fields'
+import { ZeroOutputRetrySetting } from './zero-output-retry-setting'
 
 export type ChannelMonitorSettingsSection = 'monitor' | 'retention' | 'probe'
 
@@ -1286,6 +1287,7 @@ function ChannelMonitorSettingsForm(props: ChannelMonitorSettingsFormProps) {
                 className='mt-0 min-h-0 overflow-x-hidden overflow-y-auto pr-1'
               >
                 <div className='space-y-4'>
+                  <ZeroOutputRetrySetting />
                   <div className='flex items-center gap-2'>
                     <h3 className='text-sm font-medium'>错误规则</h3>
                     <ChannelMonitorFieldInfo

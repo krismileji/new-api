@@ -89,7 +89,7 @@ data: {"type":"response.completed","response":{"id":"empty-attempt","status":"co
 		{"zero output chat response with text", 200, 1, 2, false, false, false, service.PolicyDecision{Action: "retry", Reason: "retry_status_matched", Source: "global"},
 			`{"choices":[{"message":{"role":"assistant","content":"first-attempt"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":0,"total_tokens":3}}`,
 			`{"choices":[{"message":{"role":"assistant","content":"recovered"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}`},
-		{"zero output chat stream with text", 200, 1, 2, false, false, false, service.PolicyDecision{Action: "retry", Reason: "retry_status_matched", Source: "global"},
+		{"zero output chat stream with text", 200, 1, 1, false, false, false, service.PolicyDecision{},
 			`data: {"id":"empty-attempt","choices":[{"delta":{"role":"assistant","content":"first-attempt"}}]}
 
 data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
@@ -134,7 +134,7 @@ data: [DONE]
 			"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1,\"total_tokens\":4}}\n\ndata: [DONE]\n\n", "unused"},
 		{"empty chat stream with retries disabled", 200, 0, 1, false, false, false, service.PolicyDecision{},
 			"data: [DONE]\n\n", ""},
-		{"zero output responses stream with text", 200, 1, 2, false, false, false, service.PolicyDecision{Action: "retry", Reason: "retry_status_matched", Source: "global"},
+		{"zero output responses stream with text", 200, 1, 1, false, false, false, service.PolicyDecision{},
 			strings.Replace(emptyResponsesStream, `"response.output_item.added","item":{"type":"message","role":"assistant","content":[]}`, `"response.output_text.delta","delta":"first-attempt"`, 1),
 			`data: {"type":"response.created","response":{"id":"recovered","status":"in_progress","output":[]}}
 
@@ -266,6 +266,10 @@ data: {"type":"response.completed","response":{"id":"recovered","status":"comple
 					require.Len(t, logs, 1)
 					assert.Equal(t, model.LogTypeConsume, logs[0].Type)
 					assert.NotContains(t, recorder.Body.String(), "unused")
+					if strings.Contains(tc.name, "stream with text") {
+						assert.Contains(t, recorder.Body.String(), "first-attempt")
+						assert.NotContains(t, recorder.Body.String(), "recovered")
+					}
 					return
 				}
 				if tc.recoveredBody == "" {

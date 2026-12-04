@@ -120,6 +120,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	var toolCount int
 	var usage = &dto.Usage{}
 	var lastStreamData string
+	var lastStreamSent bool
 	var secondLastStreamData string // 保留倒数第二个stream data；部分兼容网关把完整usage放在倒数第二个事件
 	seenStreamToolCalls := make(map[string]struct{})
 	var streamFunctionCallNames []string
@@ -127,7 +128,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	if checkZeroOutput {
 		info.DisablePing = true
 	}
-	// Hold the stream until upstream usage is known, even when it contains text or tools.
+	// Only hold pre-output events; generated content commits this attempt.
 	upstreamOutputTokens := 0
 	var pendingChunks []string
 	sendChunk := func(data string) error {
@@ -147,13 +148,14 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 				upstreamOutputTokens = chunk.Usage.CompletionTokens
 			}
 		}
-		if lastStreamData != "" {
+		if lastStreamData != "" && !lastStreamSent {
 			if checkZeroOutput {
 				pendingChunks = append(pendingChunks, lastStreamData)
 			} else {
 				sr.Error(sendChunk(lastStreamData))
 			}
 		}
+		lastStreamSent = false
 		if len(data) > 0 {
 			service.AppendChannelContextCheckStreamResponse(c, "chat_completions", data)
 			if lastStreamData != "" {
@@ -165,6 +167,15 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 			if err := processTokenData(info, data, &responseTextBuilder, &toolCount); err != nil {
 				logger.LogError(c, common.LogText("error processing stream token data: %s", err.Error()))
 				sr.Error(err)
+			}
+			if info.RetryEmptyResponse && streamHasGeneratedOutput(data, false) {
+				checkZeroOutput = false
+				for _, chunk := range pendingChunks {
+					sr.Error(sendChunk(chunk))
+				}
+				pendingChunks = nil
+				sr.Error(sendChunk(data))
+				lastStreamSent = true
 			}
 		}
 	})
@@ -229,7 +240,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 				info.StreamStatus.RecordError(err.Error())
 			}
 		}
-		if info.RelayFormat == types.RelayFormatOpenAI && shouldSendLastResp {
+		if info.RelayFormat == types.RelayFormatOpenAI && shouldSendLastResp && !lastStreamSent {
 			_ = sendStreamData(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent)
 		}
 		HandleFinalResponse(c, info, lastStreamData, responseId, createAt, model, systemFingerprint, usage, containStreamUsage)

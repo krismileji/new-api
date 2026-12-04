@@ -7,16 +7,135 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+type firstOutputRecorder struct {
+	*httptest.ResponseRecorder
+	output chan struct{}
+}
+
+func (w *firstOutputRecorder) Write(p []byte) (int, error) {
+	n, err := w.ResponseRecorder.Write(p)
+	if bytes.Contains(p, []byte("visible-output")) {
+		select {
+		case w.output <- struct{}{}:
+		default:
+		}
+	}
+	return n, err
+}
+
+func TestZeroOutputRetryReleasesStreamBeforeCompletion(t *testing.T) {
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+	for _, tc := range []struct {
+		name, first string
+		responses   bool
+	}{
+		{"chat text", `{"choices":[{"delta":{"content":"visible-output"}}]}`, false},
+		{"chat reasoning", `{"choices":[{"delta":{"reasoning_content":"visible-output"}}]}`, false},
+		{"chat tool", `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"visible-output","type":"function","function":{"name":"lookup"}}]}}]}`, false},
+		{"chat refusal", `{"choices":[{"delta":{"refusal":"visible-output"}}]}`, false},
+		{"responses text", `{"type":"response.output_text.delta","delta":"visible-output"}`, true},
+		{"responses reasoning", `{"type":"response.reasoning_summary_text.delta","delta":"visible-output"}`, true},
+		{"responses tool", `{"type":"response.output_item.added","item":{"type":"function_call","id":"visible-output","name":"lookup"}}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := &firstOutputRecorder{ResponseRecorder: httptest.NewRecorder(), output: make(chan struct{}, 1)}
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			info := &relaycommon.RelayInfo{RetryEmptyResponse: true, DisablePing: true,
+				RelayFormat: types.RelayFormatOpenAI, RelayMode: relayconstant.RelayModeChatCompletions,
+				ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "test-model"}}
+			reader, writer := io.Pipe()
+			defer reader.Close()
+			defer writer.Close()
+			resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: reader}
+			done := make(chan *types.NewAPIError, 1)
+			go func() {
+				if tc.responses {
+					_, err := OaiResponsesStreamHandler(c, info, resp)
+					done <- err
+				} else {
+					_, err := OaiStreamHandler(c, info, resp)
+					done <- err
+				}
+			}()
+			prefix := `{"choices":[{"delta":{"role":"assistant"}}]}`
+			if tc.responses {
+				prefix = `{"type":"response.created","response":{"id":"prefix-event","status":"in_progress"}}`
+			}
+			_, err := io.WriteString(writer, "data: "+prefix+"\n\ndata: "+tc.first+"\n\n")
+			require.NoError(t, err)
+			select {
+			case <-w.output:
+			case <-time.After(2 * time.Second):
+				t.Error("first output was held waiting for final usage")
+			}
+			terminal := `{"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":0,"total_tokens":3}}`
+			if tc.responses {
+				terminal = `{"type":"response.completed","response":{"status":"completed","output":[],"usage":{"input_tokens":3,"output_tokens":0,"total_tokens":3}}}`
+			}
+			_, err = io.WriteString(writer, "data: "+terminal+"\n\ndata: [DONE]\n\n")
+			// Responses stops at response.completed and can close the pipe before [DONE].
+			assert.True(t, err == nil || err == io.ErrClosedPipe)
+			writer.Close()
+			require.Nil(t, <-done)
+			assert.Nil(t, info.CompleteEmptyResponse, "released output must never be retried")
+			assert.Equal(t, 1, strings.Count(w.Body.String(), "visible-output"))
+			require.Contains(t, w.Body.String(), prefix)
+			assert.Less(t, strings.Index(w.Body.String(), prefix), strings.Index(w.Body.String(), tc.first))
+		})
+	}
+}
+
+func TestZeroOutputRetryRetainsEmptyStreams(t *testing.T) {
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+	for _, tc := range []struct {
+		name, body string
+		responses  bool
+	}{
+		{"chat zero usage", `{"choices":[{"delta":{"role":"assistant","content":""}}],"usage":{"prompt_tokens":3,"completion_tokens":0}}`, false},
+		{"chat missing usage", `{"choices":[{"delta":{"role":"assistant","content":""}}]}`, false},
+		{"responses zero usage", `{"type":"response.completed","response":{"status":"completed","output":[],"usage":{"input_tokens":3,"output_tokens":0}}}`, true},
+		{"responses missing usage", `{"type":"response.completed","response":{"status":"completed","output":[]}}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, w := newResponsesTestContext()
+			info := &relaycommon.RelayInfo{RetryEmptyResponse: true, DisablePing: true,
+				RelayFormat: types.RelayFormatOpenAI, RelayMode: relayconstant.RelayModeChatCompletions,
+				ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "test-model"}}
+			resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}},
+				Body: io.NopCloser(strings.NewReader("data: " + tc.body + "\n\ndata: [DONE]\n\n"))}
+			var apiErr *types.NewAPIError
+			if tc.responses {
+				_, apiErr = OaiResponsesStreamHandler(c, info, resp)
+			} else {
+				_, apiErr = OaiStreamHandler(c, info, resp)
+			}
+			require.NotNil(t, apiErr)
+			assert.Equal(t, types.ErrorCodeEmptyResponse, apiErr.GetErrorCode())
+			assert.Empty(t, w.Body.String())
+			require.NotNil(t, info.CompleteEmptyResponse)
+			require.Nil(t, info.CompleteEmptyResponse())
+			assert.NotEmpty(t, w.Body.String(), "exhausted retries can return the original empty response")
+		})
+	}
+}
 
 func newResponsesTestContext() (*gin.Context, *httptest.ResponseRecorder) {
 	gin.SetMode(gin.TestMode)

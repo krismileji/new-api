@@ -1,6 +1,8 @@
 package common
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"reflect"
@@ -17,6 +19,18 @@ import (
 )
 
 const EventStreamHeadersSetContextKey = "event_stream_headers_set"
+
+// Keep request snapshots independent without reflecting over every raw JSON byte.
+var relayRequestSnapshotCopyOptions = copier.Option{
+	DeepCopy: true, IgnoreEmpty: true,
+	Converters: []copier.TypeConverter{{
+		SrcType: json.RawMessage{},
+		DstType: json.RawMessage{},
+		Fn: func(src any) (any, error) {
+			return json.RawMessage(bytes.Clone(src.(json.RawMessage))), nil
+		},
+	}},
+}
 
 // RelayAttemptState captures request-level relay state and restores it before
 // every upstream attempt. Adaptors are allowed to mutate RelayInfo while
@@ -92,7 +106,7 @@ func NewRelayAttemptState(c *gin.Context, info *RelayInfo) (*RelayAttemptState, 
 		if err := copier.CopyWithOption(
 			requestSnapshotValue.Interface(),
 			info.Request,
-			copier.Option{DeepCopy: true, IgnoreEmpty: true},
+			relayRequestSnapshotCopyOptions,
 		); err != nil {
 			return nil, fmt.Errorf("copy relay request: %w", err)
 		}
@@ -166,7 +180,7 @@ func (state *RelayAttemptState) Reset(c *gin.Context, info *RelayInfo) error {
 		if err := copier.CopyWithOption(
 			state.request,
 			state.requestSnapshot,
-			copier.Option{DeepCopy: true, IgnoreEmpty: true},
+			relayRequestSnapshotCopyOptions,
 		); err != nil {
 			return fmt.Errorf("restore relay request: %w", err)
 		}

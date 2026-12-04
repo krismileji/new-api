@@ -96,6 +96,7 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	accumulator := service.NewResponsesUsageAccumulator(info)
 	var streamErr *types.NewAPIError
 	var pending []responsesStreamFrame
+	bufferForRetry := info.RetryEmptyResponse
 	if info.RetryEmptyResponse {
 		info.DisablePing = true
 	}
@@ -143,8 +144,18 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		if completed {
 			service.RecordResponsesChannelContextCheck(c, streamResponse.Response, payload, "response.usage")
 		}
-		if info.RetryEmptyResponse {
+		if bufferForRetry {
 			pending = append(pending, responsesStreamFrame{kind: streamResponse.Type, data: data})
+			if streamHasGeneratedOutput(data, true) {
+				bufferForRetry = false
+				for _, frame := range pending {
+					if err := helper.ResponseChunkData(c, dto.ResponsesStreamResponse{Type: frame.kind}, frame.data); err != nil {
+						sr.Stop(err)
+						return
+					}
+				}
+				pending = nil
+			}
 			if completed {
 				emptyCompletion = streamResponse.Response.Usage == nil || streamResponse.Response.Usage.OutputTokens == 0
 				sr.Done()
@@ -174,7 +185,7 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 	info.StreamStatus.RequireTerminal()
 	usage := accumulator.Finish()
-	if emptyCompletion && !c.Writer.Written() && !info.StreamStatus.HasErrors() && c.Request.Context().Err() == nil {
+	if bufferForRetry && emptyCompletion && !c.Writer.Written() && !info.StreamStatus.HasErrors() && c.Request.Context().Err() == nil {
 		info.CompleteEmptyResponse = finish
 		return usage, newEmptyResponseError()
 	}

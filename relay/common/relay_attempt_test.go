@@ -1,6 +1,7 @@
 package common
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +17,41 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestRelayAttemptStateResponsesInputIsolation(t *testing.T) {
+	input := json.RawMessage(`[{"role":"user","content":"original"}]`)
+	request := &dto.OpenAIResponsesRequest{Model: "gpt-5", Input: bytes.Clone(input)}
+	info := &RelayInfo{Request: request}
+	state, err := NewRelayAttemptState(nil, info)
+	require.NoError(t, err)
+	for range 2 {
+		request.Input[0] = ' '
+		require.NoError(t, state.Reset(nil, info))
+		assert.Equal(t, input, request.Input)
+		assert.Same(t, request, info.Request)
+	}
+}
+
+func BenchmarkRelayAttemptStateResponsesInput(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		size int
+	}{{"64KiB", 64 << 10}, {"1MiB", 1 << 20}} {
+		b.Run(tc.name, func(b *testing.B) {
+			input := json.RawMessage(`"` + strings.Repeat("a", tc.size) + `"`)
+			info := &RelayInfo{Request: &dto.OpenAIResponsesRequest{Model: "gpt-5", Input: input}}
+			b.ReportAllocs()
+			b.SetBytes(int64(len(input)))
+			b.ResetTimer()
+			for b.Loop() {
+				_, err := NewRelayAttemptState(nil, info)
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
 
 func TestRelayAttemptStateRestoresPreparedTaskRequest(t *testing.T) {
 	for _, tc := range []struct {
