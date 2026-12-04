@@ -1834,6 +1834,91 @@ func TestChannelMonitorIncomeSubscriptionRefundPeriods(t *testing.T) {
 
 }
 
+func TestChannelMonitorSubscriptionSettlementCap(t *testing.T) {
+	for _, engine := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(engine, func(t *testing.T) {
+			db := setupChannelDailyCostBatchDatabase(t, engine)
+			tables := []any{&ChannelMonitorIncome{}, &UserSubscription{}, &Token{}, &User{}, &Task{}, &Channel{}}
+			require.NoError(t, db.AutoMigrate(tables...))
+			t.Cleanup(func() { assert.NoError(t, db.Migrator().DropTable(tables...)) })
+			for i, tc := range []struct {
+				name        string
+				total, used int64
+				delta       int
+				want        int64
+			}{
+				{"overrun", 100, 90, 50, 10},
+				{"exhausted", 100, 100, 50, 0},
+				{"unlimited", 0, 90, 50, 50},
+				{"refund_floor", 100, 20, -50, -20},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					id := 99000 + i
+					key := fmt.Sprintf("settlement-cap-%d", id)
+					require.NoError(t, db.Create(&User{Id: id, Username: key, AffCode: key, Quota: 1000}).Error)
+					require.NoError(t, db.Create(&Token{Id: id, UserId: id, Key: key, RemainQuota: 1000}).Error)
+					require.NoError(t, db.Create(&UserSubscription{Id: id, UserId: id, AmountTotal: tc.total, AmountUsed: tc.used}).Error)
+					record := ChannelMonitorIncome{SettlementKey: key, UserID: id, BillingSource: "subscription", Status: "funding_pending", Quota: int64(100 + tc.delta), QuotaPerUnit: "100", FundingDelta: tc.delta, FundingSubscriptionID: id, FundingTokenID: id}
+					require.NoError(t, db.Create(&record).Error)
+					for range 2 {
+						applied, err := SettleChannelMonitorIncomeFundingWithResult(t.Context(), key, id, id, id, tc.delta)
+						require.NoError(t, err)
+						assert.Equal(t, tc.want, applied)
+					}
+					var sub UserSubscription
+					var token Token
+					var user User
+					require.NoError(t, db.First(&sub, id).Error)
+					require.NoError(t, db.First(&token, id).Error)
+					require.NoError(t, db.First(&user, id).Error)
+					require.NoError(t, db.First(&record, record.ID).Error)
+					assert.Equal(t, tc.used+tc.want, sub.AmountUsed)
+					assert.Equal(t, 1000-tc.delta, token.RemainQuota)
+					assert.Equal(t, 1000, user.Quota)
+					assert.Equal(t, "settled", record.Status)
+					assert.EqualValues(t, tc.want, record.FundingDelta)
+					if tc.delta > 0 && tc.want < int64(tc.delta) {
+						assert.EqualValues(t, 100+tc.want, record.Quota)
+						assert.EqualValues(t, (100+tc.want)*10_000_000, record.IncomeNanoCNY)
+					}
+					if tc.total > 0 && tc.delta > 0 {
+						assert.Error(t, PostConsumeUserSubscriptionDelta(id, 1), "reservation must still reject an exhausted plan")
+					}
+				})
+			}
+			t.Run("task_refunds_only_charged_quota", func(t *testing.T) {
+				const id = 99100
+				require.NoError(t, db.Create(&User{Id: id, Username: "capped-task", AffCode: "capped-task", Quota: 1000, UsedQuota: 50}).Error)
+				require.NoError(t, db.Create(&Token{Id: id, UserId: id, Key: "capped-task", RemainQuota: 950, UsedQuota: 50}).Error)
+				require.NoError(t, db.Create(&Channel{Id: id, UsedQuota: 50}).Error)
+				require.NoError(t, db.Create(&UserSubscription{Id: id, UserId: id, AmountTotal: 1000, AmountUsed: 950}).Error)
+				task := Task{TaskID: "capped-task", UserId: id, ChannelId: id, Quota: 50, Status: TaskStatusInProgress, PrivateData: TaskPrivateData{BillingSource: "subscription", SubscriptionId: id, TokenId: id}}
+				require.NoError(t, db.Create(&task).Error)
+				for range 2 {
+					result, err := ApplyTaskBilling(t.Context(), &task, TaskBillingOperationSettle, 200)
+					require.NoError(t, err)
+					assert.Equal(t, 100, result.SubscriptionUncoveredQuota)
+				}
+				var saved Task
+				require.NoError(t, db.First(&saved, task.ID).Error)
+				assert.Equal(t, 200, saved.Quota)
+				assert.Equal(t, 100, saved.PrivateData.SubscriptionUncoveredQuota)
+				for range 2 {
+					_, err := ApplyTaskBilling(t.Context(), &task, TaskBillingOperationRefund, 0)
+					require.NoError(t, err)
+				}
+				var sub UserSubscription
+				var token Token
+				require.NoError(t, db.First(&sub, id).Error)
+				require.NoError(t, db.First(&token, id).Error)
+				assert.EqualValues(t, 900, sub.AmountUsed)
+				assert.Equal(t, 1000, token.RemainQuota)
+			})
+
+		})
+	}
+}
+
 func TestChannelMonitorIncomeZeroMidjourneyCharge(t *testing.T) {
 	for _, engine := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(engine, func(t *testing.T) {

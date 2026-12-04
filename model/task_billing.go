@@ -87,16 +87,17 @@ func withTaskBillingTransaction(ctx context.Context, fn func(*gorm.DB) error) er
 // true when a previous accounting attempt committed but its channel cost event
 // correction was still pending.
 type TaskBillingApplyResult struct {
-	Applied       bool
-	CostChanged   bool
-	PreviousQuota int
-	ActualQuota   int
-	QuotaDelta    int
-	CostNanoCNY   int64
-	TaskID        int64
-	TokenID       int
-	TokenKey      string
-	UserID        int
+	Applied                    bool
+	CostChanged                bool
+	PreviousQuota              int
+	ActualQuota                int
+	QuotaDelta                 int
+	CostNanoCNY                int64
+	SubscriptionUncoveredQuota int
+	TaskID                     int64
+	TokenID                    int
+	TokenKey                   string
+	UserID                     int
 }
 
 // InsertTaskWithBilling makes the initial quota a committed funding fact before
@@ -226,6 +227,7 @@ func applyTaskBillingOnce(ctx context.Context, requested *Task, operation TaskBi
 	var fundingSource string
 	var cacheTokenKey string
 	var costContextChanged bool
+	var fundingContextChanged bool
 	err := DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var task Task
 		query := lockForUpdate(tx)
@@ -244,6 +246,7 @@ func applyTaskBillingOnce(ctx context.Context, requested *Task, operation TaskBi
 		result.UserID = task.UserId
 		fundingSource = task.PrivateData.BillingSource
 		result.PreviousQuota = task.Quota
+		result.SubscriptionUncoveredQuota = task.PrivateData.SubscriptionUncoveredQuota
 		result.TokenID = task.PrivateData.TokenId
 		if task.Quota < 0 || task.Quota > common.MaxQuota {
 			return errors.New("task quota is outside int32 range")
@@ -287,7 +290,25 @@ func applyTaskBillingOnce(ctx context.Context, requested *Task, operation TaskBi
 		// A task may have already been settled/refunded. Keep processing an
 		// outstanding cost-event correction, but never repeat accounting.
 		if result.QuotaDelta != 0 {
-			if err := applyTaskFundingDelta(tx, &task, result.QuotaDelta); err != nil {
+			if task.PrivateData.BillingSource == taskBillingSubscriptionSource && task.PrivateData.SubscriptionId > 0 {
+				uncovered := task.PrivateData.SubscriptionUncoveredQuota
+				if uncovered < 0 || uncovered > task.Quota {
+					return errors.New("subscription uncovered quota is invalid")
+				}
+				fundingDelta := int64(result.QuotaDelta)
+				if fundingDelta < 0 {
+					fundingDelta = min(fundingDelta+int64(uncovered), 0)
+				}
+				applied, err := settleUserSubscriptionDelta(tx, task.PrivateData.SubscriptionId, fundingDelta)
+				if err != nil {
+					return err
+				}
+				// Both quotas are bounded above by MaxQuota; only the unfunded
+				// portion of a positive settlement survives future adjustments.
+				task.PrivateData.SubscriptionUncoveredQuota = max(0, uncovered+result.QuotaDelta-int(applied))
+				result.SubscriptionUncoveredQuota = task.PrivateData.SubscriptionUncoveredQuota
+				fundingContextChanged = true
+			} else if err := applyTaskFundingDelta(tx, &task, result.QuotaDelta); err != nil {
 				return err
 			}
 			if task.PrivateData.TokenId > 0 {
@@ -364,19 +385,19 @@ func applyTaskBillingOnce(ctx context.Context, requested *Task, operation TaskBi
 			}
 		}
 		if !historyExpired {
-			if err := correctTaskChannelMonitorIncome(tx, &task, targetQuota); err != nil {
+			if err := correctTaskChannelMonitorIncome(tx, &task, targetQuota-task.PrivateData.SubscriptionUncoveredQuota); err != nil {
 				return err
 			}
 		}
 		// Persist the task quota and the cost-resolution marker together, after
 		// every accounting leg has succeeded. If either update fails the outer
 		// transaction rolls back funding, usage, and the cost ledger as one unit.
-		if result.QuotaDelta != 0 || costContextChanged {
+		if result.QuotaDelta != 0 || costContextChanged || fundingContextChanged {
 			updates := map[string]any{}
 			if result.QuotaDelta != 0 {
 				updates["quota"] = targetQuota
 			}
-			if costContextChanged {
+			if costContextChanged || fundingContextChanged {
 				updates["private_data"] = task.PrivateData
 			}
 			query := tx.Model(&Task{}).Where("id = ?", task.ID)

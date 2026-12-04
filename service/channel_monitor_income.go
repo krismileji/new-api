@@ -113,9 +113,13 @@ func settleMonitoredIncome(c *gin.Context, info *relaycommon.RelayInfo, record *
 	} else if err := model.QueueChannelMonitorIncomeFunding(ctx, record, info.SubscriptionId, tokenID, delta); err != nil {
 		return err
 	}
-	if err := model.SettleChannelMonitorIncomeFunding(ctx, record.SettlementKey, info.UserId, info.SubscriptionId, tokenID, delta); err != nil {
+	applied, err := model.SettleChannelMonitorIncomeFundingWithResult(ctx, record.SettlementKey, info.UserId, info.SubscriptionId, tokenID, delta)
+	if err != nil {
 		logger.LogWarn(c, "收入结算已持久化，后台将重试: "+err.Error())
 		return errors.Join(errChannelMonitorIncomeFundingQueued, err)
+	}
+	if info.BillingSource == BillingSourceSubscription {
+		info.SubscriptionPostDelta += applied
 	}
 	return nil
 }
@@ -145,7 +149,7 @@ func (s *BillingSession) settleWithIncome(c *gin.Context, actualQuota int) error
 		s.fundingSettled = true
 		return err
 	}
-	if income.Quota != int64(actualQuota) {
+	if income.Status != "settled" && income.Quota != int64(actualQuota) {
 		return errors.New("收入结算额度与已保存快照不匹配")
 	}
 	s.fundingSettled = true
@@ -153,9 +157,6 @@ func (s *BillingSession) settleWithIncome(c *gin.Context, actualQuota int) error
 		return err
 	}
 	s.fundingSettled, s.settled = true, true
-	if s.funding.Source() == BillingSourceSubscription {
-		s.relayInfo.SubscriptionPostDelta += int64(delta)
-	}
 	return nil
 }
 
@@ -163,7 +164,7 @@ func postConsumeMonitoredIncome(c *gin.Context, info *relaycommon.RelayInfo, inc
 	if income == nil {
 		return postConsumeQuotaWithResult(info, delta, reserved, notify)
 	}
-	if income.Quota != int64(delta)+int64(reserved) {
+	if income.Status != "settled" && income.Quota != int64(delta)+int64(reserved) {
 		return postConsumeQuotaResult{}, errors.New("收入结算额度与已保存快照不匹配")
 	}
 	fundingApplied := true
@@ -172,9 +173,6 @@ func postConsumeMonitoredIncome(c *gin.Context, info *relaycommon.RelayInfo, inc
 			return postConsumeQuotaResult{}, err
 		}
 		fundingApplied = false
-	}
-	if info.BillingSource == BillingSourceSubscription {
-		info.SubscriptionPostDelta += int64(delta)
 	}
 	if fundingApplied && notify && delta+reserved != 0 {
 		checkAndSendQuotaNotify(info, delta, reserved)

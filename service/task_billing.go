@@ -277,7 +277,8 @@ func taskIsSubscription(task *model.Task) bool {
 // taskAdjustFunding 调整任务的资金来源（钱包或订阅），delta > 0 表示扣费，delta < 0 表示退还。
 func taskAdjustFunding(task *model.Task, delta int) error {
 	if taskIsSubscription(task) {
-		return model.PostConsumeUserSubscriptionDelta(task.PrivateData.SubscriptionId, int64(delta))
+		_, err := model.SettleUserSubscriptionDelta(task.PrivateData.SubscriptionId, int64(delta))
+		return err
 	}
 	if delta > 0 {
 		return model.DecreaseUserQuota(task.UserId, delta, false)
@@ -650,6 +651,7 @@ func refundPersistedTaskQuota(ctx context.Context, task *model.Task, reason stri
 		return false
 	}
 	task.Quota = result.ActualQuota
+	task.PrivateData.SubscriptionUncoveredQuota = result.SubscriptionUncoveredQuota
 	if result.CostChanged {
 		if task.PrivateData.BillingContext != nil {
 			task.PrivateData.BillingContext.ChannelCostNanoCNY = result.CostNanoCNY
@@ -687,6 +689,7 @@ func recalculatePersistedTaskQuota(ctx context.Context, task *model.Task, actual
 		return false
 	}
 	task.Quota = result.ActualQuota
+	task.PrivateData.SubscriptionUncoveredQuota = result.SubscriptionUncoveredQuota
 	if result.CostChanged {
 		if task.PrivateData.BillingContext != nil {
 			task.PrivateData.BillingContext.ChannelCostNanoCNY = result.CostNanoCNY

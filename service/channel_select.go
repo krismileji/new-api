@@ -41,7 +41,7 @@ func AppendTaskPluginIdentityFilter(c *gin.Context, pluginKey string) {
 	}
 	if c.Request != nil && c.Request.URL != nil {
 		// An ordinary request may run on a plugin channel whose relay routes serve its path.
-		filter.RequestPath = c.Request.URL.Path
+		filter.RequestPath = common.NormalizeRelayPath(c.Request.URL.Path)
 	}
 	GetChannelConstraints(c).AddFilter(filter)
 }
@@ -153,7 +153,7 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam, options ...model.ChannelS
 	if param.RequestPath != "" {
 		filters = append(filters, dto.ChannelFilter{
 			Kind:        dto.FilterRequestPath,
-			RequestPath: param.RequestPath,
+			RequestPath: common.NormalizeRelayPath(param.RequestPath),
 		})
 	}
 	affinityRetryOffset := param.Ctx.GetInt(ginKeyChannelAffinityRetryOffset)
@@ -190,6 +190,7 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam, options ...model.ChannelS
 			}
 		}
 
+		var lookupErr error
 		for i := startGroupIndex; i < len(autoGroups); i++ {
 			autoGroup := autoGroups[i]
 			// Calculate priorityRetry for current group
@@ -202,14 +203,17 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam, options ...model.ChannelS
 			priorityRetry := max(groupRetry-affinityRetryOffset, 0)
 			logger.LogDebug(param.Ctx, "Auto selecting group: %s, priorityRetry: %d", autoGroup, priorityRetry)
 
-			channel, _ = getRandomSatisfiedChannelWithRateLimitFallback(
+			channel, err = getRandomSatisfiedChannelWithRateLimitFallback(
 				autoGroup,
 				param.ModelName,
 				priorityRetry,
 				filters,
 				selectionOptions,
 			)
-			if channel == nil {
+			if err != nil {
+				lookupErr = err
+			}
+			if err != nil || channel == nil {
 				// Initial auto-group selection may fall through groups to find any
 				// usable channel. Once channels have failed in this request, crossing
 				// into another group is allowed only by the token's explicit setting.
@@ -255,6 +259,9 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam, options ...model.ChannelS
 				common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, i)
 			}
 			break
+		}
+		if channel == nil {
+			return nil, selectGroup, lookupErr
 		}
 	} else {
 		channel, err = getRandomSatisfiedChannelWithRateLimitFallback(
@@ -348,8 +355,7 @@ type ChannelSelectError struct {
 	// FilterKind and Channel identify a candidate rejected by request filters.
 	FilterKind dto.ChannelFilterKind
 	Channel    *model.Channel
-	// NoAvailableChannel marks the "no channel for this group and model"
-	// outcome so the distributor can name the claiming task plugin.
+	// NoAvailableChannel lets the distributor log any plugins claiming the model.
 	NoAvailableChannel bool
 }
 
@@ -407,7 +413,7 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 							continue
 						}
 						affinityStatus := PreferredChannelAffinityStatus(
-							g, modelName, preferred.Id, c.Request.URL.Path,
+							g, modelName, preferred.Id, common.NormalizeRelayPath(c.Request.URL.Path),
 							selectionOptions,
 						)
 						if affinityStatus == model.ChannelSmartScheduleAffinityTemporarilyUnavailable {
@@ -415,7 +421,7 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 						}
 						if affinityStatus == model.ChannelSmartScheduleAffinityEligible {
 							selected, selectErr := SelectPreferredChannelAffinityMember(
-								g, modelName, preferred.Id, c.Request.URL.Path, selectionOptions,
+								g, modelName, preferred.Id, common.NormalizeRelayPath(c.Request.URL.Path), selectionOptions,
 							)
 							if selectErr != nil || selected == nil {
 								affinityTemporarilyUnavailable = true
@@ -431,13 +437,13 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 					}
 				} else if model.IsChannelEnabledForGroupModel(usingGroup, modelName, preferred.Id) {
 					affinityStatus := PreferredChannelAffinityStatus(
-						usingGroup, modelName, preferred.Id, c.Request.URL.Path,
+						usingGroup, modelName, preferred.Id, common.NormalizeRelayPath(c.Request.URL.Path),
 						selectionOptions,
 					)
 					affinityTemporarilyUnavailable = affinityStatus == model.ChannelSmartScheduleAffinityTemporarilyUnavailable
 					if affinityStatus == model.ChannelSmartScheduleAffinityEligible {
 						selected, selectErr := SelectPreferredChannelAffinityMember(
-							usingGroup, modelName, preferred.Id, c.Request.URL.Path, selectionOptions,
+							usingGroup, modelName, preferred.Id, common.NormalizeRelayPath(c.Request.URL.Path), selectionOptions,
 						)
 						if selectErr != nil || selected == nil {
 							affinityTemporarilyUnavailable = true
@@ -461,7 +467,15 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 
 	if channel == nil {
 		var err error
+		var configured bool
 		channel, selectGroup, err = CacheGetRandomSatisfiedChannel(retry)
+		if channel == nil && err == nil {
+			groups := []string{usingGroup}
+			if usingGroup == "auto" {
+				groups = GetRequestAutoGroups(c, common.GetContextKeyString(c, constant.ContextKeyUserGroup))
+			}
+			configured, err = model.IsModelConfiguredForGroups(groups, modelName)
+		}
 		if err != nil {
 			showGroup := usingGroup
 			if usingGroup == "auto" {
@@ -473,8 +487,12 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 			}
 		}
 		if channel == nil {
+			status, messageID := http.StatusNotFound, i18n.MsgDistributorModelNotFound
+			if configured {
+				status, messageID = http.StatusServiceUnavailable, i18n.MsgDistributorNoAvailableChannel
+			}
 			return nil, selectGroup, &ChannelSelectError{
-				StatusCode: http.StatusServiceUnavailable, Code: types.ErrorCodeModelNotFound, MessageID: i18n.MsgDistributorNoAvailableChannel,
+				StatusCode: status, Code: types.ErrorCodeModelNotFound, MessageID: messageID,
 				Params: map[string]any{"Group": usingGroup, "Model": modelName}, NoAvailableChannel: true,
 			}
 		}

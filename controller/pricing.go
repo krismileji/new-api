@@ -1,12 +1,15 @@
 package controller
 
 import (
-	"github.com/QuantumNous/new-api/common"
-	"maps"
+	"net/http"
+	"strconv"
 
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/gin-gonic/gin"
@@ -22,62 +25,43 @@ func filterPricingByUsableGroups(pricing []model.Pricing, usableGroup map[string
 
 	filtered := make([]model.Pricing, 0, len(pricing))
 	for _, item := range pricing {
-		visibleGroups := make([]string, 0, len(item.EnableGroup))
+		// The pricing cache is shared by all viewers.
+		groups := make([]string, 0, len(item.EnableGroup))
 		for _, group := range item.EnableGroup {
-			// "all" is a wildcard that makes the model available to
-			// every caller, but it must not expose the model's other,
-			// non-selectable group names in the public catalog.
-			if group == "all" {
-				visibleGroups = append(visibleGroups, group)
-				continue
-			}
-			if _, ok := usableGroup[group]; ok {
-				visibleGroups = append(visibleGroups, group)
+			if _, ok := usableGroup[group]; ok || group == "all" {
+				groups = append(groups, group)
 			}
 		}
-		if len(visibleGroups) == 0 {
-			continue
+		if len(groups) > 0 {
+			item.EnableGroup = groups
+			filtered = append(filtered, item)
 		}
-		item.EnableGroup = visibleGroups
-		filtered = append(filtered, item)
 	}
 	return filtered
 }
 
 func GetPricing(c *gin.Context) {
-	pricing := model.GetPricing()
-	userId, exists := c.Get("id")
-	usableGroup := map[string]string{}
-	groupRatio := map[string]float64{}
-	maps.Copy(groupRatio, ratio_setting.GetGroupRatioCopy())
-	var group string
-	if exists {
-		user, err := model.GetUserCache(userId.(int))
-		if err == nil {
-			group = user.Group
-			for g := range groupRatio {
-				ratio, ok := ratio_setting.GetGroupGroupRatio(group, g)
-				if ok {
-					groupRatio[g] = ratio
-				}
-			}
-		}
-	}
-
+	userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
 	role := c.GetInt("role")
-	usableGroup = service.GetRoleUsableGroups(group, role)
-	pricing = filterPricingByUsableGroups(pricing, usableGroup)
-	// check groupRatio contains usableGroup
-	for group := range ratio_setting.GetGroupRatioCopy() {
+	usableGroup := service.GetRoleUsableGroups(userGroup, role)
+	pricing := filterPricingByUsableGroups(model.GetPricing(), usableGroup)
+	groupRatio := ratio_setting.GetGroupRatioCopy()
+	for group := range groupRatio {
 		if _, ok := usableGroup[group]; !ok {
 			delete(groupRatio, group)
+			continue
+		}
+		if userGroup != "" {
+			if ratio, ok := ratio_setting.GetGroupGroupRatio(userGroup, group); ok {
+				groupRatio[group] = ratio
+			}
 		}
 	}
 	groupNames := make([]string, 0, len(groupRatio))
 	for group := range groupRatio {
 		groupNames = append(groupNames, group)
 	}
-	autoGroups := service.GetRoleAutoGroups(group, role)
+	autoGroups := service.GetRoleAutoGroups(userGroup, role)
 
 	c.JSON(200, gin.H{
 		"success":            true,
@@ -88,8 +72,57 @@ func GetPricing(c *gin.Context) {
 		"group_order":        setting.SortGroupNames(groupNames),
 		"supported_endpoint": model.GetSupportedEndpointMap(),
 		"auto_groups":        setting.SortGroupNames(autoGroups),
+		"model_order":        service.BuildModelSquareOrder(pricing),
 		"pricing_version":    "a42d372ccf0b5dd13ecf71203521f9d2",
 	})
+}
+
+type modelSquareUsage struct {
+	ModelName  string `json:"model_name"`
+	Icon       string `json:"icon,omitempty"`
+	VendorName string `json:"vendor_name,omitempty"`
+	VendorIcon string `json:"vendor_icon,omitempty"`
+	Requests   int64  `json:"requests"`
+	Tokens     int64  `json:"tokens"`
+}
+
+// GetModelSquareUsage lists every model of the model square, whichever group
+// can see it, with its usage for the order preview.
+func GetModelSquareUsage(c *gin.Context) {
+	days := c.DefaultQuery("days", "7")
+	if err := operation_setting.ValidateModelSquareOption("model_square_setting.sort_days", days); err != nil {
+		common.ApiErrorStatus(c, http.StatusBadRequest, err)
+		return
+	}
+	dayCount, _ := strconv.Atoi(days)
+	totals, err := service.GetModelUsageTotals(dayCount)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	usage := make(map[string]model.ModelUsageTotal, len(totals))
+	for _, total := range totals {
+		usage[total.ModelName] = total
+	}
+	pricing := model.GetPricing()
+	vendors := make(map[int]model.PricingVendor)
+	for _, vendor := range model.GetVendors() {
+		vendors[vendor.ID] = vendor
+	}
+	rows := make([]modelSquareUsage, 0, len(pricing))
+	for _, item := range pricing {
+		vendor := vendors[item.VendorID]
+		total := usage[item.ModelName]
+		rows = append(rows, modelSquareUsage{
+			ModelName:  item.ModelName,
+			Icon:       item.Icon,
+			VendorName: vendor.Name,
+			VendorIcon: vendor.Icon,
+			Requests:   total.Requests,
+			Tokens:     total.Tokens,
+		})
+	}
+	common.ApiSuccess(c, rows)
 }
 
 func ResetModelRatio(c *gin.Context) {

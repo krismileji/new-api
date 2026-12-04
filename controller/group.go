@@ -27,8 +27,9 @@ func GetGroups(c *gin.Context) {
 func GetUserGroups(c *gin.Context) {
 	usableGroups := make(map[string]map[string]any)
 	userGroup := ""
-	userId := c.GetInt("id")
-	userGroup, _ = model.GetUserGroup(userId, false)
+	if userId := c.GetInt("id"); userId > 0 {
+		userGroup, _ = model.GetUserGroup(userId, false)
+	}
 	userUsableGroups := service.GetRoleUsableGroups(userGroup, c.GetInt("role"))
 	groupRatios := ratio_setting.GetGroupRatioCopy()
 	groupOrder := make([]string, 0, len(groupRatios))

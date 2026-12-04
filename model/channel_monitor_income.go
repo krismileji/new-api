@@ -42,6 +42,7 @@ type ChannelMonitorIncome struct {
 	CreatedAt     int64  `gorm:"not null"`
 	UpdatedAt     int64  `gorm:"not null"`
 	// Only funding_pending rows carry replayable final-settlement intent.
+	// Once settled, FundingDelta records the delta actually applied to funding.
 	// Older pending rows have no such evidence and must never be replayed.
 	FundingDelta          int
 	FundingTokenID        int
@@ -411,14 +412,23 @@ func RecoverChannelMonitorIncomeFunding(ctx context.Context, limit int) (int, er
 // SettleChannelMonitorIncomeFunding commits the money and its confirmation in
 // one transaction. A pending row is never used as evidence of a prior charge.
 func SettleChannelMonitorIncomeFunding(ctx context.Context, key string, userID, subscriptionID, tokenID, delta int) error {
+	_, err := SettleChannelMonitorIncomeFundingWithResult(ctx, key, userID, subscriptionID, tokenID, delta)
+	return err
+}
+
+// SettleChannelMonitorIncomeFundingWithResult returns the persisted funding delta,
+// including on replay, while token usage continues to reflect the full request.
+func SettleChannelMonitorIncomeFundingWithResult(ctx context.Context, key string, userID, subscriptionID, tokenID, delta int) (int64, error) {
 	if delta < -common.MaxQuota || delta > common.MaxQuota {
-		return errors.New("收入结算差额超出范围")
+		return 0, errors.New("收入结算差额超出范围")
 	}
 	var tokenKey string
 	var source string
 	var applied bool
+	var fundingDelta int64
 	err := withTaskBillingTransaction(ctx, func(tx *gorm.DB) error {
 		applied = false
+		fundingDelta = int64(delta)
 		var income ChannelMonitorIncome
 		if err := lockForUpdate(tx).Where("settlement_key = ?", key).First(&income).Error; err != nil {
 			return err
@@ -427,6 +437,7 @@ func SettleChannelMonitorIncomeFunding(ctx context.Context, key string, userID, 
 			return errors.New("收入结算用户不匹配")
 		}
 		if income.Status == "settled" {
+			fundingDelta = int64(income.FundingDelta)
 			return nil
 		}
 		if income.Status != "pending" && income.Status != "funding_pending" {
@@ -440,7 +451,13 @@ func SettleChannelMonitorIncomeFunding(ctx context.Context, key string, userID, 
 			return errors.New("收入结算缺少订阅")
 		}
 		task := Task{UserId: userID, PrivateData: TaskPrivateData{BillingSource: source, SubscriptionId: subscriptionID}}
-		if err := applyTaskFundingDelta(tx, &task, delta); err != nil {
+		if source == taskBillingSubscriptionSource {
+			var err error
+			fundingDelta, err = settleUserSubscriptionDelta(tx, subscriptionID, int64(delta))
+			if err != nil {
+				return err
+			}
+		} else if err := applyTaskFundingDelta(tx, &task, delta); err != nil {
 			return err
 		}
 		var err error
@@ -448,7 +465,16 @@ func SettleChannelMonitorIncomeFunding(ctx context.Context, key string, userID, 
 		if err != nil {
 			return err
 		}
-		result := tx.Model(&income).Where("status = ?", income.Status).Updates(map[string]any{"status": "settled", "updated_at": time.Now().Unix()})
+		updates := map[string]any{"status": "settled", "funding_delta": fundingDelta, "updated_at": time.Now().Unix()}
+		if delta > 0 && fundingDelta < int64(delta) {
+			quota := income.Quota - int64(delta) + fundingDelta
+			amount, err := ChannelMonitorIncomeAmount(quota, income.QuotaPerUnit, "1")
+			if err != nil {
+				return err
+			}
+			updates["quota"], updates["income_nano_cny"] = quota, amount
+		}
+		result := tx.Model(&income).Where("status = ?", income.Status).Updates(updates)
 		if result.Error != nil {
 			return result.Error
 		}
@@ -469,13 +495,17 @@ func SettleChannelMonitorIncomeFunding(ctx context.Context, key string, userID, 
 		var income ChannelMonitorIncome
 		checkErr := DB.WithContext(checkCtx).Where("settlement_key = ?", key).First(&income).Error
 		if checkErr != nil {
-			return errors.Join(ErrTaskBillingCommitUncertain, err, checkErr)
+			return 0, errors.Join(ErrTaskBillingCommitUncertain, err, checkErr)
 		}
 		if income.Status != "settled" || income.UserID != userID {
-			return err
+			return 0, err
 		}
+		fundingDelta = int64(income.FundingDelta)
 	}
-	return nil
+	if applied && source == taskBillingSubscriptionSource && int64(delta) > fundingDelta {
+		common.SysLog(common.LogText("subscription %d exhausted at settlement, %d quota of the final delta uncovered", subscriptionID, int64(delta)-fundingDelta))
+	}
+	return fundingDelta, nil
 }
 
 // MarkChannelMonitorIncomeRefundPending hides a charge from confirmed profit

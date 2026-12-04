@@ -178,7 +178,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 				lastStreamSent = true
 			}
 		}
-	})
+	}, helper.WithFirstResponsePredicate(hasOpenAIStreamOutput))
 
 	info.StreamStatus.RequireTerminal()
 	canDefer := checkZeroOutput && upstreamOutputTokens == 0 && !c.Writer.Written() && c.Request.Context().Err() == nil &&
