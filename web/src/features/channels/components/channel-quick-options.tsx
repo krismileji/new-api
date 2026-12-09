@@ -73,23 +73,31 @@ export function ChannelQuickOptions(props: ChannelQuickOptionsProps) {
   const id = useId()
   const formContext = useFormContext<ChannelFormValues>()
   const form = props.form ?? formContext
-  const [passthrough, headerOverride, autoBan, modelCheck, websocket] =
-    useWatch({
-      control: form.control,
-      name: [
-        'pass_through_body_enabled',
-        'header_override',
-        'auto_ban',
-        'upstream_model_update_check_enabled',
-        'responses_websocket_enabled',
-      ],
-    })
+  const [
+    passthrough,
+    headerOverride,
+    autoBan,
+    modelCheck,
+    websocket,
+    streamOnly,
+  ] = useWatch({
+    control: form.control,
+    name: [
+      'pass_through_body_enabled',
+      'header_override',
+      'auto_ban',
+      'upstream_model_update_check_enabled',
+      'responses_websocket_enabled',
+      'stream_only',
+    ],
+  })
   const sensitiveDisabled = props.sensitiveLocked || props.disabled
   const setOption = (
     name:
       | 'pass_through_body_enabled'
       | 'upstream_model_update_check_enabled'
-      | 'responses_websocket_enabled',
+      | 'responses_websocket_enabled'
+      | 'stream_only',
     value: boolean
   ) => form.setValue(name, value, { shouldDirty: true, shouldValidate: true })
   // The header switch is a shortcut for the "*" rule in Request Header
@@ -181,6 +189,14 @@ export function ChannelQuickOptions(props: ChannelQuickOptionsProps) {
       disabled: sensitiveDisabled,
     })
   }
+  options.push({
+    key: 'stream-only',
+    label: '仅接受流式请求',
+    description: '非流式请求不会路由到此渠道。',
+    checked: streamOnly === true,
+    onCheckedChange: (value) => setOption('stream_only', value),
+    disabled: sensitiveDisabled,
+  })
 
   if (props.layout === 'inline') {
     return (

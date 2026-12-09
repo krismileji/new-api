@@ -99,6 +99,7 @@ function QuickOptionsHarness(props: HarnessProps) {
 
 const HEADERS_SWITCH = { name: 'Pass Through Request Headers' }
 const BODY_SWITCH = { name: 'Pass Through Body' }
+const STREAM_ONLY_SWITCH = { name: '仅接受流式请求' }
 
 beforeEach(() => {
   vi.spyOn(api, 'get').mockResolvedValue({
@@ -349,4 +350,40 @@ describe('responses websocket quick option', () => {
       ).not.toBeInTheDocument()
     }
   )
+})
+
+describe('stream-only quick option', () => {
+  test('saves and restores the channel setting', async () => {
+    const user = userEvent.setup()
+    const saved: ChannelFormValues[] = []
+    render(
+      <QuickOptionsHarness
+        confirm={() => Promise.resolve(true)}
+        onSave={(values) => saved.push(values)}
+      />
+    )
+
+    const toggle = screen.getByRole('switch', STREAM_ONLY_SWITCH)
+    expect(toggle).not.toBeChecked()
+    await user.click(toggle)
+    expect(toggle).toBeChecked()
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(saved).toHaveLength(1))
+
+    const payload = transformFormDataToCreatePayload(saved[0]).channel
+    expect(JSON.parse(payload.setting ?? '{}').stream_only).toBe(true)
+    const channel = channelSchema.parse({
+      id: 1,
+      name: 'Stream-only channel',
+      type: 1,
+      key: '',
+      status: 1,
+      created_time: 0,
+      test_time: 0,
+      response_time: 0,
+      balance_updated_time: 0,
+      setting: payload.setting,
+    })
+    expect(transformChannelToFormDefaults(channel).stream_only).toBe(true)
+  })
 })

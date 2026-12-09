@@ -21,3 +21,4 @@
 | [管理员分组访问](admin-group-access/README.md) | 管理员可用分组及模型广场的权限过滤 |
 | [分组说明保留](group-pricing-descriptions.md) | 保留分组说明，并在分组监控中展示 |
 | [图像生成定价保护](image-pricing-guard/README.md) | 原始模型未配置图像倍率时的请求保护，包含图片任务插件入口 |
+| [非流式请求渠道限制](configuration-reference.md#非流式请求渠道限制) | 将渠道设为仅接收流式生成请求 |

@@ -51,6 +51,9 @@ func Distribute() func(c *gin.Context) {
 			abortWithOpenAiMessage(c, invalidRequestStatus(err), i18n.T(c, i18n.MsgDistributorInvalidRequest, map[string]any{"Error": err.Error()}))
 			return
 		}
+		if isNonStreamingGenerationRequest(c) {
+			constraints.AddFilter(taskdto.ChannelFilter{Kind: taskdto.FilterNonStreamingRequest})
+		}
 		_, pinned, _ := constraints.ResolvedPin()
 		if !pinned {
 			// Select a channel for the user
@@ -591,6 +594,28 @@ func getModelRequest(c *gin.Context) (*ModelRequest, bool, error) {
 	}
 
 	return &modelRequest, shouldSelectChannel, nil
+}
+
+func isNonStreamingGenerationRequest(c *gin.Context) bool {
+	if c == nil || c.Request == nil || c.Request.URL == nil || c.Request.Method != http.MethodPost {
+		return false
+	}
+
+	path := common.NormalizeRelayPath(c.Request.URL.Path)
+	if strings.Contains(path, "/models/") && strings.HasSuffix(path, ":generateContent") {
+		return true
+	}
+
+	streamFlagPath := path == "/v1/chat/completions" || strings.HasSuffix(path, "/chat/completions") ||
+		path == "/v1/completions" || strings.HasSuffix(path, "/completions") ||
+		path == "/v1/responses" || strings.HasSuffix(path, "/responses") ||
+		path == "/v1/messages" || strings.HasSuffix(path, "/messages")
+	if !streamFlagPath || !strings.HasPrefix(strings.ToLower(c.Request.Header.Get("Content-Type")), "application/json") {
+		return false
+	}
+
+	stream, _ := jsonBodyBoolFlags(c)
+	return !stream
 }
 
 // TokenModelLimitAllows reports whether a token model-limit map authorizes

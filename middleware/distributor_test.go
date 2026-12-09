@@ -316,6 +316,35 @@ func TestGetModelRequestAssignsDeepSeekToolRoutingNames(t *testing.T) {
 	}
 }
 
+func TestIsNonStreamingGenerationRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name, method, path, body string
+		want                     bool
+	}{
+		{name: "chat completions without stream defaults to synchronous", method: http.MethodPost, path: "/v1/chat/completions", body: `{}`, want: true},
+		{name: "chat completions stream false is synchronous", method: http.MethodPost, path: "/v1/chat/completions", body: `{"stream":false}`, want: true},
+		{name: "chat completions stream true stays streaming", method: http.MethodPost, path: "/v1/chat/completions", body: `{"stream":true}`},
+		{name: "responses without stream defaults to synchronous", method: http.MethodPost, path: "/v1/responses", body: `{}`, want: true},
+		{name: "claude stream true stays streaming", method: http.MethodPost, path: "/v1/messages", body: `{"stream":true}`},
+		{name: "gemini generate content is synchronous", method: http.MethodPost, path: "/v1beta/models/gemini-test:generateContent", body: `{}`, want: true},
+		{name: "gemini stream generate content stays streaming", method: http.MethodPost, path: "/v1beta/models/gemini-test:streamGenerateContent", body: `{}`},
+		{name: "embedding is not a stream-flag generation request", method: http.MethodPost, path: "/v1/embeddings", body: `{"stream":false}`},
+		{name: "responses fetch is not a generation request", method: http.MethodGet, path: "/v1/responses", body: `{}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+			c.Request.Header.Set("Content-Type", "application/json")
+			storage, err := common.CreateBodyStorage([]byte(tc.body))
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, storage.Close()) })
+			c.Set(common.KeyBodyStorage, storage)
+
+			assert.Equal(t, tc.want, isNonStreamingGenerationRequest(c))
+		})
+	}
+}
+
 func TestTokenModelLimitAllowsExemptAtNameByFullName(t *testing.T) {
 	settings := model_setting.GetGlobalSettings()
 	original := append([]string(nil), settings.ThinkingModelBlacklist...)
@@ -346,8 +375,11 @@ func TestDistributeModelAvailability(t *testing.T) {
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {
 			db := setupChannelRoutingTestDB(t, dialect)
+			streamOnly := &model.Channel{Group: "default", Models: "stream-only", Status: common.ChannelStatusEnabled}
+			streamOnly.SetSetting(dto.ChannelSettings{StreamOnly: true})
 			for _, channel := range []*model.Channel{
 				{Group: "default", Models: "online", Status: common.ChannelStatusEnabled},
+				streamOnly,
 				{Group: "default", Models: "auto-paused", Status: common.ChannelStatusAutoDisabled},
 				{Group: "vip", Models: "deepseek-flash", Status: common.ChannelStatusManuallyDisabled},
 				{Group: "private", Models: "private-only", Status: common.ChannelStatusEnabled},
@@ -360,9 +392,12 @@ func TestDistributeModelAvailability(t *testing.T) {
 			for _, cache := range []bool{false, true} {
 				common.MemoryCacheEnabled = cache
 				model.InitChannelCache()
+				streamFalse := false
+				streamTrue := true
 				for _, tc := range []struct {
 					name, group, model, path string
 					tokenGroups              []string
+					stream                   *bool
 					status                   int
 					lookupFailure            bool
 				}{
@@ -373,6 +408,9 @@ func TestDistributeModelAvailability(t *testing.T) {
 					{name: "normalized model in later auto group", group: "auto", model: "deepseek-flash@effort:max", status: http.StatusServiceUnavailable},
 					{name: "restricted auto groups", group: "auto", tokenGroups: []string{"default"}, model: "deepseek-flash", status: http.StatusNotFound},
 					{name: "enabled", group: "auto", model: "online", status: http.StatusNoContent},
+					{name: "stream-only rejects a synchronous request without a stream field", group: "default", model: "stream-only", status: http.StatusServiceUnavailable},
+					{name: "stream-only rejects stream false", group: "default", model: "stream-only", stream: &streamFalse, status: http.StatusServiceUnavailable},
+					{name: "stream-only accepts stream true", group: "default", model: "stream-only", stream: &streamTrue, status: http.StatusNoContent},
 					{name: "lookup error", group: "auto", model: "unknown", status: http.StatusServiceUnavailable, lookupFailure: true},
 					{name: "healthy group after lookup error", group: "auto", tokenGroups: []string{"vip", "default"}, model: "online", status: http.StatusNoContent, lookupFailure: true},
 				} {
@@ -402,7 +440,11 @@ func TestDistributeModelAvailability(t *testing.T) {
 								common.SetContextKey(c, constant.ContextKeyTokenAutoGroups, tc.tokenGroups)
 							}
 						}, Distribute(), func(c *gin.Context) { c.Status(http.StatusNoContent) })
-						req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(fmt.Sprintf(`{"model":%q}`, tc.model)))
+						body := fmt.Sprintf(`{"model":%q}`, tc.model)
+						if tc.stream != nil {
+							body = fmt.Sprintf(`{"model":%q,"stream":%t}`, tc.model, *tc.stream)
+						}
+						req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
 						req.Header.Set("Content-Type", "application/json")
 						req.Header.Set("Accept-Language", "en")
 						w := httptest.NewRecorder()

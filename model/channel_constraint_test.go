@@ -18,6 +18,8 @@ func TestFilterCandidateIDs(t *testing.T) {
 	alpha := &Channel{Id: 900001, Type: constant.ChannelTypeTaskPlugin, Status: common.ChannelStatusEnabled, Setting: &alphaSetting}
 	beta := &Channel{Id: 900002, Type: constant.ChannelTypeTaskPlugin, Status: common.ChannelStatusEnabled, Setting: &betaSetting}
 	ordinary := &Channel{Id: 900003, Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled}
+	streamOnly := &Channel{Id: 900012, Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled}
+	streamOnly.SetSetting(kitdto.ChannelSettings{StreamOnly: true})
 	kling := &Channel{Id: 900004, Type: constant.ChannelTypeKling, Status: common.ChannelStatusEnabled}
 	jimeng := &Channel{Id: 900005, Type: constant.ChannelTypeJimeng, Status: common.ChannelStatusEnabled}
 	matchingCustom := &Channel{Id: 900010, Type: constant.ChannelTypeAdvancedCustom, Status: common.ChannelStatusEnabled}
@@ -56,6 +58,13 @@ func TestFilterCandidateIDs(t *testing.T) {
 			modelName: "shared",
 			filters:   identityFilters("alpha", nil),
 			wantKept:  []int{900001},
+		},
+		{
+			name:      "non-streaming request excludes stream-only channels",
+			ids:       []int{900003, 900012},
+			modelName: "gpt-4",
+			filters:   []dto.ChannelFilter{{Kind: dto.FilterNonStreamingRequest}},
+			wantKept:  []int{900003},
 		},
 		{
 			name:      "identity empty key drops all type-59",
@@ -158,6 +167,7 @@ func TestFilterCandidateIDs(t *testing.T) {
 		900005: jimeng,
 		900010: matchingCustom,
 		900011: otherCustom,
+		900012: streamOnly,
 	}
 	t.Cleanup(func() {
 		channelsIDM = previous
@@ -216,6 +226,12 @@ func TestChannelSatisfiesFilters(t *testing.T) {
 	}})
 	assert.False(t, ok)
 	assert.Equal(t, dto.FilterRequestPath, kind)
+
+	streamOnly := &Channel{Id: 4, Type: constant.ChannelTypeOpenAI}
+	streamOnly.SetSetting(kitdto.ChannelSettings{StreamOnly: true})
+	ok, kind = ChannelSatisfiesFilters(streamOnly, "gpt-4", []dto.ChannelFilter{{Kind: dto.FilterNonStreamingRequest}})
+	assert.False(t, ok)
+	assert.Equal(t, dto.FilterNonStreamingRequest, kind)
 }
 
 // A task plugin channel takes a Responses WebSocket session when the switch

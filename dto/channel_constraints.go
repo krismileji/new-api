@@ -36,10 +36,11 @@ type ChannelPin struct {
 type ChannelFilterKind string
 
 const (
-	FilterRequestPath        ChannelFilterKind = "request_path"
-	FilterTaskPluginEndpoint ChannelFilterKind = "task_plugin_endpoint"
-	FilterTaskPluginIdentity ChannelFilterKind = "task_plugin_identity"
-	FilterResponsesWebSocket ChannelFilterKind = "responses_websocket"
+	FilterRequestPath         ChannelFilterKind = "request_path"
+	FilterTaskPluginEndpoint  ChannelFilterKind = "task_plugin_endpoint"
+	FilterTaskPluginIdentity  ChannelFilterKind = "task_plugin_identity"
+	FilterResponsesWebSocket  ChannelFilterKind = "responses_websocket"
+	FilterNonStreamingRequest ChannelFilterKind = "non_streaming_request"
 )
 
 type ChannelFilter struct {
