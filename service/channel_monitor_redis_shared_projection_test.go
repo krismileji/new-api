@@ -312,8 +312,12 @@ func TestChannelMonitorRedisSharedProjectionSeparatesDaysAndExpiresCompactKeys(t
 	assert.Equal(t, int64(1), client.Exists(context.Background(), dayKey).Val())
 	assert.Equal(t, int64(1), client.Exists(context.Background(), stateKey).Val())
 
-	server.FastForward(channelMonitorRedisSharedMinuteTTL + time.Second)
+	server.FastForward(channelMonitorRedisSharedDashboardMinuteTTL + time.Second)
 	assert.Zero(t, client.Exists(context.Background(), minuteKey).Val())
+	assert.Equal(t, int64(1), client.Exists(context.Background(), dayKey).Val())
+	assert.Equal(t, int64(1), client.Exists(context.Background(), stateKey).Val())
+
+	server.FastForward(channelMonitorRedisSharedCostDayTTL - channelMonitorRedisSharedDashboardMinuteTTL)
 	assert.Zero(t, client.Exists(context.Background(), dayKey).Val())
 	assert.Zero(t, client.Exists(context.Background(), stateKey).Val())
 }

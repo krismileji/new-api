@@ -139,6 +139,25 @@ func TestChannelSmartScheduleRedisSnapshotPublishesVersionedCompletePayload(t *t
 	assert.True(t, route.Participates)
 	assert.Equal(t, ChannelSmartScheduleStabilityProbing, route.StabilityState)
 	assert.Equal(t, 4096, route.StabilityReleaseMaxPromptTokens)
+	firstMonitorKey := versionKey + ":monitor"
+	require.NoError(t, redisClient.Get(context.Background(), firstMonitorKey).Err())
+
+	require.NoError(t, publishChannelSmartScheduleRouteSnapshot(context.Background()))
+	currentVersionKey := channelSmartScheduleRouteSnapshotVersionKey(2)
+	previousRouteTTL, err := redisClient.PTTL(context.Background(), versionKey).Result()
+	require.NoError(t, err)
+	assert.Positive(t, previousRouteTTL)
+	assert.LessOrEqual(t, previousRouteTTL, time.Minute)
+	previousMonitorTTL, err := redisClient.PTTL(context.Background(), firstMonitorKey).Result()
+	require.NoError(t, err)
+	assert.Positive(t, previousMonitorTTL)
+	assert.LessOrEqual(t, previousMonitorTTL, time.Minute)
+
+	redisServer.FastForward(channelSmartScheduleRouteSnapshotPreviousTTL + time.Second)
+	assert.ErrorIs(t, redisClient.Get(context.Background(), versionKey).Err(), redis.Nil)
+	assert.ErrorIs(t, redisClient.Get(context.Background(), firstMonitorKey).Err(), redis.Nil)
+	require.NoError(t, redisClient.Get(context.Background(), currentVersionKey).Err())
+	require.NoError(t, redisClient.Get(context.Background(), currentVersionKey+":monitor").Err())
 }
 
 func TestChannelSmartScheduleRedisSnapshotLoadsAcrossInstancesAndRejectsCorruption(t *testing.T) {

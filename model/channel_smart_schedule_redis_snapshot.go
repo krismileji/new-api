@@ -26,7 +26,7 @@ const (
 	channelSmartScheduleRouteSnapshotLeaseKey      = channelSmartScheduleRouteSnapshotKeyPrefix + ":lease"
 
 	channelSmartScheduleRouteSnapshotTTL          = 7 * 24 * time.Hour
-	channelSmartScheduleRouteSnapshotPreviousTTL  = 10 * time.Minute
+	channelSmartScheduleRouteSnapshotPreviousTTL  = time.Minute
 	channelSmartScheduleRouteSnapshotTemporaryTTL = time.Minute
 	channelSmartScheduleRouteSnapshotLeaseTTL     = time.Minute
 	channelSmartScheduleRouteSnapshotIOTimeout    = 2 * time.Second

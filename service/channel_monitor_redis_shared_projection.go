@@ -19,12 +19,13 @@ import (
 )
 
 const (
-	channelMonitorRedisSharedMinuteTTL        = 48 * time.Hour
-	channelMonitorRedisSharedSuccessDayTTL    = 48 * time.Hour
-	channelMonitorRedisSharedCostStateTTL     = 48 * time.Hour
-	channelMonitorRedisSharedEventTTL         = 48 * time.Hour
-	channelMonitorRedisSharedOperationTimeout = 5 * time.Second
-	channelMonitorRedisSharedWriteRetries     = 128
+	channelMonitorRedisSharedDashboardMinuteTTL = 25 * time.Hour
+	channelMonitorRedisSharedCostDayTTL         = 48 * time.Hour
+	channelMonitorRedisSharedSuccessDayTTL      = 48 * time.Hour
+	channelMonitorRedisSharedCostStateTTL       = 48 * time.Hour
+	channelMonitorRedisSharedEventTTL           = 48 * time.Hour
+	channelMonitorRedisSharedOperationTimeout   = 5 * time.Second
+	channelMonitorRedisSharedWriteRetries       = 128
 
 	channelMonitorRedisSharedDefaultMaxQueryMinutes       = 1441
 	channelMonitorRedisSharedDefaultMaxHashFields         = 1_000_000
@@ -1089,10 +1090,10 @@ func (projection *ChannelMonitorRedisSharedProjection) appendDashboardEventDelta
 	minuteKey := ChannelMonitorRedisDashboardMinuteKey(event.OccurredAt - event.OccurredAt%60)
 	scopes := channelMonitorRedisSharedDashboardScopes(event.ChannelId, event.ModelName, event.GroupName, event.APIKeyId)
 	for _, scope := range scopes {
-		projection.appendAggregateDelta(ctx, pipe, minuteKey, scope, delta, channelMonitorRedisSharedMinuteTTL)
+		projection.appendAggregateDelta(ctx, pipe, minuteKey, scope, delta, channelMonitorRedisSharedDashboardMinuteTTL)
 		projection.setAPIKeyName(ctx, pipe, minuteKey, scope, event.APIKeyId, event.APIKeyName)
 	}
-	projection.appendAggregateDelta(ctx, pipe, minuteKey, channelMonitorRedisSharedScopePerformance, delta, channelMonitorRedisSharedMinuteTTL)
+	projection.appendAggregateDelta(ctx, pipe, minuteKey, channelMonitorRedisSharedScopePerformance, delta, channelMonitorRedisSharedDashboardMinuteTTL)
 	scopes = append(scopes, channelMonitorRedisSharedScopePerformance)
 	projection.appendLatestValues(ctx, pipe, minuteKey, scopes, event)
 	projection.appendFailure(ctx, pipe, minuteKey, event)
@@ -1169,7 +1170,7 @@ func (projection *ChannelMonitorRedisSharedProjection) appendFailure(
 		scope+":"+channelMonitorRedisSharedMetricFailureLastSeq,
 		scope+":"+channelMonitorRedisSharedMetricFailureSample,
 	)
-	pipe.ExpireNX(ctx, key, channelMonitorRedisSharedMinuteTTL)
+	pipe.ExpireNX(ctx, key, channelMonitorRedisSharedDashboardMinuteTTL)
 }
 
 func (projection *ChannelMonitorRedisSharedProjection) appendMetadata(
@@ -1188,7 +1189,7 @@ func (projection *ChannelMonitorRedisSharedProjection) appendMetadata(
 		scope+channelMonitorRedisSharedMetricProcessedAt,
 		scope+channelMonitorRedisSharedMetricEventWatermark,
 	)
-	pipe.ExpireNX(ctx, key, channelMonitorRedisSharedMinuteTTL)
+	pipe.ExpireNX(ctx, key, channelMonitorRedisSharedDashboardMinuteTTL)
 }
 
 func (projection *ChannelMonitorRedisSharedProjection) appendSuccessDayEventDelta(
@@ -1380,14 +1381,14 @@ func (projection *ChannelMonitorRedisSharedProjection) appendCostDelta(ctx conte
 	if includeDaily {
 		dayKey := ChannelMonitorRedisCostDayKey(state.DayStart)
 		for _, scope := range channelMonitorRedisSharedScopes(state.ChannelID, state.Model, state.Group, state.APIKeyID) {
-			projection.appendAggregateDelta(ctx, pipe, dayKey, scope, delta, channelMonitorRedisSharedMinuteTTL)
+			projection.appendAggregateDelta(ctx, pipe, dayKey, scope, delta, channelMonitorRedisSharedCostDayTTL)
 			projection.setAPIKeyName(ctx, pipe, dayKey, scope, state.APIKeyID, state.APIKeyName)
 		}
 	}
 	if includeDashboard {
 		minuteKey := ChannelMonitorRedisDashboardMinuteKey(state.MinuteStart)
 		for _, scope := range channelMonitorRedisSharedDashboardScopes(state.ChannelID, state.Model, state.Group, state.APIKeyID) {
-			projection.appendAggregateDelta(ctx, pipe, minuteKey, scope, delta, channelMonitorRedisSharedMinuteTTL)
+			projection.appendAggregateDelta(ctx, pipe, minuteKey, scope, delta, channelMonitorRedisSharedDashboardMinuteTTL)
 			projection.setAPIKeyName(ctx, pipe, minuteKey, scope, state.APIKeyID, state.APIKeyName)
 		}
 	}
