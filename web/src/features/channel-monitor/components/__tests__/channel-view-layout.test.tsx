@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import assert from 'node:assert/strict'
 
+import { within } from '@testing-library/react'
 import { createInstance } from 'i18next'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { I18nextProvider } from 'react-i18next'
@@ -238,6 +239,22 @@ function getTableHeaders(markup: string) {
 }
 
 describe('channel monitor channel view timestamps', () => {
+  test('keeps wide channel tables scrollable within a focusable, viewport-sized region', () => {
+    const container = document.createElement('div')
+    container.innerHTML = renderView(
+      createChannel({ name: '很长的渠道名称'.repeat(12) })
+    )
+    const region = within(container).getByRole('region', { name: '渠道列表' })
+
+    expect(region.tabIndex).toBe(0)
+    expect(region.classList).toContain('overflow-auto')
+    expect(region.classList).toContain('max-h-[65svh]')
+    expect(region.classList).toContain('[scrollbar-width:auto]')
+    expect(
+      within(region).getByRole('columnheader', { name: '操作' })
+    ).toBeTruthy()
+  })
+
   test('sizes columns from content while preserving balance and action minimums', () => {
     const markup = renderView(createChannel())
     const cells = getTableCells(markup)

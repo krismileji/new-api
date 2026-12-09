@@ -311,8 +311,16 @@ export function ChannelMonitorChannelView(
   }
 
   return (
-    <div className='overflow-hidden rounded-lg border'>
-      <Table className='w-max min-w-full table-auto [&_td]:py-3 [&_td]:align-top'>
+    <div
+      role='region'
+      aria-label='渠道列表'
+      tabIndex={0}
+      className='max-h-[65svh] min-w-0 overflow-auto rounded-lg border [scrollbar-color:var(--muted-foreground)_var(--muted)] [scrollbar-width:auto] focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none'
+    >
+      <Table
+        withContainer={false}
+        className='w-max min-w-full table-auto [&_td]:py-3 [&_td]:align-top'
+      >
         <TableHeader>
           <TableRow className='[&_th]:text-left'>
             <TableHead>渠道</TableHead>
