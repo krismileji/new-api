@@ -477,7 +477,13 @@ export function UpstreamConfigDialog(props: UpstreamConfigDialogProps) {
       })
     },
     onError: handleChannelMonitorMutationError,
-    onSuccess: (response) => {
+    onSuccess: (response, submitted) => {
+      const current = createChannelMonitorUpstreamRequest(form.getValues())
+      const requested = createChannelMonitorUpstreamRequest(submitted)
+      if (JSON.stringify(current) !== JSON.stringify(requested)) {
+        toast.warning('上游配置已修改，请重新获取分组')
+        return
+      }
       setUpstreamGroups(response.data.groups)
       const appliedGroup = response.data.applied_group?.trim()
       if (appliedGroup) {

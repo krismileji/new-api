@@ -20,7 +20,7 @@ func GetChannelMonitorContentCapture(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	common.ApiSuccess(c, gin.H{"config": config, "items": items})
+	common.ApiSuccess(c, gin.H{"config": config, "items": items, "skipped_count": service.ContentCaptureSkippedCount()})
 }
 
 func SaveChannelMonitorContentCapture(c *gin.Context) {
@@ -42,7 +42,7 @@ func SaveChannelMonitorContentCapture(c *gin.Context) {
 			return
 		}
 		model.RecordOperationAuditLog(c.GetInt("id"), c.GetInt("role"), "关闭请求内容抓取并清空记录", c.ClientIP(), "content_capture_settings", params, auditOperatorInfo(c), nil, c)
-		common.ApiSuccess(c, gin.H{"config": service.ContentCaptureConfig{}, "items": []service.ContentCaptureSummary{}})
+		common.ApiSuccess(c, gin.H{"config": service.ContentCaptureConfig{}, "items": []service.ContentCaptureSummary{}, "skipped_count": service.ContentCaptureSkippedCount()})
 		return
 	}
 	if request.Limit < 1 || request.Limit > service.ContentCaptureMaxLimit ||
@@ -64,7 +64,7 @@ func SaveChannelMonitorContentCapture(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	common.ApiSuccess(c, gin.H{"config": config, "items": items})
+	common.ApiSuccess(c, gin.H{"config": config, "items": items, "skipped_count": service.ContentCaptureSkippedCount()})
 }
 
 func GetChannelMonitorContentCaptureRecord(c *gin.Context) {

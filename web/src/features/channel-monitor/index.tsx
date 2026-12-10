@@ -70,6 +70,7 @@ import { ChannelTestDialogForChannel } from '@/features/channels/components/dial
 import { CHANNEL_STATUS } from '@/features/channels/constants'
 import { getChannelGroupMonitorSettings } from '@/features/group-monitor/api'
 import { getUserGroups } from '@/lib/api'
+import { formatTimestampToDate } from '@/lib/format'
 import { orderGroupNames } from '@/lib/group-order'
 import { cn } from '@/lib/utils'
 
@@ -1114,6 +1115,21 @@ function ChannelMonitorContent() {
   } else {
     pageContent = (
       <div className='flex flex-col gap-4'>
+        {query.isError && overview && (
+          <p role='status' className='text-destructive text-sm'>
+            总览刷新失败，当前显示{' '}
+            {formatTimestampToDate(query.dataUpdatedAt / 1000)} 的数据
+          </p>
+        )}
+        {performanceQueryActive &&
+          performanceQuery.isError &&
+          performanceQuery.data && (
+            <p role='status' className='text-destructive text-sm'>
+              性能统计刷新失败，当前显示{' '}
+              {formatTimestampToDate(performanceQuery.dataUpdatedAt / 1000)}{' '}
+              的数据
+            </p>
+          )}
         <div className='grid gap-3 sm:grid-cols-[minmax(0,2fr)_minmax(0,3fr)_minmax(0,3fr)]'>
           <MonitorStatCard
             label='全部渠道'
@@ -1834,7 +1850,6 @@ function ChannelMonitorContent() {
         )}
         {settingsOpen && (
           <ChannelMonitorSettingsDialog
-            key={`${settings.round_timeout_minutes}:${settings.auto_update_interval_minutes}:${settings.auto_update_retry_count}:${autoUpdateRetryDelaySeconds}:${settings.upstream_request_timeout_seconds ?? DEFAULT_CHANNEL_MONITOR_UPSTREAM_REQUEST_TIMEOUT_SECONDS}:${autoUpdateConsecutiveFailureLimit}:${settings.sync_failure_alert_threshold ?? DEFAULT_SYNC_FAILURE_ALERT_THRESHOLD}:${settings.auto_disable_on_update_failure}:${settings.auto_disable_failure_rounds}:${settings.auto_enable_on_cost_ratio_recovery}:${settings.auto_enable_on_balance_recovery}:${settings.cost_retention_days}:${settings.route_metric_retention_days}:${settings.duration_bucket_retention_days}:${settings.daily_metric_retention_days}:${settings.execution_detail_retention_days}:${settings.task_retention_days}:${settings.ratio_monitor_task_retention_days}:${settings.smart_schedule_task_retention_days}:${settings.smart_schedule_probe_task_retention_days}:${settings.cleanup_task_retention_days}:${settings.channel_test_task_retention_days}:${settings.model_update_task_retention_days}:${settings.task_keep_latest_count}:${settings.ratio_history_retention_days}:${settings.status_probe_history_retention_days}:${settings.group_monitor_retention_days}:${settings.email_notification_enabled}:${settings.notification_email}:${settings.email_notification_types.join(',')}:${settings.error_message_mapping}:${settings.error_message_whitelist ?? ''}:${settings.error_message_keywords}:${settings.retry_exclude_keywords ?? ''}:${settings.retry_include_keywords ?? ''}:${settings.probe_response_enabled}:${settings.probe_response_allowed_ips ?? ''}:${settings.probe_response_match_input ?? DEFAULT_PROBE_RESPONSE_MATCH_INPUT}:${settings.probe_response_text ?? DEFAULT_PROBE_RESPONSE_TEXT}:${settings.probe_response_min_delay_ms ?? DEFAULT_PROBE_RESPONSE_MIN_DELAY_MS}:${settings.probe_response_max_delay_ms ?? DEFAULT_PROBE_RESPONSE_MAX_DELAY_MS}:${settings.probe_response_input_tokens ?? DEFAULT_PROBE_RESPONSE_INPUT_TOKENS}:${settings.probe_response_cache_write_tokens ?? DEFAULT_PROBE_RESPONSE_CACHE_WRITE_TOKENS}:${settings.probe_response_cached_tokens ?? DEFAULT_PROBE_RESPONSE_CACHED_TOKENS}:${settings.probe_response_output_tokens ?? DEFAULT_PROBE_RESPONSE_OUTPUT_TOKENS}`}
             settings={settings}
             open
             onOpenChange={setSettingsOpen}

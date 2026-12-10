@@ -1119,6 +1119,10 @@ func ClaimDueChannelStatusProbes(now int64, limit int) ([]ChannelStatusProbeClai
 	if err != nil {
 		return nil, err
 	}
+	return claimDueChannelStatusProbeCandidates(now, limit, candidates)
+}
+
+func claimDueChannelStatusProbeCandidates(now int64, limit int, candidates []channelStatusProbeScopedConfig) ([]ChannelStatusProbeClaim, error) {
 	sort.SliceStable(candidates, func(i, j int) bool {
 		iManual := strings.TrimSpace(candidates[i].Config.ManualRequestId) != ""
 		jManual := strings.TrimSpace(candidates[j].Config.ManualRequestId) != ""
@@ -1228,6 +1232,10 @@ func TimeoutOverdueChannelStatusProbes(now int64, limit int) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	return timeoutOverdueChannelStatusProbeCandidates(now, limit, candidates)
+}
+
+func timeoutOverdueChannelStatusProbeCandidates(now int64, limit int, candidates []channelStatusProbeScopedConfig) (int, error) {
 	sort.Slice(candidates, func(i, j int) bool {
 		if candidates[i].Config.NextRunAt != candidates[j].Config.NextRunAt {
 			return candidates[i].Config.NextRunAt < candidates[j].Config.NextRunAt
@@ -1256,7 +1264,7 @@ func TimeoutOverdueChannelStatusProbes(now int64, limit int) (int, error) {
 		if strings.TrimSpace(candidate.RunningRunId) == "" || !candidate.Enabled || candidate.NextRunAt <= 0 || candidate.NextRunAt > now {
 			continue
 		}
-		err = DB.Transaction(func(tx *gorm.DB) error {
+		err := DB.Transaction(func(tx *gorm.DB) error {
 			var current ChannelStatusProbeConfig
 			currentQuery := lockForUpdate(tx).
 				Where("id = ? AND revision = ? AND running_run_id = ? AND next_run_at = ?",
@@ -1962,4 +1970,27 @@ func DeleteChannelStatusProbeExecutionsBefore(
 		}
 		deletedRows += deleted.RowsAffected
 	}
+}
+
+// ScanChannelStatusProbes shares one configuration snapshot in idle scans.
+// After fencing overdue runs reload to see their cleared leases and run IDs.
+func ScanChannelStatusProbes(now int64, limit int) (int, []ChannelStatusProbeClaim, error) {
+	var persisted []ChannelStatusProbeConfig
+	if err := DB.Find(&persisted).Error; err != nil {
+		return 0, nil, err
+	}
+	candidates, err := channelStatusProbeCanonicalConfigs(persisted)
+	if err != nil {
+		return 0, nil, err
+	}
+	timedOut, err := timeoutOverdueChannelStatusProbeCandidates(now, limit, candidates)
+	if err != nil {
+		return timedOut, nil, err
+	}
+	if timedOut > 0 {
+		claims, err := ClaimDueChannelStatusProbes(now, limit)
+		return timedOut, claims, err
+	}
+	claims, err := claimDueChannelStatusProbeCandidates(now, limit, candidates)
+	return timedOut, claims, err
 }

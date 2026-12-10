@@ -371,6 +371,7 @@ func applyChannelMonitorPolicyPlan(ctx context.Context, plan channelMonitorPolic
 			plan.DisableChannelStatuses[channelId],
 			common.ChannelStatusAutoDisabled,
 			channelMonitorCostRatioPolicyDisableReason,
+			model.ChannelMonitorReasonCostRatio,
 		)
 		if updateErr != nil {
 			return groupsUpdated, removedMemberships, disabledChannelIds, false, updateErr

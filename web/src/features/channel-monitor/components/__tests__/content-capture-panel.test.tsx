@@ -64,6 +64,7 @@ const disabled: ContentCaptureState = {
     expires_at: 0,
   },
   items: [],
+  skipped_count: 0,
 }
 
 const enabled: ContentCaptureState = {
@@ -75,6 +76,7 @@ const enabled: ContentCaptureState = {
     started_at: 1_790_000_000,
     expires_at: Math.floor(Date.now() / 1000) + 3600,
   },
+  skipped_count: 7,
   items: [
     summary('r1', 7, 'alice', 'translate this'),
     summary('r2', 7, 'alice', 'translate that', {
@@ -226,6 +228,9 @@ describe('ContentCapturePanel', () => {
     expect(within(overview).getByText('涉及模型')).toBeVisible()
     expect(within(overview).getByText('流式请求')).toBeVisible()
     expect(within(overview).getByText('失败请求')).toBeVisible()
+    expect(within(overview).getByText('本机跳过抓取')).toBeVisible()
+    expect(within(overview).getByText('本机跳过抓取').parentElement).toHaveTextContent('7')
+    expect(screen.getByText(/其他实例的跳过数量不包含在内/)).toBeVisible()
     expect(
       within(overview).getByText('当前记录').parentElement
     ).toHaveTextContent('3')

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -15,6 +16,11 @@ import (
 	"github.com/bytedance/gopkg/util/gopool"
 	"github.com/gin-gonic/gin"
 )
+
+// Slots cover both in-flight extraction and pending persistence, bounding memory
+// even when long streams or Redis outages prevent records from completing.
+var contentCaptureSlots = make(chan struct{}, 16)
+var contentCaptureWarningAt atomic.Int64
 
 // ChannelMonitorContentCapture records user input and client-visible replies
 // for relay POST requests while a temporary capture session is active.
@@ -29,6 +35,24 @@ func ChannelMonitorContentCapture() gin.HandlerFunc {
 			c.Next()
 			return
 		}
+		select {
+		case contentCaptureSlots <- struct{}{}:
+		default:
+			service.RecordContentCaptureSkipped()
+			now := time.Now().Unix()
+			previous := contentCaptureWarningAt.Load()
+			if now-previous >= 60 && contentCaptureWarningAt.CompareAndSwap(previous, now) {
+				logger.LogWarn(c, "请求内容抓取繁忙，已跳过 %d 条抓取，用户请求继续处理", service.ContentCaptureSkippedCount())
+			}
+			c.Next()
+			return
+		}
+		handedOff := false
+		defer func() {
+			if !handedOff {
+				<-contentCaptureSlots
+			}
+		}()
 		limit := config.MaxBodyKB << 10
 		record := service.ContentCaptureRecord{}
 		record.ContentExtracted = true
@@ -69,7 +93,9 @@ func ChannelMonitorContentCapture() gin.HandlerFunc {
 		record.DurationMs = time.Since(startedAt).Milliseconds()
 		writer.recordResponse(&record)
 
+		handedOff = true
 		gopool.Go(func() {
+			defer func() { <-contentCaptureSlots }()
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 			if record.UserId > 0 {

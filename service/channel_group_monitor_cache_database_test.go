@@ -89,6 +89,61 @@ func TestChannelGroupMonitorCacheRatesDatabaseMatrix(t *testing.T) {
 				model.DB, common.RDBMonitorRead, common.RedisEnabled = previousDB, previousRead, previousEnabled
 				common.SetDatabaseTypes(previousMainType, previousLogType)
 			})
+			t.Run("Redis publish backoff preserves database events", func(t *testing.T) {
+				table := &model.ChannelDailyCostOutbox{}
+				require.False(t, db.Migrator().HasTable(table))
+				require.NoError(t, db.AutoMigrate(table))
+				t.Cleanup(func() { require.NoError(t, db.Migrator().DropTable(table)) })
+				server, writer := newChannelMonitorRedisSharedProjectionTestClient(t)
+				oldWrite, oldEnabled := common.RDBMonitorWrite, common.RedisEnabled
+				common.RDBMonitorWrite, common.RedisEnabled = writer, true
+				defer func() { common.RDBMonitorWrite, common.RedisEnabled = oldWrite, oldEnabled }()
+				server.SetError("ERR unavailable")
+				require.NoError(t, publishChannelDailyCostReliableEvent(t.Context(), newCM07ChannelDailyCostDelta("db-backoff-first", 7, 123)))
+				server.SetError("")
+				require.NoError(t, publishChannelDailyCostReliableEvent(t.Context(), newCM07ChannelDailyCostDelta("db-backoff-second", 7, 456)))
+				var rows []model.ChannelDailyCostOutbox
+				require.NoError(t, db.Order("event_id").Find(&rows).Error)
+				require.Len(t, rows, 2)
+				assert.Equal(t, "db-backoff-first", rows[0].EventId)
+				assert.Equal(t, "db-backoff-second", rows[1].EventId)
+				assert.Zero(t, writer.XLen(t.Context(), ChannelDailyCostRedisStream).Val())
+			})
+
+			t.Run("monitor cost snapshot and probe scan", func(t *testing.T) {
+				tables := []any{&model.ChannelRatioMonitor{}, &model.ChannelStatusProbeConfig{}, &model.ChannelStatusProbeLogicalConfig{}, &model.ChannelStatusProbeState{}, &model.ChannelStatusProbeLogicalState{}, &model.ChannelStatusProbeExecution{}, &model.Channel{}, &model.Ability{}}
+				for _, table := range tables {
+					require.False(t, db.Migrator().HasTable(table))
+					require.NoError(t, db.AutoMigrate(table))
+					t.Cleanup(func() { assert.NoError(t, db.Migrator().DropTable(table)) })
+				}
+				ResetChannelDailyCostSnapshotCache()
+				t.Cleanup(ResetChannelDailyCostSnapshotCache)
+				createChannelDailyCostMonitor(t, db, 8123, 0.2)
+				snapshot, err := getChannelDailyCostSnapshot(8123)
+				require.NoError(t, err)
+				assert.True(t, snapshot.Configured)
+				InvalidateChannelDailyCostSnapshot(8123)
+				_, err = getChannelDailyCostSnapshot(8123)
+				require.NoError(t, err)
+				channel := model.Channel{Id: 8123, Name: "reason-code", Status: common.ChannelStatusEnabled}
+				require.NoError(t, db.Create(&channel).Error)
+				config, err := model.SaveChannelStatusProbeConfig(8123, model.ChannelStatusProbeConfigInput{Enabled: true, Models: []string{"test-model"}, IntervalSeconds: 60}, 1000)
+				require.NoError(t, err)
+				timedOut, claims, err := model.ScanChannelStatusProbes(config.NextRunAt-1, 0)
+				require.NoError(t, err)
+				assert.Zero(t, timedOut)
+				assert.Empty(t, claims)
+				_, claims, err = model.ScanChannelStatusProbes(config.NextRunAt, 0)
+				require.NoError(t, err)
+				require.Len(t, claims, 1)
+				timedOut, next, err := model.ScanChannelStatusProbes(claims[0].DeadlineAt, 0)
+				require.NoError(t, err)
+				assert.Equal(t, 1, timedOut)
+				require.Len(t, next, 1)
+				assert.NotEqual(t, claims[0].RunId, next[0].RunId)
+			})
+
 			t.Run("logical probe and outbox commit atomically", func(t *testing.T) {
 				for _, table := range []any{&model.ChannelGroupMonitorConfig{}, &model.ChannelGroupMonitorExecution{}, &model.ChannelGroupMonitorState{}, &model.ChannelMonitorEventOutbox{}} {
 					require.False(t, db.Migrator().HasTable(table))

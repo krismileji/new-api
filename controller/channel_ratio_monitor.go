@@ -1752,6 +1752,7 @@ func autoDisableChannelMonitorAtEffectiveBalance(
 		model.CaptureChannelMonitorStatus(channel),
 		common.ChannelStatusAutoDisabled,
 		reason,
+		model.ChannelMonitorReasonLowBalance,
 	)
 	if updateErr != nil {
 		return false, fmt.Errorf("余额低于自动禁用阈值，但渠道禁用失败: %w", updateErr)

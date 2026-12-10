@@ -2,6 +2,11 @@ package model
 
 import (
 	"errors"
+	"github.com/glebarez/sqlite"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -600,4 +605,67 @@ func TestEnableChannelByTagKeepsFixedPrimaryHighest(t *testing.T) {
 	assert.True(t, recoveredAbility.Enabled)
 	assert.Greater(t, abilityPriority(fixedAbility), abilityPriority(recoveredAbility))
 	assert.Equal(t, uint(1000), fixedAbility.Weight)
+}
+
+func TestChannelMonitorReasonCodeDatabaseMatrix(t *testing.T) {
+	for _, engine := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(engine, func(t *testing.T) {
+			var dialect gorm.Dialector
+			switch engine {
+			case "sqlite":
+				dialect = sqlite.Open(filepath.Join(t.TempDir(), "reason.db"))
+			case "mysql":
+				dsn := os.Getenv("TEST_MYSQL_DSN")
+				if dsn == "" {
+					t.Skip("TEST_MYSQL_DSN not configured")
+				}
+				dialect = mysql.Open(dsn)
+			case "postgres":
+				dsn := os.Getenv("TEST_POSTGRES_DSN")
+				if dsn == "" {
+					t.Skip("TEST_POSTGRES_DSN not configured")
+				}
+				dialect = postgres.Open(dsn)
+			}
+			db, err := gorm.Open(dialect, &gorm.Config{})
+			require.NoError(t, err)
+			oldDB, oldMain, oldLog := DB, common.MainDatabaseType(), common.LogDatabaseType()
+			DB = db
+			switch engine {
+			case "sqlite":
+				common.SetDatabaseTypes(common.DatabaseTypeSQLite, oldLog)
+			case "mysql":
+				common.SetDatabaseTypes(common.DatabaseTypeMySQL, oldLog)
+			case "postgres":
+				common.SetDatabaseTypes(common.DatabaseTypePostgreSQL, oldLog)
+			}
+			initCol()
+			t.Cleanup(func() {
+				DB = oldDB
+				common.SetDatabaseTypes(oldMain, oldLog)
+				initCol()
+				sqlDB, e := db.DB()
+				require.NoError(t, e)
+				require.NoError(t, sqlDB.Close())
+			})
+			for _, table := range []any{&Channel{}, &ChannelRatioMonitor{}, &Ability{}} {
+				require.False(t, db.Migrator().HasTable(table), "requires disposable empty database")
+				require.NoError(t, db.AutoMigrate(table))
+				t.Cleanup(func() { require.NoError(t, db.Migrator().DropTable(table)) })
+			}
+			channel := Channel{Id: 8123, Name: "reason-code", Status: common.ChannelStatusEnabled}
+			require.NoError(t, db.Create(&channel).Error)
+			require.NoError(t, db.Create(&ChannelRatioMonitor{ChannelId: channel.Id}).Error)
+			changed, current, _, err := UpdateChannelMonitorStatusIfSnapshotRevision(channel.Id, 0, CaptureChannelMonitorStatus(&channel), common.ChannelStatusAutoDisabled, "display text", ChannelMonitorReasonLowBalance)
+			require.NoError(t, err)
+			require.True(t, current)
+			require.True(t, changed)
+			require.NoError(t, db.First(&channel, channel.Id).Error)
+			assert.Equal(t, ChannelMonitorReasonLowBalance, channel.GetOtherInfo()[ChannelMonitorStatusReasonCodeKey])
+			_, _, _, err = UpdateChannelMonitorStatusIfSnapshotRevision(channel.Id, 0, CaptureChannelMonitorStatus(&channel), common.ChannelStatusEnabled, "")
+			require.NoError(t, err)
+			require.NoError(t, db.First(&channel, channel.Id).Error)
+			assert.NotContains(t, channel.GetOtherInfo(), ChannelMonitorStatusReasonCodeKey)
+		})
+	}
 }

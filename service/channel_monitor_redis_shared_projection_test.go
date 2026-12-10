@@ -700,3 +700,33 @@ func TestChannelMonitorRedisSharedProjectionSplitsProbeAndDetectionCosts(t *test
 func intPointer(value int) *int {
 	return &value
 }
+
+func TestChannelMonitorRedisSharedProjectionValidatesOnlyAffectedScopes(t *testing.T) {
+	for _, tc := range []struct {
+		name, field  string
+		day, rejects bool
+	}{
+		{"unrelated channel", "channel:999:event_count", false, false},
+		{"day revision", "meta:revision", true, true},
+		{"latest timestamp", "global:last_used_time", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, client := newChannelMonitorRedisSharedProjectionTestClient(t)
+			projection := NewChannelMonitorRedisSharedProjectionWithClient(client)
+			event := newChannelMonitorRedisSharedProjectionTestEvent("scope-validation", 1_750_000_000)
+			key := ChannelMonitorRedisDashboardMinuteKey(event.OccurredAt - event.OccurredAt%60)
+			if tc.day {
+				key = ChannelMonitorRedisSuccessDayKey(model.ChannelDailyCostDayStart(event.OccurredAt))
+			}
+			require.NoError(t, client.HSet(t.Context(), key, tc.field, "bad-number").Err())
+			err := projection.WriteChannelMonitorEvents(t.Context(), []model.ChannelMonitorEvent{event})
+			if tc.rejects {
+				require.Error(t, err)
+				assert.Zero(t, client.Exists(t.Context(), ChannelMonitorRedisSharedEventKey(event.EventId)).Val())
+			} else {
+				require.NoError(t, err)
+				assert.EqualValues(t, 1, client.Exists(t.Context(), ChannelMonitorRedisSharedEventKey(event.EventId)).Val())
+			}
+		})
+	}
+}

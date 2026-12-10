@@ -35,6 +35,16 @@ func channelMonitorAutoDisabledForReason(channel *model.Channel, reason string) 
 	if channel == nil || channel.Status != common.ChannelStatusAutoDisabled {
 		return false
 	}
+	if code, ok := channel.GetOtherInfo()[model.ChannelMonitorStatusReasonCodeKey].(string); ok && code != "" {
+		switch reason {
+		case channelMonitorUpdateFailureDisableReason:
+			return code == model.ChannelMonitorReasonUpdateFailure
+		case channelMonitorCostRatioPolicyDisableReason:
+			return code == model.ChannelMonitorReasonCostRatio
+		default:
+			return false
+		}
+	}
 	statusReason, ok := channel.GetOtherInfo()["status_reason"].(string)
 	return ok && statusReason == reason
 }
@@ -42,6 +52,9 @@ func channelMonitorAutoDisabledForReason(channel *model.Channel, reason string) 
 func channelMonitorAutoDisabledForLowBalance(channel *model.Channel) bool {
 	if channel == nil || channel.Status != common.ChannelStatusAutoDisabled {
 		return false
+	}
+	if code, ok := channel.GetOtherInfo()[model.ChannelMonitorStatusReasonCodeKey].(string); ok && code != "" {
+		return code == model.ChannelMonitorReasonLowBalance
 	}
 	statusReason, ok := channel.GetOtherInfo()["status_reason"].(string)
 	if !ok || !strings.HasPrefix(statusReason, channelMonitorBalancePolicyDisableReasonPrefix) {

@@ -2,6 +2,8 @@
 
 本页列出下游功能的环境变量、系统 Option、配置入口、默认值和取值范围。
 
+`CHANNEL_MONITOR_EVENT_WRITER_PERSIST_OVERFLOW` 为已弃用兼容选项，不再控制后台保存。普通监控入队满时可丢样；已进入后台且发布失败的事件在数据库可用时保存待补偿。
+
 ## 非流式请求渠道限制
 
 在渠道编辑窗口的“快捷选项”中开启“仅接受流式请求”。开启后，Chat Completions、Completions、Responses、Claude Messages 和 Gemini `generateContent` 的非流式请求不会分配到该渠道；带 `stream: true` 的请求仍可使用。限制同时作用于普通选路、重试和会话亲和。渠道被令牌固定时，非流式请求会返回无可用渠道错误。

@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -65,9 +66,10 @@ type channelDailyCostAttemptState struct {
 }
 
 var (
-	channelDailyCostSnapshotCache    sync.Map
-	channelDailyCostSnapshotVersions sync.Map
-	channelDailyCostSnapshotLoads    singleflight.Group
+	channelDailyCostSnapshotCache      sync.Map
+	channelDailyCostSnapshotVersions   sync.Map
+	channelDailyCostSnapshotLoads      singleflight.Group
+	channelDailyCostSnapshotRefreshing sync.Map
 )
 
 // CaptureChannelDailyCostSnapshot freezes the channel's upstream cost ratio
@@ -75,7 +77,11 @@ var (
 // administrator updates the ratio while the request is in flight.
 func CaptureChannelDailyCostSnapshot(ctx *gin.Context, channelId int) {
 	captureChannelMonitorIncomeConversion(ctx)
-	snapshot, err := getChannelDailyCostSnapshot(channelId)
+	requestCtx := context.Background()
+	if ctx != nil && ctx.Request != nil {
+		requestCtx = ctx.Request.Context()
+	}
+	snapshot, err := getChannelDailyCostSnapshotWithContext(requestCtx, channelId)
 	if err != nil {
 		logger.LogWarn(ctx, fmt.Sprintf("读取渠道 #%d 成本配置失败: %s", channelId, err.Error()))
 	}
@@ -245,20 +251,54 @@ func ResetChannelDailyCostSnapshotCache() {
 }
 
 func getChannelDailyCostSnapshot(channelId int) (channelDailyCostSnapshot, error) {
+	return getChannelDailyCostSnapshotWithContext(context.Background(), channelId)
+}
+
+func getChannelDailyCostSnapshotWithContext(ctx context.Context, channelId int) (channelDailyCostSnapshot, error) {
 	version := channelDailyCostSnapshotVersion(channelId)
-	if snapshot, ok := loadChannelDailyCostSnapshotFromCache(channelId, version.Load()); ok {
+	expectedVersion := version.Load()
+	if snapshot, ok := loadChannelDailyCostSnapshotFromCache(channelId, expectedVersion); ok {
+		cached, _ := channelDailyCostSnapshotCache.Load(channelId)
+		if entry, ok := cached.(channelDailyCostSnapshotCacheEntry); ok && time.Until(entry.ExpiresAt) < 10*time.Second {
+			// DoChan starts one shared refresh; callers keep the unexpired snapshot.
+			if _, busy := channelDailyCostSnapshotRefreshing.LoadOrStore(channelId, struct{}{}); !busy {
+				result := loadChannelDailyCostSnapshot(channelId, expectedVersion, true)
+				go func() { <-result; channelDailyCostSnapshotRefreshing.Delete(channelId) }()
+			}
+		}
 		return snapshot, nil
 	}
-	value, err, _ := channelDailyCostSnapshotLoads.Do(strconv.Itoa(channelId), func() (any, error) {
-		loadVersion := version.Load()
-		if snapshot, ok := loadChannelDailyCostSnapshotFromCache(channelId, loadVersion); ok {
-			return snapshot, nil
+	result := loadChannelDailyCostSnapshot(channelId, expectedVersion, false)
+	select {
+	case <-ctx.Done():
+		return channelDailyCostSnapshot{ChannelId: channelId, QuotaPerUnit: common.QuotaPerUnit}, ctx.Err()
+	case loaded := <-result:
+		if version.Load() != expectedVersion {
+			return channelDailyCostSnapshot{ChannelId: channelId, QuotaPerUnit: common.QuotaPerUnit}, errors.New("读取期间渠道成本配置已变更")
+		}
+		snapshot, _ := loaded.Val.(channelDailyCostSnapshot)
+		return snapshot, loaded.Err
+	}
+}
+
+func loadChannelDailyCostSnapshot(channelId int, loadVersion uint64, refresh bool) <-chan singleflight.Result {
+	version := channelDailyCostSnapshotVersion(channelId)
+	return channelDailyCostSnapshotLoads.DoChan(strconv.Itoa(channelId), func() (any, error) {
+		if version.Load() != loadVersion {
+			return channelDailyCostSnapshot{}, errors.New("读取期间渠道成本配置已变更")
+		}
+		if !refresh {
+			if snapshot, ok := loadChannelDailyCostSnapshotFromCache(channelId, loadVersion); ok {
+				return snapshot, nil
+			}
 		}
 		snapshot := channelDailyCostSnapshot{
 			ChannelId:    channelId,
 			QuotaPerUnit: common.QuotaPerUnit,
 		}
-		monitor, err := model.GetChannelRatioMonitor(channelId)
+		readCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		monitor, err := model.GetChannelRatioMonitorWithContext(readCtx, channelId)
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			storeChannelDailyCostSnapshot(channelId, version, loadVersion, snapshot)
 			return snapshot, nil
@@ -291,23 +331,6 @@ func getChannelDailyCostSnapshot(channelId int) (channelDailyCostSnapshot, error
 		storeChannelDailyCostSnapshot(channelId, version, loadVersion, snapshot)
 		return snapshot, nil
 	})
-	if err != nil {
-		if snapshot, ok := value.(channelDailyCostSnapshot); ok {
-			return snapshot, err
-		}
-		return channelDailyCostSnapshot{
-			ChannelId:    channelId,
-			QuotaPerUnit: common.QuotaPerUnit,
-		}, err
-	}
-	snapshot, ok := value.(channelDailyCostSnapshot)
-	if !ok {
-		return channelDailyCostSnapshot{
-			ChannelId:    channelId,
-			QuotaPerUnit: common.QuotaPerUnit,
-		}, errors.New("渠道成本快照结果无效")
-	}
-	return snapshot, nil
 }
 
 func channelDailyCostSnapshotVersion(channelId int) *atomic.Uint64 {

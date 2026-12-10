@@ -55,3 +55,6 @@ Responses WebSocket 每次发送 `response.create` 前冻结成本参数；连�
 成本历史默认保留 30 天，可通过 `ChannelMonitorCostRetentionDays` 调整。尚未完成结算的记录不会按已完成历史直接清除。
 
 `CHANNEL_DAILY_COST_RELIABLE_OUTBOX=false` 会切换到内存记录方式，可靠性低于默认方式；关闭前已接受的可靠记录仍继续处理。相关配置见[配置参考](../configuration-reference.md)。
+
+
+Redis 成本事件发布失败时，网关最多每五秒进行一次恢复探测；退避期间事件直接可靠写入数据库 outbox，成功恢复后统一提示跳过的 Redis 尝试次数。数据库 outbox 无法保存时仍向调用方报告发布失败并记录错误，不伪报保存成功。

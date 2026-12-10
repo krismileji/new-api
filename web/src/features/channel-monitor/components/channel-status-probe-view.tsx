@@ -72,6 +72,7 @@ import { Spinner } from '@/components/ui/spinner'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { channelsQueryKeys } from '@/features/channels/lib/channel-actions'
 import { orderGroupNames } from '@/lib/group-order'
+import { getServerErrorMessage } from '@/lib/server-error-message'
 
 import {
   getChannelStatusProbeOverview,
@@ -153,6 +154,9 @@ export const ChannelStatusProbeView = memo(function ChannelStatusProbeView(
   const [onlyEnabled, setOnlyEnabled] = useState(true)
   const [groupFilter, setGroupFilter] = useState('')
   const [modelFilter, setModelFilter] = useState('')
+  const [failedSubmissions, setFailedSubmissions] = useState<
+    Array<{ channel: ChannelStatusProbeChannel; message: string }>
+  >([])
   const [search, setSearch] = useState('')
   const [configChannelId, setConfigChannelId] = useState<number | null>(null)
   const [historyChannelId, setHistoryChannelId] = useState<number | null>(null)
@@ -361,6 +365,18 @@ export const ChannelStatusProbeView = memo(function ChannelStatusProbeView(
         runChannelStatusProbe(channel.id)
       ),
     onSuccess: (results, variables) => {
+      setFailedSubmissions(
+        results.flatMap((result) =>
+          result.status === 'rejected'
+            ? [
+                {
+                  channel: result.item,
+                  message: getServerErrorMessage(result.reason, '提交失败'),
+                },
+              ]
+            : []
+        )
+      )
       const submittedCount = results.filter(
         (result) => result.status === 'fulfilled'
       ).length
@@ -481,6 +497,30 @@ export const ChannelStatusProbeView = memo(function ChannelStatusProbeView(
 
   return (
     <div className='flex flex-col gap-4'>
+      {failedSubmissions.length > 0 && (
+        <div role='status' className='rounded-md border p-3 text-sm'>
+          <p>以下渠道未成功提交探测：</p>
+          <ul>
+            {failedSubmissions.map((item) => (
+              <li key={item.channel.id}>
+                {item.channel.name}：{item.message}
+              </li>
+            ))}
+          </ul>
+          <Button
+            variant='outline'
+            disabled={allActionsPending}
+            onClick={() =>
+              bulkRunMutation.mutate({
+                channels: failedSubmissions.map((item) => item.channel),
+                skippedCount: 0,
+              })
+            }
+          >
+            重试失败项
+          </Button>
+        </div>
+      )}
       <div className='flex flex-col items-end gap-2'>
         <div
           className='no-scrollbar w-full overflow-x-auto pb-0.5'

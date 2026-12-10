@@ -1292,3 +1292,35 @@ func TestChannelDailyCostBatcherKeepsFailedBatchSeparateFromNewOverflowingAggreg
 	assert.Equal(t, int64(math.MaxInt64), written[0].CostNanoCNY)
 	assert.Equal(t, int64(1), written[1].CostNanoCNY)
 }
+
+func TestChannelDailyCostRefreshPreservesValidSnapshotAndRejectsInvalidatedLoad(t *testing.T) {
+	db := setupChannelDailyCostServiceTest(t)
+	createChannelDailyCostMonitor(t, db, 33, 0.2)
+	first, err := getChannelDailyCostSnapshot(33)
+	require.NoError(t, err)
+	cached, _ := channelDailyCostSnapshotCache.Load(33)
+	entry := cached.(channelDailyCostSnapshotCacheEntry)
+	entry.ExpiresAt = time.Now().Add(time.Second)
+	channelDailyCostSnapshotCache.Store(33, entry)
+	entered, proceed := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:blocked_refresh", func(tx *gorm.DB) {
+		if tx.Statement.Schema != nil && tx.Statement.Schema.Name == "ChannelRatioMonitor" {
+			once.Do(func() { close(entered); <-proceed })
+		}
+	}))
+	defer db.Callback().Query().Remove("test:blocked_refresh")
+	second, err := getChannelDailyCostSnapshot(33)
+	require.NoError(t, err)
+	assert.Equal(t, first.CostRatioCNY, second.CostRatioCNY)
+	<-entered
+	pending := loadChannelDailyCostSnapshot(33, entry.Version, true)
+	InvalidateChannelDailyCostSnapshot(33)
+	close(proceed)
+	<-pending
+	_, ok := loadChannelDailyCostSnapshotFromCache(33, channelDailyCostSnapshotVersion(33).Load())
+	assert.False(t, ok)
+	fresh, err := getChannelDailyCostSnapshot(33)
+	require.NoError(t, err)
+	assert.True(t, fresh.Configured)
+}

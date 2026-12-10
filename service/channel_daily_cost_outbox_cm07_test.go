@@ -925,3 +925,46 @@ func TestCM07ChannelDailyCostOverflowDoesNotBlockValidOutboxEvents(t *testing.T)
 	assert.Equal(t, int64(1), reliableStats.LedgerFailed)
 	assert.Equal(t, int64(1), reliableStats.OutboxPending)
 }
+
+func TestChannelDailyCostPublishBackoffKeepsDurableFallback(t *testing.T) {
+	db, server, client := setupCM07ChannelDailyCostOutboxTest(t)
+	server.SetError("ERR Redis unavailable")
+	require.NoError(t, publishChannelDailyCostReliableEvent(t.Context(), newCM07ChannelDailyCostDelta("backoff-first", 7, 123)))
+	server.SetError("")
+	require.NoError(t, publishChannelDailyCostReliableEvent(t.Context(), newCM07ChannelDailyCostDelta("backoff-second", 7, 456)))
+	assert.Zero(t, client.XLen(t.Context(), ChannelDailyCostRedisStream).Val())
+	var count int64
+	require.NoError(t, db.Model(&model.ChannelDailyCostOutbox{}).Count(&count).Error)
+	assert.EqualValues(t, 2, count)
+	channelDailyCostPublisherBackoff.Lock()
+	channelDailyCostPublisherBackoff.retryAt = time.Now().Add(-time.Second)
+	channelDailyCostPublisherBackoff.Unlock()
+	require.NoError(t, publishChannelDailyCostReliableEvent(t.Context(), newCM07ChannelDailyCostDelta("backoff-recovered", 7, 789)))
+	assert.EqualValues(t, 1, client.XLen(t.Context(), ChannelDailyCostRedisStream).Val())
+}
+
+func TestChannelDailyCostPublishBackoffAllowsOneRecoveryAttempt(t *testing.T) {
+	state := channelDailyCostPublishBackoff{}
+	client := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"})
+	defer client.Close()
+	now := time.Unix(1000, 0)
+	allowed, probe := state.allow(client, now)
+	require.True(t, allowed)
+	require.False(t, probe)
+	report, _ := state.complete(client, false, context.DeadlineExceeded, now)
+	assert.True(t, report)
+	state.complete(client, false, nil, now) // Earlier in-flight success must not clear backoff.
+	allowed, _ = state.allow(client, now)
+	assert.False(t, allowed)
+	allowed, probe = state.allow(client, now.Add(5*time.Second))
+	assert.True(t, allowed)
+	assert.True(t, probe)
+	allowed, _ = state.allow(client, now.Add(6*time.Second))
+	assert.False(t, allowed)
+	report, skipped := state.complete(client, true, nil, now.Add(6*time.Second))
+	assert.True(t, report)
+	assert.EqualValues(t, 2, skipped)
+	allowed, probe = state.allow(client, now.Add(6*time.Second))
+	assert.True(t, allowed)
+	assert.False(t, probe)
+}

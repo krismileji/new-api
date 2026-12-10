@@ -144,6 +144,57 @@ func channelDailyCostReliableOutboxIsActive() bool {
 	return channelDailyCostReliableOutboxEnabled() && channelDailyCostReliableOutboxActive.Load()
 }
 
+// A failed publisher backs off for five seconds. Only one real cost event
+// probes recovery after that window; all others still persist in the DB outbox.
+type channelDailyCostPublishBackoff struct {
+	sync.Mutex
+	client  *redis.Client
+	retryAt time.Time
+	probing bool
+	skipped int64
+}
+
+var channelDailyCostPublisherBackoff channelDailyCostPublishBackoff
+
+func (state *channelDailyCostPublishBackoff) allow(client *redis.Client, now time.Time) (bool, bool) {
+	state.Lock()
+	defer state.Unlock()
+	if state.client != client {
+		state.client, state.retryAt, state.probing, state.skipped = client, time.Time{}, false, 0
+	}
+	if state.retryAt.IsZero() {
+		return true, false
+	}
+	if now.Before(state.retryAt) || state.probing {
+		state.skipped++
+		return false, false
+	}
+	state.probing = true
+	return true, true
+}
+
+func (state *channelDailyCostPublishBackoff) complete(client *redis.Client, probe bool, err error, now time.Time) (bool, int64) {
+	state.Lock()
+	defer state.Unlock()
+	if state.client != client {
+		return false, 0
+	}
+	if err == nil {
+		if !probe {
+			return false, 0
+		} // An earlier success cannot undo a newer failure.
+		skipped := state.skipped
+		state.retryAt, state.probing, state.skipped = time.Time{}, false, 0
+		return true, skipped
+	}
+	if !state.retryAt.IsZero() && !probe {
+		return false, 0
+	}
+	skipped := state.skipped
+	state.retryAt, state.probing, state.skipped = now.Add(5*time.Second), false, 0
+	return true, skipped
+}
+
 func publishChannelDailyCostReliableEvent(ctx context.Context, delta model.ChannelDailyCostDelta) error {
 	delta.EventId = strings.TrimSpace(delta.EventId)
 	if delta.EventId == "" || len(delta.EventId) > model.ChannelDailyCostOutboxEventIDMaxLength {
@@ -161,7 +212,11 @@ func publishChannelDailyCostReliableEvent(ctx context.Context, delta model.Chann
 	}
 
 	client := common.RedisMonitorWriteClient()
+	allowed, probe := false, false
 	if common.RedisEnabled && client != nil {
+		allowed, probe = channelDailyCostPublisherBackoff.allow(client, time.Now())
+	}
+	if allowed {
 		publishCtx, cancel := context.WithTimeout(context.WithoutCancel(nonNilContext(ctx)), channelDailyCostOutboxPublishTimeout)
 		_, publishErr := client.XAdd(publishCtx, &redis.XAddArgs{
 			Stream: ChannelDailyCostRedisStream,
@@ -172,11 +227,17 @@ func publishChannelDailyCostReliableEvent(ctx context.Context, delta model.Chann
 			},
 		}).Result()
 		cancel()
+		report, skipped := channelDailyCostPublisherBackoff.complete(client, probe, publishErr, time.Now())
 		if publishErr == nil {
 			channelDailyCostReliableStatsState.streamPublished.Add(1)
+			if report {
+				logger.LogWarn(ctx, "渠道成本 Redis 写入已恢复，退避期间跳过 %d 次 Redis 尝试并改走数据库保存", skipped)
+			}
 			return nil
 		}
-		logger.LogWarn(ctx, fmt.Sprintf("渠道成本 Stream 写入失败，切换到数据库 outbox: %v", publishErr))
+		if report {
+			logger.LogWarn(ctx, "渠道成本 Redis 写入失败，暂停尝试 5 秒并切换数据库保存；期间已跳过 %d 次 Redis 尝试: %v", skipped, publishErr)
+		}
 	}
 
 	fallbackCtx, cancel := context.WithTimeout(context.WithoutCancel(nonNilContext(ctx)), channelDailyCostOutboxDBFallbackTimeout)

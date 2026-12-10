@@ -11,6 +11,8 @@ import (
 	"github.com/QuantumNous/new-api/service"
 )
 
+const captureRequestJSONLimit = 4 << 20
+
 type captureBuffer struct {
 	bytes.Buffer
 	truncated bool
@@ -149,6 +151,11 @@ func recordCaptureRequest(record *service.ContentCaptureRecord, storage common.B
 		}
 	}
 
+	if storage.Size() > captureRequestJSONLimit {
+		record.RequestText = "（请求超过抓取解析上限，仅记录大小）"
+		record.RequestTextTruncated = true
+		return
+	}
 	var request struct {
 		Messages []captureMessage `json:"messages"`
 		Input    captureInput     `json:"input"`

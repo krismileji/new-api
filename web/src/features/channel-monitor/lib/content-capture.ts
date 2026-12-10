@@ -46,6 +46,7 @@ export type ContentCaptureRecord = ContentCaptureSummary & {
 export type ContentCaptureState = {
   config: ContentCaptureConfig
   items: ContentCaptureSummary[]
+  skipped_count?: number
 }
 
 const endpoint = '/api/channel_monitor/content-capture'

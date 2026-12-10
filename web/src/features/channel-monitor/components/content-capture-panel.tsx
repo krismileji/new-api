@@ -280,7 +280,7 @@ export function ContentCapturePanel() {
       />
       <dl
         aria-label='抓取数据概览'
-        className='grid grid-cols-2 gap-2 sm:grid-cols-5'
+        className='grid grid-cols-2 gap-2 sm:grid-cols-3'
       >
         {(
           [
@@ -289,6 +289,7 @@ export function ContentCapturePanel() {
             ['涉及模型', overview.models],
             ['流式请求', overview.streams],
             ['失败请求', overview.failures],
+            ['本机跳过抓取', capture.data.skipped_count ?? 0],
           ] as const
         ).map(([label, value]) => (
           <div key={label} className='bg-muted/30 rounded-lg border px-3 py-2'>
@@ -299,6 +300,7 @@ export function ContentCapturePanel() {
           </div>
         ))}
       </dl>
+      <p className='text-muted-foreground text-xs'>当前进程启动以来累计，服务重启后清零，其他实例的跳过数量不包含在内。该计数只影响抓取完整性，不影响用户请求。</p>
       {users.length > 0 && (
         <section className='space-y-2'>
           <h3 className='font-medium'>按用户汇总（当前已记录）</h3>

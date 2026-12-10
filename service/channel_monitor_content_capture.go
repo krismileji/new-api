@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -25,6 +26,14 @@ const (
 	contentCapturePreviewBytes   = 300
 	contentCaptureConfigCacheTTL = 2 * time.Second
 )
+
+var contentCaptureSkipped atomic.Uint64
+
+// RecordContentCaptureSkipped counts requests skipped by the local safety cap.
+func RecordContentCaptureSkipped() { contentCaptureSkipped.Add(1) }
+
+// ContentCaptureSkippedCount reports skips since this process started.
+func ContentCaptureSkippedCount() uint64 { return contentCaptureSkipped.Load() }
 
 var ErrContentCaptureRedisRequired = errors.New("请求内容抓取需要启用 Redis")
 
@@ -77,39 +86,56 @@ type ContentCaptureBodies struct {
 	ResponseTextTruncated bool   `json:"response_text_truncated,omitempty"`
 }
 
+// Serialize management writes without holding the request snapshot lock.
+var contentCaptureManagement sync.Mutex
+
 var contentCaptureCache struct {
 	sync.Mutex
 	config    ContentCaptureConfig
 	refreshed time.Time
+	revision  uint64
 }
 
-// CachedContentCaptureConfig is read on every relay request, so each instance
-// asks Redis at most once per cache window. Errors read as disabled.
+// CachedContentCaptureConfig never performs I/O on the relay path.
+// Expired snapshots fail closed until the background refresh completes.
 func CachedContentCaptureConfig() ContentCaptureConfig {
 	if !common.RedisEnabled {
 		return ContentCaptureConfig{}
 	}
 	contentCaptureCache.Lock()
 	defer contentCaptureCache.Unlock()
-	now := time.Now()
-	if now.Sub(contentCaptureCache.refreshed) < contentCaptureConfigCacheTTL {
-		return contentCaptureCache.config
+	config := contentCaptureCache.config
+	if time.Since(contentCaptureCache.refreshed) >= contentCaptureConfigCacheTTL || config.ExpiresAt <= time.Now().Unix() {
+		return ContentCaptureConfig{}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	defer cancel()
-	config, err := GetContentCaptureConfig(ctx)
-	if err != nil {
-		config = ContentCaptureConfig{}
-	}
-	contentCaptureCache.config = config
-	contentCaptureCache.refreshed = now
 	return config
 }
 
-func resetContentCaptureCache() {
-	contentCaptureCache.Lock()
-	contentCaptureCache.refreshed = time.Time{}
-	contentCaptureCache.Unlock()
+func runContentCaptureConfigRefresh(ctx context.Context) {
+	ticker := time.NewTicker(contentCaptureConfigCacheTTL / 2)
+	defer ticker.Stop()
+	for {
+		contentCaptureCache.Lock()
+		revision := contentCaptureCache.revision
+		contentCaptureCache.Unlock()
+		readCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		config, err := GetContentCaptureConfig(readCtx)
+		cancel()
+		if err != nil {
+			config = ContentCaptureConfig{}
+		}
+		contentCaptureCache.Lock()
+		if revision == contentCaptureCache.revision && ctx.Err() == nil {
+			contentCaptureCache.config = config
+			contentCaptureCache.refreshed = time.Now()
+		}
+		contentCaptureCache.Unlock()
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 func GetContentCaptureConfig(ctx context.Context) (ContentCaptureConfig, error) {
@@ -189,6 +215,8 @@ func contentCaptureKeys() []string {
 // EnableContentCapture starts a session, or updates the limits of the active
 // one. The whole capture expires after hours even if nobody turns it off.
 func EnableContentCapture(ctx context.Context, limit, maxBodyKB, hours int, captureRaw bool) (ContentCaptureConfig, error) {
+	contentCaptureManagement.Lock()
+	defer contentCaptureManagement.Unlock()
 	if !common.RedisEnabled {
 		return ContentCaptureConfig{}, ErrContentCaptureRedisRequired
 	}
@@ -200,20 +228,31 @@ func EnableContentCapture(ctx context.Context, limit, maxBodyKB, hours int, capt
 	}
 	_, err := contentCaptureEnableScript.Run(ctx, common.RedisMonitorWriteClient(), contentCaptureKeys(),
 		common.GetUUID(), limit, maxBodyKB, now.Unix(), now.Add(ttl).Unix(), int64(ttl.Seconds()), raw).Result()
-	resetContentCaptureCache()
 	if err != nil {
 		return ContentCaptureConfig{}, err
 	}
-	return GetContentCaptureConfig(ctx)
+	config, err := GetContentCaptureConfig(ctx)
+	contentCaptureCache.Lock()
+	contentCaptureCache.revision++
+	contentCaptureCache.config = config
+	contentCaptureCache.refreshed = time.Now()
+	contentCaptureCache.Unlock()
+	return config, err
 }
 
 // DisableContentCapture removes the session and every captured record.
 func DisableContentCapture(ctx context.Context) error {
+	contentCaptureManagement.Lock()
+	defer contentCaptureManagement.Unlock()
 	if !common.RedisEnabled {
 		return ErrContentCaptureRedisRequired
 	}
 	err := common.RedisMonitorWriteClient().Del(ctx, contentCaptureKeys()...).Err()
-	resetContentCaptureCache()
+	contentCaptureCache.Lock()
+	contentCaptureCache.revision++
+	contentCaptureCache.config = ContentCaptureConfig{}
+	contentCaptureCache.refreshed = time.Now()
+	contentCaptureCache.Unlock()
 	return err
 }
 

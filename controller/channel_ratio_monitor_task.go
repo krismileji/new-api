@@ -1314,6 +1314,7 @@ func collectChannelRatioMonitorRound(ctx context.Context, reportProgress func(pr
 					model.CaptureChannelMonitorStatus(channel),
 					common.ChannelStatusAutoDisabled,
 					channelMonitorUpdateFailureDisableReason,
+					model.ChannelMonitorReasonUpdateFailure,
 				)
 				if disableErr != nil {
 					logger.LogWarn(ctx, fmt.Sprintf("channel ratio monitor: channel_id=%d automatic disable failed: %v", channel.Id, disableErr))

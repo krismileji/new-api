@@ -39,6 +39,10 @@ var tokenConcurrencyLocal = struct {
 }{counts: make(map[int]int)}
 
 var tokenConcurrencyUncertainUntil atomic.Int64
+var tokenConcurrencyUntracked atomic.Int64
+
+// Bound pending telemetry work, including long-lived streams.
+var tokenConcurrencyWorkers = make(chan struct{}, 4096)
 
 // TrackTokenConcurrency observes requests; telemetry failures never reject them.
 // Its returned release is safe after cancellation and on repeated calls.
@@ -68,6 +72,15 @@ func TrackTokenConcurrency(ctx context.Context, tokenID int) func() {
 			tokenConcurrencyUncertainUntil.Store(time.Now().Add(tokenConcurrencyTTL).UnixMilli())
 			return func() {}
 		}
+		workers := tokenConcurrencyWorkers
+		select {
+		case workers <- struct{}{}:
+		default:
+			tokenConcurrencyUntracked.Add(1)
+			release := func() { once.Do(func() { tokenConcurrencyUntracked.Add(-1) }) }
+			stopCancel := context.AfterFunc(ctx, release)
+			return func() { stopCancel(); release() }
+		}
 		key := "tokenConcurrency:v1:active:" + strconv.Itoa(tokenID)
 		member := uuid.NewString()
 		renew := func() {
@@ -77,10 +90,22 @@ func TrackTokenConcurrency(ctx context.Context, tokenID int) func() {
 				tokenConcurrencyUncertainUntil.Store(time.Now().Add(tokenConcurrencyTTL).UnixMilli())
 			}
 		}
-		renew()
-		stop, done := make(chan struct{}), make(chan struct{})
+		stop := make(chan struct{})
 		go func() {
-			defer close(done)
+			defer func() { <-workers }()
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			renew()
+			defer func() {
+				opCtx, cancel := context.WithTimeout(context.Background(), tokenConcurrencyTimeout)
+				defer cancel()
+				if err := client.ZRem(opCtx, key, member).Err(); err != nil {
+					tokenConcurrencyUncertainUntil.Store(time.Now().Add(tokenConcurrencyTTL).UnixMilli())
+				}
+			}()
 			ticker := time.NewTicker(30 * time.Second)
 			defer ticker.Stop()
 			for {
@@ -95,12 +120,6 @@ func TrackTokenConcurrency(ctx context.Context, tokenID int) func() {
 		release = func() {
 			once.Do(func() {
 				close(stop)
-				<-done // A late heartbeat must not resurrect a released request.
-				opCtx, cancel := context.WithTimeout(context.Background(), tokenConcurrencyTimeout)
-				defer cancel()
-				if err := client.ZRem(opCtx, key, member).Err(); err != nil {
-					tokenConcurrencyUncertainUntil.Store(time.Now().Add(tokenConcurrencyTTL).UnixMilli())
-				}
 			})
 		}
 	}
@@ -119,7 +138,7 @@ func GetTokenConcurrency(ctx context.Context, ids []int) (map[int]int, error) {
 		return counts, nil
 	}
 	client := common.RedisMonitorReadClient()
-	if client == nil || tokenConcurrencyUncertainUntil.Load() > time.Now().UnixMilli() {
+	if client == nil || tokenConcurrencyUntracked.Load() > 0 || tokenConcurrencyUncertainUntil.Load() > time.Now().UnixMilli() {
 		return nil, errors.New("并发统计尚未恢复")
 	}
 	opCtx, cancel := context.WithTimeout(ctx, time.Second)

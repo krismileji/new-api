@@ -300,3 +300,75 @@ func TestContentCaptureConversationFormats(t *testing.T) {
 		})
 	}
 }
+
+func TestContentCaptureResourceLimitsPreserveClientResponse(t *testing.T) {
+	t.Run("oversized input", func(t *testing.T) {
+		storage, err := common.CreateBodyStorage([]byte(`{"input":"` + strings.Repeat("x", captureRequestJSONLimit) + `"}`))
+		require.NoError(t, err)
+		defer storage.Close()
+		var record service.ContentCaptureRecord
+		recordCaptureRequest(&record, storage, "application/json", 1024, false)
+		assert.Equal(t, "（请求超过抓取解析上限，仅记录大小）", record.RequestText)
+		assert.True(t, record.RequestTextTruncated)
+	})
+	t.Run("stream capture stops but forwarding continues", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Header("Content-Type", "text/event-stream")
+		writer := capturedResponseWriter{ResponseWriter: c.Writer, limit: 4}
+		first := `data: {"choices":[{"delta":{"content":"abcd"}}]}` + "\n\n"
+		tail := `data: {"choices":[{"delta":{"content":"efgh"}}]}` + "\n\n"
+		_, err := writer.WriteString(first)
+		require.NoError(t, err)
+		_, err = writer.WriteString(tail)
+		require.NoError(t, err)
+		var record service.ContentCaptureRecord
+		writer.recordResponse(&record)
+		assert.Equal(t, first+tail, recorder.Body.String())
+		assert.Equal(t, "abcd", record.ResponseText)
+		assert.True(t, record.ResponseTextTruncated)
+		assert.True(t, writer.sse.stopped)
+	})
+	t.Run("saturated capture bypasses extraction", func(t *testing.T) {
+		useContentCaptureRedis(t)
+		_, err := service.EnableContentCapture(t.Context(), 10, 1, 1, false)
+		require.NoError(t, err)
+		original := contentCaptureSlots
+		contentCaptureSlots = make(chan struct{}, 1)
+		contentCaptureSlots <- struct{}{}
+		defer func() { contentCaptureSlots = original }()
+		before := service.ContentCaptureSkippedCount()
+		engine := gin.New()
+		engine.Use(ChannelMonitorContentCapture())
+		engine.POST("/v1/responses", func(c *gin.Context) {
+			_, wrapped := c.Writer.(*capturedResponseWriter)
+			assert.False(t, wrapped)
+			c.String(200, "complete response")
+		})
+		recorder := httptest.NewRecorder()
+		engine.ServeHTTP(recorder, httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{"input":"hi"}`)))
+		assert.Equal(t, 200, recorder.Code)
+		assert.Equal(t, "complete response", recorder.Body.String())
+		assert.Equal(t, before+1, service.ContentCaptureSkippedCount())
+	})
+}
+
+func TestContentCaptureStreamBudgetStopsReasoningOnlyStream(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Header("Content-Type", "text/event-stream")
+	writer := capturedResponseWriter{ResponseWriter: c.Writer, limit: 1024}
+	// An upstream stream may emit unlimited comments/reasoning without visible text.
+	prefix := ":" + strings.Repeat("x", captureStreamParseLimit) + "\n\n"
+	_, err := writer.WriteString(prefix)
+	require.NoError(t, err)
+	tail := `data: {"choices":[{"delta":{"content":"late text"}}]}` + "\n\n"
+	_, err = writer.WriteString(tail)
+	require.NoError(t, err)
+	var record service.ContentCaptureRecord
+	writer.recordResponse(&record)
+	assert.True(t, record.ResponseTextTruncated)
+	assert.NotContains(t, record.ResponseText, "late text")
+	assert.Equal(t, prefix+tail, recorder.Body.String())
+	assert.LessOrEqual(t, writer.sse.parsedBytes, captureStreamParseLimit)
+}

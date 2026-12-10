@@ -13,6 +13,7 @@ import (
 // Bound temporary JSON parsing memory independently of the saved text limit.
 // On SSE streams this applies per event, so a large event cannot hide later ones.
 const captureResponseJSONLimit = 4 << 20
+const captureStreamParseLimit = 8 << 20
 
 type capturedResponseWriter struct {
 	gin.ResponseWriter
@@ -98,14 +99,30 @@ func (w *capturedResponseWriter) recordResponse(record *service.ContentCaptureRe
 }
 
 type captureSSE struct {
-	line    captureBuffer
-	data    captureBuffer
-	skipped bool
+	line        captureBuffer
+	data        captureBuffer
+	skipped     bool
+	stopped     bool
+	parsedBytes int
 }
 
 func (s *captureSSE) write(p []byte, output *captureResponseText, limit int) {
 	for len(p) > 0 {
+		if s.stopped || output.text.Len() >= limit || s.parsedBytes >= captureStreamParseLimit {
+			s.skipped, s.stopped = true, true
+			s.line, s.data = captureBuffer{}, captureBuffer{}
+			return
+		}
+		remaining := captureStreamParseLimit - s.parsedBytes
+		if len(p) > remaining {
+			p = p[:remaining]
+			s.skipped = true
+		}
 		line, rest, complete := bytes.Cut(p, []byte("\n"))
+		s.parsedBytes += len(line)
+		if complete {
+			s.parsedBytes++
+		}
 		s.line.append(line, captureResponseJSONLimit)
 		if !complete {
 			return
@@ -157,6 +174,9 @@ func (b *captureBuffer) resetEventBuffer() {
 }
 
 func (s *captureSSE) flush(output *captureResponseText, limit int) {
+	if s.stopped || (s.skipped && s.parsedBytes >= captureStreamParseLimit) {
+		return
+	}
 	if s.line.Len() > 0 {
 		s.finishLine(output, limit)
 	}

@@ -90,7 +90,12 @@ export function EditChannelConcurrencyLimitDialog(
   })
 
   return (
-    <Dialog open={props.open} onOpenChange={props.onOpenChange}>
+    <Dialog
+      open={props.open}
+      onOpenChange={(open) => {
+        if (!mutation.isPending) props.onOpenChange(open)
+      }}
+    >
       <DialogContent className='sm:max-w-md'>
         <DialogHeader>
           <DialogTitle>设置渠道并发限制</DialogTitle>
@@ -109,6 +114,7 @@ export function EditChannelConcurrencyLimitDialog(
                   <FormLabel>最大并发请求数</FormLabel>
                   <FormControl>
                     <Input
+                      disabled={mutation.isPending}
                       type='number'
                       min={0}
                       max={MAX_CHANNEL_CONCURRENCY_LIMIT}
@@ -138,6 +144,7 @@ export function EditChannelConcurrencyLimitDialog(
                   <FormLabel>每分钟最大请求数（RPM）</FormLabel>
                   <FormControl>
                     <Input
+                      disabled={mutation.isPending}
                       type='number'
                       min={0}
                       max={MAX_CHANNEL_RPM_LIMIT}

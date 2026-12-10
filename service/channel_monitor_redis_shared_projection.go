@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -614,7 +615,7 @@ func (projection *ChannelMonitorRedisSharedProjection) WriteChannelMonitorEvents
 					return err
 				}
 			}
-			if err := channelMonitorRedisSharedValidateWriteKeys(opCtx, tx, writeHashKeys, markerKeys); err != nil {
+			if err := channelMonitorRedisSharedValidateWriteKeys(opCtx, tx, writeHashKeys, markerKeys, channelMonitorRedisSharedWriteFields(events, states)); err != nil {
 				return err
 			}
 			dailyCostDatabaseSnapshots, dailySuccessDatabaseThrough, err := projection.loadDailyDatabaseMarkers(opCtx, tx, writeHashKeys)
@@ -749,7 +750,7 @@ func channelMonitorRedisSharedWriteKeys(events []model.ChannelMonitorEvent, stat
 }
 
 var channelMonitorRedisSharedIntegerMetrics = map[string]struct{}{
-	channelMonitorRedisSharedMetricEventCount: {}, channelMonitorRedisSharedMetricBusinessRequests: {},
+	"revision": {}, channelMonitorRedisSharedMetricEventCount: {}, channelMonitorRedisSharedMetricBusinessRequests: {},
 	channelMonitorRedisSharedMetricActualSuccess: {}, channelMonitorRedisSharedMetricActualFailure: {},
 	channelMonitorRedisSharedMetricFinalSuccess: {}, channelMonitorRedisSharedMetricFinalFailure: {},
 	channelMonitorRedisSharedMetricFirstTokenSamples: {}, channelMonitorRedisSharedMetricAttemptDurationSamples: {},
@@ -782,7 +783,69 @@ var channelMonitorRedisSharedCostIntegerFields = map[string]struct{}{
 	channelMonitorRedisSharedCostEventSequence: {}, channelMonitorRedisSharedCostCreatedAt: {},
 }
 
-func channelMonitorRedisSharedValidateWriteKeys(ctx context.Context, tx *redis.Tx, hashKeys, markerKeys []string) error {
+// Collect the affected scopes, including the old scopes of corrected costs.
+// Validate all known numeric metrics in those scopes before queuing writes.
+func channelMonitorRedisSharedWriteFields(events []model.ChannelMonitorEvent, states map[string]channelMonitorRedisSharedCostState) map[string][]string {
+	scopes := make(map[string]map[string]struct{})
+	add := func(key string, values ...string) {
+		if scopes[key] == nil {
+			scopes[key] = make(map[string]struct{})
+		}
+		for _, value := range values {
+			scopes[key][value] = struct{}{}
+		}
+		scopes[key][channelMonitorRedisSharedScopeMetadata] = struct{}{}
+	}
+	addCost := func(state channelMonitorRedisSharedCostState) {
+		add(ChannelMonitorRedisCostDayKey(state.DayStart), channelMonitorRedisSharedScopes(state.ChannelID, state.Model, state.Group, state.APIKeyID)...)
+		if state.MinuteStart != 0 {
+			add(ChannelMonitorRedisDashboardMinuteKey(state.MinuteStart), channelMonitorRedisSharedDashboardScopes(state.ChannelID, state.Model, state.Group, state.APIKeyID)...)
+		}
+	}
+	metrics := make(map[string]struct{})
+	for metric := range channelMonitorRedisSharedIntegerMetrics {
+		metrics[metric] = struct{}{}
+	}
+	for metric := range channelMonitorRedisSharedFloatMetrics {
+		metrics[metric] = struct{}{}
+	}
+	metrics["revision"] = struct{}{}
+	for _, event := range events {
+		key := ChannelMonitorRedisDashboardMinuteKey(event.OccurredAt - event.OccurredAt%60)
+		add(key, channelMonitorRedisSharedScopeMetadata)
+		if event.Source == model.ChannelMonitorEventSourceBusiness {
+			add(key, channelMonitorRedisSharedDashboardScopes(event.ChannelId, event.ModelName, event.GroupName, event.APIKeyId)...)
+			add(key, channelMonitorRedisSharedScopePerformance)
+			code := 0
+			if event.StatusCode != nil {
+				code = *event.StatusCode
+			}
+			add(key, channelMonitorRedisSharedScopeFailure+":"+channelMonitorRedisSharedFailureIdentity(event.ChannelId, event.ModelName, event.GroupName, code, event.ErrorType, event.ErrorCode))
+			add(ChannelMonitorRedisSuccessDayKey(model.ChannelDailyCostDayStart(event.OccurredAt)), channelMonitorRedisSuccessDayScopes(event)...)
+		}
+		for metric := range requestStatsEventMetrics(event) {
+			metrics[requestStatsMetricPrefix+metric] = struct{}{}
+		}
+		if previous, ok := states[channelMonitorRealtimeCostEventId(event)]; ok {
+			addCost(previous)
+		}
+		if !event.FinalRetrySummary && event.CostStatus != model.ChannelMonitorEventCostNone {
+			addCost(channelMonitorRedisSharedCostStateFromEvent("", event))
+		}
+	}
+	fields := make(map[string][]string, len(scopes))
+	for key, keyScopes := range scopes {
+		for scope := range keyScopes {
+			for metric := range metrics {
+				fields[key] = append(fields[key], scope+":"+metric)
+			}
+		}
+		slices.Sort(fields[key])
+	}
+	return fields
+}
+
+func channelMonitorRedisSharedValidateWriteKeys(ctx context.Context, tx *redis.Tx, hashKeys, markerKeys []string, fields map[string][]string) error {
 	for _, key := range markerKeys {
 		typeName, err := tx.Type(ctx, key).Result()
 		if err != nil {
@@ -800,11 +863,15 @@ func channelMonitorRedisSharedValidateWriteKeys(ctx context.Context, tx *redis.T
 		if typeName != "none" && typeName != "hash" {
 			return fmt.Errorf("渠道监控 Redis 投影键类型无效: key=%s type=%s", key, typeName)
 		}
-		values, err := tx.HGetAll(ctx, key).Result()
+		values, err := tx.HMGet(ctx, key, fields[key]...).Result()
 		if err != nil {
 			return err
 		}
-		for field, raw := range values {
+		for index, value := range values {
+			if value == nil {
+				continue
+			}
+			field, raw := fields[key][index], fmt.Sprint(value)
 			metric := field
 			if index := strings.LastIndexByte(field, ':'); index >= 0 {
 				metric = field[index+1:]

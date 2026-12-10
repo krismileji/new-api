@@ -17,15 +17,17 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { render, screen, within } from '@testing-library/react'
+import { render, screen, within, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import type { ComponentProps } from 'react'
 import { assert, describe, expect, test, vi } from 'vitest'
 
+import { api } from '@/lib/api'
 import { formatTimestampToDate } from '@/lib/format'
 
 import type { ChannelMonitorItem } from '../../types'
 import { ChannelMonitorChannelView } from '../channel-monitor-channel-view'
+import { EditChannelConcurrencyLimitDialog } from '../edit-channel-concurrency-limit-dialog'
 import { UpstreamConfigDialog } from '../upstream-config-dialog'
 
 function createChannel(): ChannelMonitorItem {
@@ -171,6 +173,8 @@ describe('渠道视图的同步暂停状态', () => {
     const user = userEvent.setup()
 
     await user.tab()
+    expect(screen.getByRole('region', { name: '渠道列表' })).toHaveFocus()
+    await user.tab()
     expect(screen.getByRole('button', { name: '更新上游余额' })).toHaveFocus()
     await user.keyboard('{Enter}')
     expect(props.onFetchUpstreamBalance).toHaveBeenCalledWith(channel)
@@ -283,5 +287,105 @@ test('上游配置暂停余额同步时仅置灰阈值且重新开启后可编�
   } finally {
     view.unmount()
     queryClient.clear()
+  }
+})
+
+test('保存并发限制期间禁止继续编辑，成功后关闭', async () => {
+  const original = api.defaults.adapter
+  let complete!: () => void
+  const pending = new Promise<void>((resolve) => {
+    complete = resolve
+  })
+  api.defaults.adapter = async (config) => {
+    await pending
+    return {
+      config,
+      status: 200,
+      statusText: 'OK',
+      headers: {},
+      data: { success: true, data: {} },
+    }
+  }
+  const client = new QueryClient({
+    defaultOptions: { mutations: { retry: false } },
+  })
+  const close = vi.fn()
+  const view = render(
+    <QueryClientProvider client={client}>
+      <EditChannelConcurrencyLimitDialog
+        open
+        channel={createChannel()}
+        onOpenChange={close}
+      />
+    </QueryClientProvider>
+  )
+  try {
+    await userEvent.setup().click(screen.getByRole('button', { name: '保存' }))
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /保存/ })).toBeDisabled()
+    )
+    expect(
+      screen.getByRole('spinbutton', { name: '最大并发请求数' })
+    ).toBeDisabled()
+    expect(
+      screen.getByRole('spinbutton', { name: '每分钟最大请求数（RPM）' })
+    ).toBeDisabled()
+    complete()
+    await waitFor(() => expect(close).toHaveBeenCalledWith(false))
+  } finally {
+    complete()
+    view.unmount()
+    client.clear()
+    api.defaults.adapter = original
+  }
+})
+
+test('获取分组期间改了上游地址时不回填旧结果', async () => {
+  const original = api.defaults.adapter
+  let complete!: () => void
+  const pending = new Promise<void>((resolve) => {
+    complete = resolve
+  })
+  api.defaults.adapter = async (config) => {
+    await pending
+    return {
+      config,
+      status: 200,
+      statusText: 'OK',
+      headers: {},
+      data: {
+        success: true,
+        data: { groups: [], applied_group: 'stale-group' },
+      },
+    }
+  }
+  const client = new QueryClient({
+    defaultOptions: { mutations: { retry: false } },
+  })
+  const view = render(
+    <QueryClientProvider client={client}>
+      <UpstreamConfigDialog
+        open
+        channel={createChannel()}
+        onOpenChange={vi.fn()}
+      />
+    </QueryClientProvider>
+  )
+  try {
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('button', { name: '获取分组' }))
+    const address = screen.getByDisplayValue('https://upstream.example.com')
+    await user.clear(address)
+    await user.type(address, 'https://changed.example.com')
+    complete()
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '获取分组' })).toBeEnabled()
+    )
+    expect(screen.queryByDisplayValue('stale-group')).not.toBeInTheDocument()
+  } finally {
+    complete()
+    view.unmount()
+    client.clear()
+    api.defaults.adapter = original
   }
 })

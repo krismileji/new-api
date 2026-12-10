@@ -121,16 +121,12 @@ func startChannelStatusProbeWorker() {
 
 func runChannelStatusProbeScanOnce(ctx context.Context) error {
 	now := common.GetTimestamp()
-	timedOut, err := model.TimeoutOverdueChannelStatusProbes(now, 0)
+	timedOut, claims, err := model.ScanChannelStatusProbes(now, 0)
 	if err != nil {
 		return err
 	}
 	if timedOut > 0 {
 		model.NotifyChannelStatusProbeOverviewChanged()
-	}
-	claims, err := model.ClaimDueChannelStatusProbes(now, 0)
-	if err != nil {
-		return err
 	}
 	claims, err = deduplicateChannelStatusProbeClaims(claims)
 	if err != nil {

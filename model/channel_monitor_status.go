@@ -10,6 +10,10 @@ import (
 )
 
 const channelMonitorStatusRevisionKey = "channel_monitor_status_revision"
+const ChannelMonitorStatusReasonCodeKey = "channel_monitor_reason_code"
+const ChannelMonitorReasonUpdateFailure = "upstream_update_failed"
+const ChannelMonitorReasonLowBalance = "low_balance"
+const ChannelMonitorReasonCostRatio = "cost_ratio"
 
 type ChannelMonitorStatusSnapshot struct {
 	Status    int
@@ -44,6 +48,7 @@ func CaptureChannelMonitorStatus(channel *Channel) ChannelMonitorStatusSnapshot 
 func markChannelStatusTransition(channel *Channel) {
 	info := channel.GetOtherInfo()
 	info[channelMonitorStatusRevisionKey] = common.GetUUID()
+	delete(info, ChannelMonitorStatusReasonCodeKey)
 	channel.SetOtherInfo(info)
 }
 
@@ -67,6 +72,7 @@ func updateChannelStatusesByTag(tag string, status int) error {
 			}
 			info := channel.GetOtherInfo()
 			info["status_reason"] = "管理员标签批量操作"
+			delete(info, ChannelMonitorStatusReasonCodeKey)
 			info["status_time"] = common.GetTimestamp()
 			info[channelMonitorStatusRevisionKey] = common.GetUUID()
 			encodedInfo, err := common.Marshal(info)
@@ -146,9 +152,10 @@ func UpdateChannelMonitorStatusIfSnapshotRevision(
 	expected ChannelMonitorStatusSnapshot,
 	status int,
 	reason string,
+	reasonCode ...string,
 ) (changed bool, revisionCurrent bool, applied ChannelMonitorStatusSnapshot, err error) {
 	return updateChannelMonitorStatusIfCurrent(
-		channelId, &expectedRevision, expected, true, status, reason,
+		channelId, &expectedRevision, expected, true, status, reason, reasonCode...,
 	)
 }
 
@@ -159,6 +166,7 @@ func updateChannelMonitorStatusIfCurrent(
 	guardTransition bool,
 	status int,
 	reason string,
+	reasonCode ...string,
 ) (changed bool, revisionCurrent bool, applied ChannelMonitorStatusSnapshot, err error) {
 	channelStatusLock.Lock()
 	defer channelStatusLock.Unlock()
@@ -216,6 +224,10 @@ func updateChannelMonitorStatusIfCurrent(
 
 		info := channel.GetOtherInfo()
 		info["status_reason"] = reason
+		delete(info, ChannelMonitorStatusReasonCodeKey)
+		if status == common.ChannelStatusAutoDisabled && len(reasonCode) > 0 {
+			info[ChannelMonitorStatusReasonCodeKey] = reasonCode[0]
+		}
 		info["status_time"] = common.GetTimestamp()
 		info[channelMonitorStatusRevisionKey] = common.GetUUID()
 		encodedInfo, marshalErr := common.Marshal(info)

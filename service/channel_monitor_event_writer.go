@@ -36,15 +36,16 @@ type channelMonitorEventWriterConfig struct {
 	WorkerCount            int
 	MaxAttempts            int
 	RetryDelay             time.Duration
-	DirectPublishOnFull    bool
-	PersistOverflow        bool
+	DirectPublishOnFull    bool // Deprecated: the relay path never publishes directly.
+	PersistOverflow        bool // Deprecated: background persistence is mandatory when DB is available.
 	OverflowPublishTimeout time.Duration
 }
 
 type channelMonitorEventWriter struct {
-	client channelMonitorRedisStreamAppender
-	queue  chan channelMonitorEventWriterItem
-	config channelMonitorEventWriterConfig
+	captureDone chan struct{}
+	client      channelMonitorRedisStreamAppender
+	queue       chan channelMonitorEventWriterItem
+	config      channelMonitorEventWriterConfig
 
 	runCtx       context.Context
 	cancelRun    context.CancelFunc
@@ -103,10 +104,8 @@ func StartChannelMonitorEventWriter() (*channelMonitorEventWriter, error) {
 			// Queue overflow is an allowed loss for monitoring samples. The
 			// request path must never publish directly or write an outbox row.
 			DirectPublishOnFull: false,
-			PersistOverflow: common.GetEnvOrDefaultBool(
-				"CHANNEL_MONITOR_EVENT_WRITER_PERSIST_OVERFLOW",
-				true,
-			),
+			// CHANNEL_MONITOR_EVENT_WRITER_PERSIST_OVERFLOW is obsolete.
+			PersistOverflow:        true,
 			OverflowPublishTimeout: channelMonitorEventWriterOverflowTimeout,
 		},
 	)
@@ -116,6 +115,7 @@ func StartChannelMonitorEventWriter() (*channelMonitorEventWriter, error) {
 	}
 	configCancel()
 	writer.passiveDone = make(chan struct{})
+	writer.captureDone = make(chan struct{})
 	channelMonitorEventWriterState.Lock()
 	previous := channelMonitorEventWriterState.writer
 	channelMonitorEventWriterState.writer = writer
@@ -128,6 +128,7 @@ func StartChannelMonitorEventWriter() (*channelMonitorEventWriter, error) {
 		defer close(writer.passiveDone)
 		runChannelPassiveMonitor(writer.runCtx)
 	}()
+	go func() { defer close(writer.captureDone); runContentCaptureConfigRefresh(writer.runCtx) }()
 	go writer.run()
 	return writer, nil
 }
@@ -335,6 +336,9 @@ func (writer *channelMonitorEventWriter) run() {
 		writer.cancelRun()
 		if writer.passiveDone != nil {
 			<-writer.passiveDone
+		}
+		if writer.captureDone != nil {
+			<-writer.captureDone
 		}
 		close(writer.doneCh)
 	})

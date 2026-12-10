@@ -217,44 +217,50 @@ func TestTokenConcurrencyLifecycle(t *testing.T) {
 			}
 			second := service.TrackTokenConcurrency(t.Context(), id)
 			defer second()
-			counts, err := service.GetTokenConcurrency(t.Context(), []int{id, id + 1})
-			require.NoError(t, err)
-			assert.Equal(t, map[int]int{id: 2, id + 1: 0}, counts)
+			require.Eventually(t, func() bool {
+				counts, err := service.GetTokenConcurrency(t.Context(), []int{id, id + 1})
+				return err == nil && counts[id] == 2 && counts[id+1] == 0
+			}, time.Second, time.Millisecond)
 			first()
 			first()
-			counts, err = service.GetTokenConcurrency(t.Context(), []int{id})
-			require.NoError(t, err)
-			assert.Equal(t, 1, counts[id])
+			require.Eventually(t, func() bool {
+				counts, err := service.GetTokenConcurrency(t.Context(), []int{id})
+				return err == nil && counts[id] == 1
+			}, time.Second, time.Millisecond)
 			second()
 			if backend != "memory" {
 				now, err := common.RDB.Time(t.Context()).Result()
 				require.NoError(t, err)
 				require.NoError(t, common.RDB.ZAdd(t.Context(), "tokenConcurrency:v1:active:1900000001", &redis.Z{Score: float64(now.Add(-3 * time.Minute).UnixMilli()), Member: "crashed-worker"}).Err())
 			}
-			counts, err = service.GetTokenConcurrency(t.Context(), []int{id})
-			require.NoError(t, err)
-			assert.Zero(t, counts[id])
+			require.Eventually(t, func() bool {
+				counts, err := service.GetTokenConcurrency(t.Context(), []int{id})
+				return err == nil && counts[id] == 0
+			}, time.Second, time.Millisecond)
 			tracker := service.NewTokenGenerationTracker(ctx, id)
 			defer tracker.Close()
 			for _, event := range []string{`{"type":"session.created"}`, `{"type":"response.created","response":{"id":"r1"}}`, `{"type":"response.created","response":{"id":"r1"}}`, `{"type":"response.created","response":{"id":"vad"}}`, `{"type":"error","error":{"event_id":"unrelated"}}`} {
 				tracker.Observe([]byte(event))
 			}
-			counts, err = service.GetTokenConcurrency(t.Context(), []int{id})
-			require.NoError(t, err)
-			assert.Equal(t, 2, counts[id])
+			require.Eventually(t, func() bool {
+				counts, err := service.GetTokenConcurrency(t.Context(), []int{id})
+				return err == nil && counts[id] == 2
+			}, time.Second, time.Millisecond)
 			tracker.Observe([]byte(`{"type":"response.done","response":{"id":"r1"}}`))
-			counts, err = service.GetTokenConcurrency(t.Context(), []int{id})
-			require.NoError(t, err)
-			assert.Equal(t, 1, counts[id])
+			require.Eventually(t, func() bool {
+				counts, err := service.GetTokenConcurrency(t.Context(), []int{id})
+				return err == nil && counts[id] == 1
+			}, time.Second, time.Millisecond)
 			cancel()
 			tracker.Close()
 			tracker.Close()
-			counts, err = service.GetTokenConcurrency(t.Context(), []int{id})
-			require.NoError(t, err)
-			assert.Zero(t, counts[id])
+			require.Eventually(t, func() bool {
+				counts, err := service.GetTokenConcurrency(t.Context(), []int{id})
+				return err == nil && counts[id] == 0
+			}, time.Second, time.Millisecond)
 			if backend != "memory" {
 				require.NoError(t, common.RDB.Close())
-				_, err = service.GetTokenConcurrency(t.Context(), []int{id})
+				_, err := service.GetTokenConcurrency(t.Context(), []int{id})
 				assert.Error(t, err)
 			}
 		})
