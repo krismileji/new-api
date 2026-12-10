@@ -3482,6 +3482,94 @@ func TestListChannelMonitorUpstreamGroupsUsesSavedSub2APIToken(t *testing.T) {
 	assert.Equal(t, "jwt-token", monitor.UpstreamAccessToken)
 }
 
+func TestListChannelMonitorUpstreamGroupsBusyAccount(t *testing.T) {
+	for _, engine := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(engine, func(t *testing.T) {
+			db := setupChannelMonitorCustomActionRefreshDB(t, engine)
+			disableChannelMonitorSSRFProtection(t)
+			require.NoError(t, db.AutoMigrate(&model.ChannelMonitorUpstreamAccount{}))
+			t.Cleanup(func() { assert.NoError(t, db.Migrator().DropTable(&model.ChannelMonitorUpstreamAccount{})) })
+			var upstreamRequests atomic.Int32
+			var account model.ChannelMonitorUpstreamAccount
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				upstreamRequests.Add(1)
+				stored, err := model.GetChannelMonitorUpstreamAccount(r.Context(), account.ID)
+				if !assert.NoError(t, err) {
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				assert.NotEmpty(t, stored.LeaseID, "上游请求必须持有账户锁")
+				assert.NotEqual(t, "background-task", stored.LeaseID)
+				assert.Greater(t, stored.LeaseUntil, common.GetTimestamp())
+				assert.Equal(t, "Bearer account-token", r.Header.Get("Authorization"))
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/api/v1/groups/available":
+					_, _ = w.Write([]byte(`{"code":0,"data":[{"id":7,"name":"vip","rate_multiplier":1.25}]}`))
+				case "/api/v1/groups/rates":
+					_, _ = w.Write([]byte(`{"code":0,"data":{}}`))
+				case "/api/v1/keys":
+					_, _ = w.Write([]byte(`{"code":0,"data":{"items":[{"id":99,"key":"channel-key","group_id":7}]}}`))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			settings, err := common.Marshal(model.ChannelMonitorAccountSettings{
+				UpstreamType: service.Sub2APIUpstreamType, UpstreamBaseURL: server.URL,
+				UpstreamAuthType: service.Sub2APIAuthToken, UpstreamAccessToken: "account-token",
+			})
+			require.NoError(t, err)
+			account = model.ChannelMonitorUpstreamAccount{
+				Name: "共享账户", Revision: 1, Settings: string(settings),
+				LeaseID: "background-task", LeaseUntil: common.GetTimestamp() + 300,
+			}
+			require.NoError(t, db.Create(&account).Error)
+			baseURL := server.URL
+			require.NoError(t, db.Create(&model.Channel{Id: 20, Name: "sub2api", Key: "channel-key", BaseURL: &baseURL, Group: "default", Status: common.ChannelStatusEnabled}).Error)
+			require.NoError(t, db.Create(&model.ChannelRatioMonitor{
+				ChannelId: 20, UpstreamType: service.Sub2APIUpstreamType, UpstreamBaseURL: server.URL,
+				UpstreamAuthType: service.Sub2APIAuthToken, UpstreamAccessToken: "account-token",
+				UpstreamAccountID: account.ID, UpstreamAccountRevision: account.Revision,
+			}).Error)
+			request := map[string]any{"type": service.Sub2APIUpstreamType, "base_url": server.URL, "auth_type": service.Sub2APIAuthToken}
+			ctx, recorder := newChannelMonitorControllerContext(t, http.MethodPost, "/api/channel_monitor/channel/20/upstream/groups", request)
+			ctx.Params = gin.Params{{Key: "id", Value: "20"}}
+			// Bound the old lock-wait path so a regression fails without waiting 30 seconds.
+			requestCtx, cancel := context.WithTimeout(ctx.Request.Context(), time.Second)
+			defer cancel()
+			ctx.Request = ctx.Request.WithContext(requestCtx)
+			ListChannelMonitorUpstreamGroups(ctx)
+			var failed struct {
+				Success bool   `json:"success"`
+				Message string `json:"message"`
+			}
+			require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &failed))
+			assert.False(t, failed.Success)
+			assert.Equal(t, "上游账户正在执行其他操作，请稍后重试", failed.Message)
+			assert.Zero(t, upstreamRequests.Load())
+			stored, err := model.GetChannelMonitorUpstreamAccount(t.Context(), account.ID)
+			require.NoError(t, err)
+			assert.Equal(t, account.LeaseID, stored.LeaseID)
+			assert.Equal(t, account.LeaseUntil, stored.LeaseUntil)
+			require.NoError(t, model.ReleaseUpstreamAccountLease(t.Context(), account.ID, "background-task"))
+			ctx, recorder = newChannelMonitorControllerContext(t, http.MethodPost, "/api/channel_monitor/channel/20/upstream/groups", request)
+			ctx.Params = gin.Params{{Key: "id", Value: "20"}}
+			ListChannelMonitorUpstreamGroups(ctx)
+			var response channelMonitorUpstreamGroupsAPIResponse
+			require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+			require.True(t, response.Success, recorder.Body.String())
+			require.Len(t, response.Data.Groups, 1)
+			assert.Equal(t, "vip", response.Data.Groups[0].Name)
+			assert.Equal(t, "vip", response.Data.AppliedGroup)
+			stored, err = model.GetChannelMonitorUpstreamAccount(t.Context(), account.ID)
+			require.NoError(t, err)
+			assert.Empty(t, stored.LeaseID, "请求结束必须释放自己的账户锁")
+			assert.Zero(t, stored.LeaseUntil)
+		})
+	}
+}
+
 func TestListChannelMonitorUpstreamGroupsAcceptsUnsavedSub2APIToken(t *testing.T) {
 	db := setupChannelMonitorControllerTestDB(t)
 	disableChannelMonitorSSRFProtection(t)

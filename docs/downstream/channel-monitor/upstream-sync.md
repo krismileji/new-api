@@ -19,6 +19,8 @@
 
 Sub2API 还可以在不提供凭据的情况下读取公开版本信息，便于确认上游部署版本和接口兼容性。
 
+手动获取上游分组时，若关联的共享上游账户正在刷新余额或执行其他操作，会立即提示“上游账户正在执行其他操作，请稍后重试”。待当前操作结束后可重新获取分组。
+
 Sub2API 配置要求手动 Token 必填，Refresh Token 可选。首次配置时可从已登录的 Sub2API 面板读取 `localStorage` 中的 `auth_token` 和 `refresh_token`；监控请求默认使用手动 Token，填写 Refresh Token 后会在访问 Token 被拒绝时通过 `/api/v1/auth/refresh` 换取新 Token 并重试。上游返回新的 Refresh Token 时，服务端会按渠道配置修订号和旧凭据做条件更新，避免并发中的旧请求覆盖新配置。历史上单独保存的 Refresh Token 认证配置仍可继续读取。
 
 编辑 Sub2API 配置时可同时填写手动 Token 和 Refresh Token，并分别执行真实上游测试。手动 Token 测试只验证手动 Token；Refresh Token 测试只验证 Refresh Token。保存时 Token 是必填主凭据，Refresh Token 作为可选续期凭据一并持久化。

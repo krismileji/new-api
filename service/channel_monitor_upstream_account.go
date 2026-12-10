@@ -9,6 +9,8 @@ import (
 	"github.com/QuantumNous/new-api/model"
 )
 
+var ErrUpstreamAccountBusy = errors.New("上游账户正在执行其他操作，请稍后重试")
+
 // Account-owned queries serialize rotating credentials across nodes. A task
 // passes its existing lease, keeping metric reads and side effects in one scope.
 func LockUpstreamAccountRequest(ctx context.Context, config ChannelMonitorUpstreamConfig) (string, func(), error) {
@@ -18,6 +20,10 @@ func LockUpstreamAccountRequest(ctx context.Context, config ChannelMonitorUpstre
 // LockUpstreamAccountRequestUntil allows several reads under the same account
 // lease while a bounded monitor round is active.
 func LockUpstreamAccountRequestUntil(ctx context.Context, config ChannelMonitorUpstreamConfig, until time.Time) (string, func(), error) {
+	return lockUpstreamAccountRequest(ctx, config, until, true)
+}
+
+func lockUpstreamAccountRequest(ctx context.Context, config ChannelMonitorUpstreamConfig, until time.Time, wait bool) (string, func(), error) {
 	if config.AccountID == 0 || (config.Type == CustomUpstreamType && config.CustomConfig.Balance.Source == ChannelMonitorCustomSourceAccount) {
 		return config.AccountLeaseID, func() {}, nil
 	}
@@ -50,6 +56,9 @@ func LockUpstreamAccountRequestUntil(ctx context.Context, config ChannelMonitorU
 				defer done()
 				_ = model.ReleaseUpstreamAccountLease(finish, account.ID, token)
 			}, nil
+		}
+		if !wait {
+			return "", nil, ErrUpstreamAccountBusy
 		}
 		timer := time.NewTimer(50 * time.Millisecond)
 		select {
