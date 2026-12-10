@@ -272,7 +272,7 @@ const CHANNEL_MONITOR_SMART_SCHEDULE_SETTING_HELP = {
     constraints: '重试不依赖稳定性保护；开启保护时必须小于慢失败界限',
   }),
   fastFailureSameChannelRetry: smartScheduleSettingHelp({
-    meaning: '设定可重试快速失败在当前渠道的额外重试次数。',
+    meaning: '设定除 429 外，可重试快速失败在当前渠道的额外重试次数。',
     unit: '次',
     range: '0–10 的整数',
     defaultValue: '3',
@@ -295,6 +295,24 @@ const CHANNEL_MONITOR_SMART_SCHEDULE_SETTING_HELP = {
     defaultValue: '10',
     scheduleRelation: NEXT_OBSERVATION,
     constraints: '必须大于快速失败界限，两者之间线性增加惩罚',
+  }),
+  rateLimitSameChannelRetry: smartScheduleSettingHelp({
+    meaning: '设定当前请求收到 429 后，保持原物理渠道和原 Key 的额外重试次数。',
+    unit: '次',
+    range: '0–10 的整数',
+    defaultValue: '3',
+    scheduleRelation: NEXT_REQUEST,
+    constraints:
+      '0 表示关闭；不受快速失败界限限制，不消耗普通重试次数，用尽后按普通预算切换',
+  }),
+  rateLimitSameChannelRetryDelay: smartScheduleSettingHelp({
+    meaning: '设定每次 429 原地重试前的固定等待。',
+    unit: '毫秒',
+    range: '0–60000 的整数',
+    defaultValue: '1000',
+    scheduleRelation: NEXT_REQUEST,
+    constraints:
+      '0 表示不等待；新请求继续受全局 429 冷却控制，取消请求会中断等待',
   }),
   burstFailureWindowMinutes: smartScheduleSettingHelp({
     meaning: '设定硬保护统计近期请求的最长时间范围。',

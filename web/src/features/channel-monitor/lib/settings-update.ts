@@ -45,6 +45,10 @@ export function createChannelMonitorSettingsUpdatePayload(
         values.smartScheduleRealtimeSampleLimit,
       smart_schedule_rate_limit_cooldown_seconds:
         values.smartScheduleRateLimitCooldownSeconds,
+      smart_schedule_rate_limit_same_channel_retry_count:
+        values.smartScheduleRateLimitSameChannelRetryCount,
+      smart_schedule_rate_limit_retry_delay_ms:
+        values.smartScheduleRateLimitRetryDelayMs,
       relay_response_header_timeout_seconds:
         values.relayResponseHeaderTimeoutSeconds,
       smart_schedule_force_reset: values.smartScheduleForceReset,

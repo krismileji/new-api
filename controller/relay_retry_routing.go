@@ -5,8 +5,35 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/gin-gonic/gin"
 )
+
+// Credentials are request-local and never written to policy events or logs.
+type relayRetryCredential struct {
+	key      string
+	index    int
+	multiKey bool
+}
+
+func (credential *relayRetryCredential) available(channel *model.Channel) bool {
+	if credential == nil {
+		return true
+	}
+	if channel == nil || credential.key == "" || credential.multiKey != channel.ChannelInfo.IsMultiKey {
+		return false
+	}
+	if !credential.multiKey {
+		return channel.Key == credential.key
+	}
+	keys := channel.GetKeys()
+	if credential.index < 0 || credential.index >= len(keys) || keys[credential.index] != credential.key {
+		return false
+	}
+	status, exists := channel.ChannelInfo.MultiKeyStatusList[credential.index]
+	return !exists || status == common.ChannelStatusEnabled
+}
 
 type relayRetryRouting struct {
 	excluded                    map[int]struct{}
@@ -15,6 +42,8 @@ type relayRetryRouting struct {
 	sameChannelID               int // Reload before retry because the first-attempt channel may be a sparse context stub.
 	sameGroup                   string
 	sameChannelRetryUnavailable bool
+	sameCredential              *relayRetryCredential
+	selectedCredential          *relayRetryCredential
 }
 
 func newRelayRetryRouting() *relayRetryRouting {
@@ -31,6 +60,7 @@ func (routing *relayRetryRouting) exclude(channelID int) {
 		routing.sameChannelID = 0
 		routing.sameGroup = ""
 		routing.sameChannelRetryUnavailable = false
+		routing.sameCredential = nil
 	}
 	if _, exists := routing.excluded[channelID]; exists {
 		return
@@ -68,7 +98,35 @@ func (routing *relayRetryRouting) retrySameChannel(channel *model.Channel, group
 	routing.sameChannelID = channel.Id
 	routing.sameGroup = group
 	routing.sameChannelRetryUnavailable = false
+	routing.sameCredential = nil
 	routing.exhausted = false
+}
+
+func (routing *relayRetryRouting) keepRateLimitedCredential(c *gin.Context) {
+	routing.sameCredential = &relayRetryCredential{
+		key:      common.GetContextKeyString(c, constant.ContextKeyChannelKey),
+		index:    common.GetContextKeyInt(c, constant.ContextKeyChannelMultiKeyIndex),
+		multiKey: common.GetContextKeyBool(c, constant.ContextKeyChannelIsMultiKey),
+	}
+}
+
+func (routing *relayRetryRouting) setupContext(c *gin.Context, channel *model.Channel, modelName string) *types.NewAPIError {
+	credential := routing.selectedCredential
+	routing.selectedCredential = nil
+	if credential == nil {
+		return middleware.SetupContextForRetry(c, channel, modelName)
+	}
+	// Only the setup copy uses a single key, so polling/random selection cannot
+	// move this attempt to another account. The cached channel stays untouched.
+	setupChannel := *channel
+	setupChannel.Key = credential.key
+	setupChannel.ChannelInfo.IsMultiKey = false
+	if err := middleware.SetupContextForRetry(c, &setupChannel, modelName); err != nil {
+		return err
+	}
+	common.SetContextKey(c, constant.ContextKeyChannelIsMultiKey, credential.multiKey)
+	common.SetContextKey(c, constant.ContextKeyChannelMultiKeyIndex, credential.index)
+	return nil
 }
 
 func (routing *relayRetryRouting) takeSameChannelRetryUnavailable() bool {
@@ -76,6 +134,8 @@ func (routing *relayRetryRouting) takeSameChannelRetryUnavailable() bool {
 		return false
 	}
 	routing.sameChannelRetryUnavailable = false
+	routing.sameCredential = nil
+	routing.selectedCredential = nil
 	return true
 }
 
@@ -98,6 +158,8 @@ func (routing *relayRetryRouting) restartRound(retryParam *service.RetryParam) {
 	routing.sameChannelID = 0
 	routing.sameGroup = ""
 	routing.sameChannelRetryUnavailable = false
+	routing.sameCredential = nil
+	routing.selectedCredential = nil
 	if retryParam.TokenGroup == "auto" && retryParam.Ctx != nil {
 		common.SetContextKey(retryParam.Ctx, constant.ContextKeyAutoGroupIndex, 0)
 		common.SetContextKey(retryParam.Ctx, constant.ContextKeyAutoGroupRetryIndex, 0)
@@ -109,11 +171,14 @@ func (routing *relayRetryRouting) selectChannel(retryParam *service.RetryParam) 
 		return service.CacheGetRandomSatisfiedChannel(retryParam)
 	}
 	routing.exhausted = false
+	routing.selectedCredential = nil
 	if routing.sameChannelID > 0 {
 		channelID := routing.sameChannelID
 		group := routing.sameGroup
 		routing.sameChannelID = 0
 		routing.sameGroup = ""
+		credential := routing.sameCredential
+		routing.sameCredential = nil
 		channel, err := model.CacheGetChannel(channelID)
 		sameChannelOptions := retryParam.SelectionOptions
 		sameChannelOptions.ExcludedChannelIds = append(
@@ -147,8 +212,10 @@ func (routing *relayRetryRouting) selectChannel(retryParam *service.RetryParam) 
 			) == model.ChannelSmartScheduleAffinityEligible
 		}
 		if err == nil && channel != nil && channel.Status == common.ChannelStatusEnabled &&
+			credential.available(channel) &&
 			groupEligible &&
 			middleware.ChannelSupportsRequestPath(channel, retryParam.RequestPath, retryParam.ModelName) {
+			routing.selectedCredential = credential
 			return channel, group, nil
 		}
 		// Switching channels here must consume ordinary retry budget. Report the

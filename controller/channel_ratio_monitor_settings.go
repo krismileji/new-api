@@ -80,6 +80,8 @@ const (
 	channelMonitorSmartScheduleRealtimeRetentionOption         = model.ChannelMonitorSmartScheduleRealtimeRetentionOption
 	channelMonitorSmartScheduleRealtimeSampleLimitOption       = model.ChannelMonitorSmartScheduleRealtimeSampleLimitOption
 	channelMonitorSmartScheduleRateLimitCooldownOption         = "ChannelMonitorSmartScheduleRateLimitCooldownSeconds"
+	channelMonitorSmartScheduleRateLimitRetryCountOption       = "ChannelMonitorSmartScheduleRateLimitRetryCount"
+	channelMonitorSmartScheduleRateLimitRetryDelayOption       = "ChannelMonitorSmartScheduleRateLimitRetryDelayMs"
 	channelMonitorSmartScheduleControlRevisionOption           = model.ChannelSmartScheduleControlRevisionOption
 	channelMonitorPolicyActionNone                             = "none"
 	channelMonitorPolicyActionUpdateGroupRatio                 = "update_group_ratio"
@@ -134,6 +136,8 @@ const (
 	minChannelMonitorSmartScheduleRealtimeSampleLimit          = model.ChannelMonitorSmartScheduleMinRealtimeSampleLimit
 	maxChannelMonitorSmartScheduleRealtimeSampleLimit          = model.ChannelMonitorSmartScheduleMaxRealtimeSampleLimit
 	maxChannelMonitorSmartScheduleRateLimitCooldownSeconds     = 300
+	maxChannelMonitorSmartScheduleRateLimitRetryCount          = 10
+	maxChannelMonitorSmartScheduleRateLimitRetryDelayMs        = 60_000
 	defaultChannelMonitorAutoUpdateRetryCount                  = 3
 	defaultChannelMonitorAutoUpdateRetryDelaySeconds           = 0
 	defaultChannelMonitorChannelConcurrencyWaitSeconds         = 1
@@ -168,6 +172,8 @@ const (
 	defaultChannelMonitorSmartScheduleRealtimeRetentionMinutes = model.ChannelMonitorSmartScheduleDefaultRealtimeRetentionMinutes
 	defaultChannelMonitorSmartScheduleRealtimeSampleLimit      = model.ChannelMonitorSmartScheduleDefaultRealtimeSampleLimit
 	defaultChannelMonitorSmartScheduleRateLimitCooldownSeconds = 30
+	defaultChannelMonitorSmartScheduleRateLimitRetryCount      = 3
+	defaultChannelMonitorSmartScheduleRateLimitRetryDelayMs    = 1_000
 	channelMonitorEmailTypeRatioChange                         = "ratio_change"
 	channelMonitorEmailTypeBalanceWarning                      = "balance_warning"
 	channelMonitorEmailTypeChannelDisabled                     = "channel_disabled"
@@ -260,6 +266,8 @@ type channelMonitorSettings struct {
 	SmartScheduleRealtimeRetentionMinutes int                        `json:"smart_schedule_realtime_retention_minutes"`
 	SmartScheduleRealtimeSampleLimit      int                        `json:"smart_schedule_realtime_sample_limit"`
 	SmartScheduleRateLimitCooldownSeconds int                        `json:"smart_schedule_rate_limit_cooldown_seconds"`
+	SmartScheduleRateLimitRetryCount      int                        `json:"smart_schedule_rate_limit_same_channel_retry_count"`
+	SmartScheduleRateLimitRetryDelayMs    int                        `json:"smart_schedule_rate_limit_retry_delay_ms"`
 	SmartScheduleControlRevision          string                     `json:"smart_schedule_control_revision"`
 	SmartScheduleForceResetTaskCreated    *bool                      `json:"smart_schedule_force_reset_task_created,omitempty"`
 	SmartScheduleForceResetTaskId         string                     `json:"smart_schedule_force_reset_task_id,omitempty"`
@@ -330,6 +338,8 @@ type channelMonitorSettingsUpdateRequest struct {
 	SmartScheduleRealtimeRetentionMinutes *int                        `json:"smart_schedule_realtime_retention_minutes"`
 	SmartScheduleRealtimeSampleLimit      *int                        `json:"smart_schedule_realtime_sample_limit"`
 	SmartScheduleRateLimitCooldownSeconds *int                        `json:"smart_schedule_rate_limit_cooldown_seconds"`
+	SmartScheduleRateLimitRetryCount      *int                        `json:"smart_schedule_rate_limit_same_channel_retry_count"`
+	SmartScheduleRateLimitRetryDelayMs    *int                        `json:"smart_schedule_rate_limit_retry_delay_ms"`
 	SmartScheduleControlRevision          *string                     `json:"smart_schedule_control_revision"`
 	SmartScheduleForceReset               *bool                       `json:"smart_schedule_force_reset"`
 
@@ -415,6 +425,8 @@ func loadChannelMonitorSettings(ctx context.Context) (channelMonitorSettings, er
 		channelMonitorSmartScheduleRealtimeRetentionOption,
 		channelMonitorSmartScheduleRealtimeSampleLimitOption,
 		channelMonitorSmartScheduleRateLimitCooldownOption,
+		channelMonitorSmartScheduleRateLimitRetryCountOption,
+		channelMonitorSmartScheduleRateLimitRetryDelayOption,
 		channelMonitorSmartScheduleControlRevisionOption,
 		channelMonitorChannelOrderOption,
 		"GroupRatio",
@@ -643,6 +655,14 @@ func channelMonitorSettingsFromOptions(options map[string]string) channelMonitor
 	if err != nil || smartScheduleRateLimitCooldown < 0 || smartScheduleRateLimitCooldown > maxChannelMonitorSmartScheduleRateLimitCooldownSeconds {
 		smartScheduleRateLimitCooldown = defaultChannelMonitorSmartScheduleRateLimitCooldownSeconds
 	}
+	rateLimitRetryCount, err := strconv.Atoi(options[channelMonitorSmartScheduleRateLimitRetryCountOption])
+	if err != nil || rateLimitRetryCount < 0 || rateLimitRetryCount > maxChannelMonitorSmartScheduleRateLimitRetryCount {
+		rateLimitRetryCount = defaultChannelMonitorSmartScheduleRateLimitRetryCount
+	}
+	rateLimitRetryDelay, err := strconv.Atoi(options[channelMonitorSmartScheduleRateLimitRetryDelayOption])
+	if err != nil || rateLimitRetryDelay < 0 || rateLimitRetryDelay > maxChannelMonitorSmartScheduleRateLimitRetryDelayMs {
+		rateLimitRetryDelay = defaultChannelMonitorSmartScheduleRateLimitRetryDelayMs
+	}
 	smartSchedulePolicies, smartScheduleConfigErr := parseChannelSmartScheduleGroupPoliciesWithError(rawSmartScheduleGroupPolicies)
 	realtimeSettings := model.ChannelMonitorSmartScheduleRealtimeSettingsFromOptions(map[string]string{
 		channelMonitorSmartSchedulePerformanceWindowOption:   strconv.Itoa(smartSchedulePerformanceWindow),
@@ -719,6 +739,8 @@ func channelMonitorSettingsFromOptions(options map[string]string) channelMonitor
 		SmartScheduleRealtimeRetentionMinutes: realtimeSettings.RetentionMinutes,
 		SmartScheduleRealtimeSampleLimit:      realtimeSettings.SampleLimit,
 		SmartScheduleRateLimitCooldownSeconds: smartScheduleRateLimitCooldown,
+		SmartScheduleRateLimitRetryCount:      rateLimitRetryCount,
+		SmartScheduleRateLimitRetryDelayMs:    rateLimitRetryDelay,
 		SmartScheduleControlRevision:          rawSmartScheduleControlRevision,
 	}
 	if rawChannelOrder != "" && common.UnmarshalJsonStr(rawChannelOrder, &settings.ChannelOrder) != nil {
@@ -1059,6 +1081,8 @@ func UpdateChannelMonitorSettings(c *gin.Context) {
 		request.SmartScheduleRealtimeRetentionMinutes == nil &&
 		request.SmartScheduleRealtimeSampleLimit == nil &&
 		request.SmartScheduleRateLimitCooldownSeconds == nil &&
+		request.SmartScheduleRateLimitRetryCount == nil &&
+		request.SmartScheduleRateLimitRetryDelayMs == nil &&
 		request.SmartScheduleForceReset == nil {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "请提供要更新的设置"})
 		return
@@ -1069,7 +1093,9 @@ func UpdateChannelMonitorSettings(c *gin.Context) {
 		request.SmartSchedulePerformanceWindowMinutes != nil ||
 		request.SmartScheduleRealtimeRetentionMinutes != nil ||
 		request.SmartScheduleRealtimeSampleLimit != nil ||
-		request.SmartScheduleRateLimitCooldownSeconds != nil || forceResetSmartSchedule
+		request.SmartScheduleRateLimitCooldownSeconds != nil ||
+		request.SmartScheduleRateLimitRetryCount != nil ||
+		request.SmartScheduleRateLimitRetryDelayMs != nil || forceResetSmartSchedule
 	if err := validateChannelMonitorRetentionRequest(request); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": err.Error()})
 		return
@@ -1697,6 +1723,24 @@ func UpdateChannelMonitorSettings(c *gin.Context) {
 		settings.SmartScheduleRateLimitCooldownSeconds = *request.SmartScheduleRateLimitCooldownSeconds
 		values[channelMonitorSmartScheduleRateLimitCooldownOption] = strconv.Itoa(settings.SmartScheduleRateLimitCooldownSeconds)
 	}
+	if request.SmartScheduleRateLimitRetryCount != nil {
+		count := *request.SmartScheduleRateLimitRetryCount
+		if count < 0 || count > maxChannelMonitorSmartScheduleRateLimitRetryCount {
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "429 原地重试次数必须在 0 到 10 次之间"})
+			return
+		}
+		settings.SmartScheduleRateLimitRetryCount = count
+		values[channelMonitorSmartScheduleRateLimitRetryCountOption] = strconv.Itoa(count)
+	}
+	if request.SmartScheduleRateLimitRetryDelayMs != nil {
+		delay := *request.SmartScheduleRateLimitRetryDelayMs
+		if delay < 0 || delay > maxChannelMonitorSmartScheduleRateLimitRetryDelayMs {
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "429 重试间隔必须在 0 到 60000 毫秒之间"})
+			return
+		}
+		settings.SmartScheduleRateLimitRetryDelayMs = delay
+		values[channelMonitorSmartScheduleRateLimitRetryDelayOption] = strconv.Itoa(delay)
+	}
 	if forceResetSmartSchedule && !settings.SmartScheduleEnabled {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "启用智能调度后才能强制重置"})
 		return
@@ -1846,6 +1890,8 @@ func UpdateChannelMonitorSettings(c *gin.Context) {
 		"smart_schedule_force_reset_error":           forceResetTaskError,
 		"smart_schedule_cooldown_revision_applied":   cooldownRevisionApplied,
 	}
+	auditDetails["smart_schedule_rate_limit_same_channel_retry_count"] = settings.SmartScheduleRateLimitRetryCount
+	auditDetails["smart_schedule_rate_limit_retry_delay_ms"] = settings.SmartScheduleRateLimitRetryDelayMs
 	if cooldownRevisionError != nil {
 		auditDetails["smart_schedule_cooldown_revision_error"] = cooldownRevisionError.Error()
 	}

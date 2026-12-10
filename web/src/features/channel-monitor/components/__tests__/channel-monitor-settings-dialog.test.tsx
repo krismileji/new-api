@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import assert from 'node:assert/strict'
 
-import { render, screen, within } from '@testing-library/react'
+import { render, screen, within, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { useForm } from 'react-hook-form'
@@ -159,7 +159,9 @@ function ProbeResponseFieldsFixture(props: {
   )
 }
 
-function SmartScheduleFieldsFixture() {
+function SmartScheduleFieldsFixture(props: {
+  onSubmit?: (values: ChannelMonitorSettingsFormValues) => void
+}) {
   const form = useForm<ChannelMonitorSettingsFormValues>({
     defaultValues: {
       relayResponseHeaderTimeoutSeconds: 60,
@@ -169,16 +171,21 @@ function SmartScheduleFieldsFixture() {
       smartScheduleRealtimeRetentionMinutes: 120,
       smartScheduleRealtimeSampleLimit: 20_000,
       smartScheduleRateLimitCooldownSeconds: 30,
+      smartScheduleRateLimitSameChannelRetryCount: 3,
+      smartScheduleRateLimitRetryDelayMs: 1000,
       smartScheduleForceReset: false,
     } as unknown as ChannelMonitorSettingsFormValues,
   })
   return (
     <Form {...form}>
-      <ChannelMonitorSmartScheduleFields
-        form={form}
-        modelOptionsByGroup={new Map()}
-        groupOptions={['default', 'vip']}
-      />
+      <form onSubmit={form.handleSubmit(props.onSubmit ?? (() => {}))}>
+        <ChannelMonitorSmartScheduleFields
+          form={form}
+          modelOptionsByGroup={new Map()}
+          groupOptions={['default', 'vip']}
+        />
+        {props.onSubmit ? <button type='submit'>保存全局设置</button> : null}
+      </form>
     </Form>
   )
 }
@@ -312,6 +319,53 @@ function SmartScheduleGroupPolicyFieldsFixture(props: {
 }
 
 describe('channel monitor settings dialog', () => {
+  test('edits one global 429 policy and submits zero when retries are disabled', async () => {
+    const user = userEvent.setup()
+    let submitted: ChannelMonitorSettingsFormValues | undefined
+    render(
+      <SmartScheduleFieldsFixture
+        onSubmit={(values) => {
+          submitted = values
+        }}
+      />
+    )
+    const global = within(
+      screen.getByRole('group', { name: '429 限流处理（全局）' })
+    )
+    const count = global.getByRole('spinbutton', { name: '429 原地重试次数' })
+    const delay = global.getByRole('spinbutton', { name: '429 重试间隔' })
+    expect(
+      screen.getAllByRole('spinbutton', { name: '429 原地重试次数' })
+    ).toHaveLength(1)
+    await user.clear(count)
+    await user.type(count, '2')
+    await user.clear(delay)
+    await user.type(delay, '750')
+    await user.click(screen.getByRole('button', { name: '保存全局设置' }))
+    await waitFor(() =>
+      expect(submitted).toMatchObject({
+        smartScheduleRateLimitSameChannelRetryCount: '2',
+        smartScheduleRateLimitRetryDelayMs: '750',
+      })
+    )
+    await user.click(
+      global.getByRole('switch', { name: '启用全局 429 原地重试' })
+    )
+    expect(count).toBeDisabled()
+    expect(delay).toBeDisabled()
+    expect(
+      global.getByRole('spinbutton', { name: '429 冷却时间' })
+    ).toBeEnabled()
+    await user.click(screen.getByRole('button', { name: '保存全局设置' }))
+    await waitFor(() =>
+      expect(submitted?.smartScheduleRateLimitSameChannelRetryCount).toBe(0)
+    )
+    await user.click(
+      global.getByRole('switch', { name: '启用全局 429 原地重试' })
+    )
+    expect(count).toHaveValue(2)
+    expect(delay).toHaveValue(750)
+  })
   test('shows and edits the independent sync failure alert threshold', async () => {
     render(<SyncFailureAlertThresholdFieldFixture />)
 

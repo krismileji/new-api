@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"net/http"
 	"slices"
 	"time"
 
@@ -21,11 +22,14 @@ const (
 )
 
 type relayFastFailureRetryBudget struct {
-	loaded    bool
-	enabled   bool
-	policies  smartScheduleGroupPolicies
-	channelID int
-	used      int
+	loaded                bool
+	enabled               bool
+	policies              smartScheduleGroupPolicies
+	channelID             int
+	used                  int
+	rateLimitUsed         int
+	rateLimitRetryCount   int
+	rateLimitRetryDelayMs int
 }
 
 func (budget *relayFastFailureRetryBudget) decide(
@@ -35,9 +39,10 @@ func (budget *relayFastFailureRetryBudget) decide(
 	attemptDuration time.Duration,
 	fastFailureRetryable bool,
 	ordinaryRetryable bool,
+	statusCode int,
 ) (relayRetryDecision, time.Duration) {
 	if fastFailureRetryable {
-		if retryDelay, ok := budget.take(group, modelName, channelID, attemptDuration); ok {
+		if retryDelay, ok := budget.take(group, modelName, channelID, attemptDuration, statusCode); ok {
 			return relayRetryFastFailureSameChannel, retryDelay
 		}
 	}
@@ -53,6 +58,7 @@ func (budget *relayFastFailureRetryBudget) take(
 	modelName string,
 	channelID int,
 	attemptDuration time.Duration,
+	statusCode int,
 ) (time.Duration, bool) {
 	if channelID <= 0 || attemptDuration < 0 {
 		return 0, false
@@ -60,12 +66,15 @@ func (budget *relayFastFailureRetryBudget) take(
 	if budget.channelID != channelID {
 		budget.channelID = channelID
 		budget.used = 0
+		budget.rateLimitUsed = 0
 	}
 	if !budget.loaded {
 		settings := getChannelMonitorSettings()
 		budget.loaded = true
 		budget.enabled = settings.SmartScheduleEnabled
 		budget.policies = settings.SmartScheduleGroupPolicies
+		budget.rateLimitRetryCount = settings.SmartScheduleRateLimitRetryCount
+		budget.rateLimitRetryDelayMs = settings.SmartScheduleRateLimitRetryDelayMs
 	}
 	if !budget.enabled {
 		return 0, false
@@ -79,21 +88,27 @@ func (budget *relayFastFailureRetryBudget) take(
 		if len(policy.Models) > 0 && !slices.Contains(policy.Models, modelName) {
 			return 0, false
 		}
-		if policy.FastFailureSameChannelRetryCount <= 0 ||
-			budget.used >= policy.FastFailureSameChannelRetryCount {
+		count, delayMs, used := policy.FastFailureSameChannelRetryCount, policy.FastFailureRetryDelayMs, &budget.used
+		if statusCode == http.StatusTooManyRequests {
+			count, delayMs, used = budget.rateLimitRetryCount, budget.rateLimitRetryDelayMs, &budget.rateLimitUsed
+		}
+		if count <= 0 || *used >= count {
 			return 0, false
 		}
 		fastFailureThreshold := time.Duration(policy.FastFailureSeconds * float64(time.Second))
-		if attemptDuration > fastFailureThreshold {
+		if statusCode != http.StatusTooManyRequests && attemptDuration > fastFailureThreshold {
 			return 0, false
 		}
-		budget.used++
-		return time.Duration(policy.FastFailureRetryDelayMs) * time.Millisecond, true
+		*used++
+		return time.Duration(delayMs) * time.Millisecond, true
 	}
 	return 0, false
 }
 
 func waitForRelayFastFailureRetry(ctx context.Context, delay time.Duration) bool {
+	if ctx.Err() != nil {
+		return false
+	}
 	if delay <= 0 {
 		return true
 	}
@@ -110,6 +125,7 @@ func waitForRelayFastFailureRetry(ctx context.Context, delay time.Duration) bool
 func (budget *relayFastFailureRetryBudget) resetChannelVisit() {
 	budget.channelID = 0
 	budget.used = 0
+	budget.rateLimitUsed = 0
 }
 
 func resolveUnavailableSameChannelRetry(

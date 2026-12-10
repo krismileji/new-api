@@ -153,6 +153,10 @@ export const MAX_SMART_SCHEDULE_PRIMARY_SWITCH_THRESHOLD_PERCENT = 100
 export const MAX_SMART_SCHEDULE_JITTER_SLOW_THRESHOLD_SECONDS = 60
 export const MAX_SMART_SCHEDULE_FAST_FAILURE_SAME_CHANNEL_RETRY_COUNT = 10
 export const MAX_SMART_SCHEDULE_FAST_FAILURE_SAME_CHANNEL_RETRY_DELAY_MS = 60_000
+export const DEFAULT_SMART_SCHEDULE_RATE_LIMIT_RETRY_COUNT = 3
+export const DEFAULT_SMART_SCHEDULE_RATE_LIMIT_RETRY_DELAY_MS = 1000
+export const MAX_SMART_SCHEDULE_RATE_LIMIT_RETRY_COUNT = 10
+export const MAX_SMART_SCHEDULE_RATE_LIMIT_RETRY_DELAY_MS = 60000
 
 const probeResponseIPAddressSchema = z.union([z.ipv4(), z.ipv6()])
 export const probeResponseRulesSchema = z
@@ -1490,6 +1494,32 @@ export function createChannelMonitorSettingsSchema() {
           '429 冷却时间不能超过 300 秒'
         )
         .default(DEFAULT_SMART_SCHEDULE_RATE_LIMIT_COOLDOWN_SECONDS),
+      smartScheduleRateLimitSameChannelRetryCount: z
+        .preprocess(
+          (value) => (value === '' ? Number.NaN : value),
+          z.coerce
+            .number()
+            .int('429 原地重试次数必须是整数')
+            .min(0, '429 原地重试次数不能小于 0 次')
+            .max(
+              MAX_SMART_SCHEDULE_RATE_LIMIT_RETRY_COUNT,
+              '429 原地重试次数不能超过 10 次'
+            )
+        )
+        .default(DEFAULT_SMART_SCHEDULE_RATE_LIMIT_RETRY_COUNT),
+      smartScheduleRateLimitRetryDelayMs: z
+        .preprocess(
+          (value) => (value === '' ? Number.NaN : value),
+          z.coerce
+            .number()
+            .int('429 重试间隔必须是整数')
+            .min(0, '429 重试间隔不能小于 0 毫秒')
+            .max(
+              MAX_SMART_SCHEDULE_RATE_LIMIT_RETRY_DELAY_MS,
+              '429 重试间隔不能超过 60000 毫秒'
+            )
+        )
+        .default(DEFAULT_SMART_SCHEDULE_RATE_LIMIT_RETRY_DELAY_MS),
       smartScheduleForceReset: z.boolean(),
     })
     .superRefine((values, context) => {

@@ -376,6 +376,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			attemptDuration,
 			!responseStarted && isFastFailureSameChannelRetryable(c, newAPIError),
 			!responseStarted && shouldRetry(c, newAPIError, common.RetryTimes-retryParam.GetRetry()),
+			newAPIError.StatusCode,
 		)
 		if deferredEmpty && retryDecision == relayRetryNone {
 			newAPIError = completeRelayEmptyResponse(c, relayInfo, relayFormat, channel.Id)
@@ -392,6 +393,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		switch retryDecision {
 		case relayRetryFastFailureSameChannel:
 			retryRouting.retrySameChannel(channel, relayRetryGroup(c, retryParam.TokenGroup))
+			if newAPIError.StatusCode == http.StatusTooManyRequests {
+				retryRouting.keepRateLimitedCredential(c)
+			}
 		case relayRetryOrdinary:
 			retryParam.IncreaseRetry()
 			retryRouting.exclude(channel.Id)
@@ -402,6 +406,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 				decision.Reason, decision.Source = "模型容量不足", "system"
 			} else if retryDecision == relayRetryFastFailureSameChannel {
 				decision.Reason, decision.Source = "retry_status_matched", "system"
+				if newAPIError.StatusCode == http.StatusTooManyRequests {
+					decision.Reason = "429 原渠道原 Key 重试"
+				}
 			}
 		} else {
 			if decision.Action == "retry" {
@@ -585,7 +592,7 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 
 		info.PriceData.GroupRatioInfo = helper.HandleGroupRatio(c, info)
 		service.RequestPolicy(c).BeginAttempt(channel, selectGroup)
-		setupErr := middleware.SetupContextForRetry(c, channel, modelName)
+		setupErr := retryRouting.setupContext(c, channel, modelName)
 		if setupErr == nil {
 			return channel, nil
 		}
@@ -1246,6 +1253,7 @@ func executeTaskSubmissionWith(
 			attemptDuration,
 			!responseStarted && !service.ShouldIncludeErrorInRetry(taskErrorForChannelLog(taskErr).ErrorWithStatusCode()) && shouldRetryTaskRelay(c, channel.Id, taskErr, 1),
 			!responseStarted && shouldRetryTaskRelay(c, channel.Id, taskErr, common.RetryTimes-retryParam.GetRetry()),
+			taskErr.StatusCode,
 		)
 		shouldRetry := retryDecision != relayRetryNone
 		if shouldRetry {
@@ -1255,6 +1263,9 @@ func executeTaskSubmissionWith(
 		case relayRetryFastFailureSameChannel:
 			if allowAlternative {
 				retryRouting.retrySameChannel(channel, relayRetryGroup(c, retryParam.TokenGroup))
+				if taskErr.StatusCode == http.StatusTooManyRequests {
+					retryRouting.keepRateLimitedCredential(c)
+				}
 			}
 		case relayRetryOrdinary:
 			retryParam.IncreaseRetry()
@@ -1270,6 +1281,9 @@ func executeTaskSubmissionWith(
 			decision.Action = "retry"
 			if decision.Reason != service.RetryIncludeKeywordsReason {
 				decision.Reason = "retry_status_matched"
+				if allowAlternative && retryDecision == relayRetryFastFailureSameChannel && taskErr.StatusCode == http.StatusTooManyRequests {
+					decision.Reason = "429 原渠道原 Key 重试"
+				}
 			}
 		} else if decision.Action == "retry" {
 			decision = service.PolicyDecision{Action: "stop", Reason: "non_retryable_error", Source: "system"}

@@ -103,6 +103,8 @@ import {
   DEFAULT_PROBE_RESPONSE_OUTPUT_TOKENS,
   DEFAULT_PROBE_RESPONSE_TEXT,
   DEFAULT_SMART_SCHEDULE_RATE_LIMIT_COOLDOWN_SECONDS,
+  DEFAULT_SMART_SCHEDULE_RATE_LIMIT_RETRY_COUNT,
+  DEFAULT_SMART_SCHEDULE_RATE_LIMIT_RETRY_DELAY_MS,
   MAX_AUTO_UPDATE_CONSECUTIVE_FAILURE_LIMIT,
   MAX_SYNC_FAILURE_ALERT_THRESHOLD,
   MAX_AUTO_UPDATE_INTERVAL_MINUTES,
@@ -897,6 +899,12 @@ function ChannelMonitorSettingsForm(props: ChannelMonitorSettingsFormProps) {
       smartScheduleRateLimitCooldownSeconds:
         props.settings.smart_schedule_rate_limit_cooldown_seconds ??
         DEFAULT_SMART_SCHEDULE_RATE_LIMIT_COOLDOWN_SECONDS,
+      smartScheduleRateLimitSameChannelRetryCount:
+        props.settings.smart_schedule_rate_limit_same_channel_retry_count ??
+        DEFAULT_SMART_SCHEDULE_RATE_LIMIT_RETRY_COUNT,
+      smartScheduleRateLimitRetryDelayMs:
+        props.settings.smart_schedule_rate_limit_retry_delay_ms ??
+        DEFAULT_SMART_SCHEDULE_RATE_LIMIT_RETRY_DELAY_MS,
       smartScheduleForceReset: false,
     },
   })

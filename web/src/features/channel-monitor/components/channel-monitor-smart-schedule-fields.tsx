@@ -1,3 +1,4 @@
+import { useRef } from 'react'
 /*
 Copyright (C) 2023-2026 QuantumNous
 
@@ -16,9 +17,15 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import type { UseFormReturn } from 'react-hook-form'
+import { useWatch, type UseFormReturn } from 'react-hook-form'
 
 import { Checkbox } from '@/components/ui/checkbox'
+import {
+  FieldSet,
+  FieldLegend,
+  FieldDescription,
+  FieldGroup,
+} from '@/components/ui/field'
 import {
   FormControl,
   FormDescription,
@@ -38,6 +45,9 @@ import {
   MAX_SMART_SCHEDULE_REALTIME_SAMPLE_LIMIT,
   MAX_RELAY_RESPONSE_HEADER_TIMEOUT_SECONDS,
   MAX_SMART_SCHEDULE_RATE_LIMIT_COOLDOWN_SECONDS,
+  MAX_SMART_SCHEDULE_RATE_LIMIT_RETRY_COUNT,
+  MAX_SMART_SCHEDULE_RATE_LIMIT_RETRY_DELAY_MS,
+  DEFAULT_SMART_SCHEDULE_RATE_LIMIT_RETRY_COUNT,
   MAX_SMART_SCHEDULE_WINDOW_MINUTES,
   MIN_SMART_SCHEDULE_REALTIME_RETENTION_MINUTES,
   MIN_SMART_SCHEDULE_REALTIME_SAMPLE_LIMIT,
@@ -61,32 +71,39 @@ function ChannelMonitorSmartScheduleRealtimeStorageField(props: {
   name:
     | 'smartScheduleRealtimeRetentionMinutes'
     | 'smartScheduleRealtimeSampleLimit'
+    | 'smartScheduleRateLimitSameChannelRetryCount'
+    | 'smartScheduleRateLimitRetryDelayMs'
   label: string
   description: string
   helpKey: ChannelMonitorSettingHelpKey
   min: number
   max: number
   unit: string
+  disabled?: boolean
 }) {
+  const inputId = `channel-monitor-global-${props.name}`
   return (
     <FormField
       control={props.form.control}
       name={props.name}
       render={({ field }) => (
-        <FormItem>
+        <FormItem data-disabled={props.disabled}>
           <ChannelMonitorSettingLabel
             label={props.label}
             helpKey={props.helpKey}
+            htmlFor={inputId}
           />
           <FormControl>
             <InputGroup className='ring-inset'>
               <InputGroupInput
+                id={inputId}
                 type='number'
                 min={props.min}
                 max={props.max}
                 step={1}
                 inputMode='numeric'
                 value={field.value}
+                disabled={props.disabled}
                 onBlur={field.onBlur}
                 onChange={field.onChange}
                 name={field.name}
@@ -199,6 +216,7 @@ function ChannelMonitorRateLimitCooldownField(props: {
           <ChannelMonitorSettingLabel
             label='429 冷却时间'
             helpKey='rateLimitCooldown'
+            htmlFor='channel-monitor-global-rate-limit-cooldown'
           />
           <FormControl>
             <InputGroup className='ring-inset'>
@@ -206,6 +224,7 @@ function ChannelMonitorRateLimitCooldownField(props: {
                 type='number'
                 min={0}
                 max={MAX_SMART_SCHEDULE_RATE_LIMIT_COOLDOWN_SECONDS}
+                id='channel-monitor-global-rate-limit-cooldown'
                 step={1}
                 inputMode='numeric'
                 value={field.value}
@@ -235,6 +254,16 @@ function ChannelMonitorRateLimitCooldownField(props: {
 export function ChannelMonitorSmartScheduleFields(
   props: ChannelMonitorSmartScheduleFieldsProps
 ) {
+  const retryCount = useWatch({
+    control: props.form.control,
+    name: 'smartScheduleRateLimitSameChannelRetryCount',
+  })
+  const retryEnabled =
+    retryCount != null &&
+    (String(retryCount) === '' || Number(retryCount) !== 0)
+  const lastRetryCount = useRef(
+    retryCount > 0 ? retryCount : DEFAULT_SMART_SCHEDULE_RATE_LIMIT_RETRY_COUNT
+  )
   return (
     <div className='flex min-w-0 flex-col gap-5'>
       <FormField
@@ -309,11 +338,58 @@ export function ChannelMonitorSmartScheduleFields(
             unit='条'
           />
 
-          <ChannelMonitorRateLimitCooldownField form={props.form} />
-
           <ChannelMonitorRelayResponseHeaderTimeoutField form={props.form} />
         </div>
       </section>
+
+      <FieldSet className='min-w-0 rounded-lg border p-4'>
+        <FieldLegend variant='label'>429 限流处理（全局）</FieldLegend>
+        <div className='flex items-center justify-between gap-4'>
+          <FieldDescription>
+            所有匹配智能调度策略的分组统一使用；当前请求先保持原物理渠道和原 Key
+            重试，新请求按冷却时间避让
+          </FieldDescription>
+          <Switch
+            checked={retryEnabled}
+            aria-label='启用全局 429 原地重试'
+            onCheckedChange={(enabled) => {
+              if (!enabled && Number(retryCount) > 0) {
+                lastRetryCount.current = Number(retryCount)
+              }
+              props.form.setValue(
+                'smartScheduleRateLimitSameChannelRetryCount',
+                enabled ? lastRetryCount.current : 0,
+                { shouldDirty: true, shouldValidate: true }
+              )
+            }}
+          />
+        </div>
+        <FieldGroup className='grid items-start gap-4 md:grid-cols-3'>
+          <ChannelMonitorSmartScheduleRealtimeStorageField
+            form={props.form}
+            name='smartScheduleRateLimitSameChannelRetryCount'
+            label='429 原地重试次数'
+            helpKey='rateLimitSameChannelRetry'
+            min={0}
+            max={MAX_SMART_SCHEDULE_RATE_LIMIT_RETRY_COUNT}
+            unit='次'
+            disabled={!retryEnabled}
+            description='0 表示关闭；次数用尽后按普通预算切换备用'
+          />
+          <ChannelMonitorSmartScheduleRealtimeStorageField
+            form={props.form}
+            name='smartScheduleRateLimitRetryDelayMs'
+            label='429 重试间隔'
+            helpKey='rateLimitSameChannelRetryDelay'
+            min={0}
+            max={MAX_SMART_SCHEDULE_RATE_LIMIT_RETRY_DELAY_MS}
+            unit='毫秒'
+            disabled={!retryEnabled}
+            description='每次原地重试前等待；0 表示不等待'
+          />
+          <ChannelMonitorRateLimitCooldownField form={props.form} />
+        </FieldGroup>
+      </FieldSet>
 
       <FormField
         control={props.form.control}

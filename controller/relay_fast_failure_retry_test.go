@@ -5,13 +5,20 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/middleware"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -33,28 +40,28 @@ func TestRelayFastFailureRetryBudgetDoesNotConsumeOrdinaryRetry(t *testing.T) {
 	}
 
 	decision, delay := budget.decide(
-		"vip", "model-a", 7, time.Second, true, false,
+		"vip", "model-a", 7, time.Second, true, false, http.StatusBadGateway,
 	)
 	assert.Equal(t, relayRetryFastFailureSameChannel, decision)
 	assert.Equal(t, 750*time.Millisecond, delay)
 	decision, delay = budget.decide(
-		"vip", "model-a", 7, 500*time.Millisecond, true, false,
+		"vip", "model-a", 7, 500*time.Millisecond, true, false, http.StatusBadGateway,
 	)
 	assert.Equal(t, relayRetryFastFailureSameChannel, decision)
 	assert.Equal(t, 750*time.Millisecond, delay)
 	decision, delay = budget.decide(
-		"vip", "model-a", 7, 500*time.Millisecond, true, false,
+		"vip", "model-a", 7, 500*time.Millisecond, true, false, http.StatusBadGateway,
 	)
 	assert.Equal(t, relayRetryNone, decision)
 	assert.Zero(t, delay)
 
 	decision, delay = budget.decide(
-		"vip", "model-a", 7, 500*time.Millisecond, true, true,
+		"vip", "model-a", 7, 500*time.Millisecond, true, true, http.StatusBadGateway,
 	)
 	assert.Equal(t, relayRetryOrdinary, decision)
 	assert.Zero(t, delay)
 	decision, delay = budget.decide(
-		"vip", "model-a", 7, 500*time.Millisecond, true, false,
+		"vip", "model-a", 7, 500*time.Millisecond, true, false, http.StatusBadGateway,
 	)
 	assert.Equal(t, relayRetryFastFailureSameChannel, decision)
 	assert.Equal(t, 750*time.Millisecond, delay)
@@ -121,7 +128,7 @@ func TestRelayFastFailureRetryBudgetRequiresMatchingFastFailure(t *testing.T) {
 				policies: smartScheduleGroupPolicies{policy},
 			}
 			decision, delay := budget.decide(
-				test.group, test.modelName, 7, test.duration, true, true,
+				test.group, test.modelName, 7, test.duration, true, true, http.StatusBadGateway,
 			)
 			assert.Equal(t, relayRetryOrdinary, decision)
 			assert.Zero(t, delay)
@@ -145,7 +152,7 @@ func TestRelayFastFailureRetryBudgetLoadsPolicyForSelectedAutoGroup(t *testing.T
 
 	budget := &relayFastFailureRetryBudget{}
 	decision, delay := budget.decide(
-		relayRetryGroup(ctx, "auto"), "model-a", 7, time.Millisecond, true, false,
+		relayRetryGroup(ctx, "auto"), "model-a", 7, time.Millisecond, true, false, http.StatusBadGateway,
 	)
 	assert.Equal(t, relayRetryFastFailureSameChannel, decision)
 	assert.Equal(t, time.Second, delay)
@@ -178,11 +185,11 @@ func TestRelayFastFailureRetryBudgetWithStabilityProtectionDisabled(t *testing.T
 
 			budget := &relayFastFailureRetryBudget{}
 			for range test.count {
-				decision, delay := budget.decide("vip", "model-a", 7, 15*time.Second, true, false)
+				decision, delay := budget.decide("vip", "model-a", 7, 15*time.Second, true, false, http.StatusBadGateway)
 				require.Equal(t, relayRetryFastFailureSameChannel, decision)
 				assert.Equal(t, time.Duration(test.delayMs)*time.Millisecond, delay)
 			}
-			decision, delay := budget.decide("vip", "model-a", 7, time.Second, true, false)
+			decision, delay := budget.decide("vip", "model-a", 7, time.Second, true, false, http.StatusBadGateway)
 			assert.Equal(t, relayRetryNone, decision)
 			assert.Zero(t, delay)
 		})
@@ -194,7 +201,8 @@ func TestWaitForRelayFastFailureRetryHonorsCancellationAndZeroDelay(t *testing.T
 	cancel()
 
 	assert.False(t, waitForRelayFastFailureRetry(ctx, time.Hour))
-	assert.True(t, waitForRelayFastFailureRetry(ctx, 0))
+	assert.False(t, waitForRelayFastFailureRetry(ctx, 0))
+	assert.True(t, waitForRelayFastFailureRetry(context.Background(), 0))
 }
 
 func TestFastFailureSameChannelRetrySkipsDeterministicChannelConfigurationErrors(t *testing.T) {
@@ -208,5 +216,275 @@ func TestFastFailureSameChannelRetrySkipsDeterministicChannelConfigurationErrors
 	} {
 		apiErr := types.NewErrorWithStatusCode(errors.New("invalid channel configuration"), errorCode, http.StatusBadGateway)
 		assert.False(t, isFastFailureSameChannelRetryable(ctx, apiErr), string(errorCode))
+	}
+}
+
+func TestRelayRateLimitRetryIgnoresDurationButKeepsBudgetAndPolicy(t *testing.T) {
+	policy := channelSmartScheduleTestGroupPolicy("vip", channelMonitorSmartScheduleStrategySmart, false, channelMonitorSmartScheduleApplyPriorityWeight, []string{"model-a"}, 5, 80, 30)
+	policy.FastFailureSameChannelRetryCount = common.GetPointer(0)
+	budget := &relayFastFailureRetryBudget{loaded: true, enabled: true, policies: smartScheduleGroupPolicies{policy}, rateLimitRetryCount: 2, rateLimitRetryDelayMs: 750}
+	for range 2 {
+		decision, delay := budget.decide("vip", "model-a", 7, time.Minute, true, true, http.StatusTooManyRequests)
+		require.Equal(t, relayRetryFastFailureSameChannel, decision)
+		assert.Equal(t, 750*time.Millisecond, delay)
+	}
+	decision, _ := budget.decide("vip", "model-a", 7, time.Minute, true, true, http.StatusTooManyRequests)
+	assert.Equal(t, relayRetryOrdinary, decision)
+	for _, tc := range []struct {
+		name               string
+		enabled, retryable bool
+		group              string
+		count              int
+	}{
+		{"schedule off", false, true, "vip", 2},
+		{"retry forbidden", true, false, "vip", 2},
+		{"unmatched group", true, true, "default", 2},
+		{"retries disabled", true, true, "vip", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			budget := &relayFastFailureRetryBudget{loaded: true, enabled: tc.enabled, policies: smartScheduleGroupPolicies{policy}, rateLimitRetryCount: tc.count}
+			decision, _ := budget.decide(tc.group, "model-a", 7, time.Minute, tc.retryable, false, http.StatusTooManyRequests)
+			assert.Equal(t, relayRetryNone, decision)
+		})
+	}
+}
+
+func TestHTTPRateLimitSameCredentialRetry(t *testing.T) {
+	dialect, dsn := os.Getenv("TEST_TASK_DB_DIALECT"), ""
+	switch dialect {
+	case "", "sqlite":
+		dialect = "sqlite"
+	case "mysql":
+		dsn = os.Getenv("TEST_MYSQL_DSN")
+		require.NotEmpty(t, dsn)
+	case "postgres":
+		dsn = os.Getenv("TEST_POSTGRES_DSN")
+		require.NotEmpty(t, dsn)
+	default:
+		t.Fatalf("unsupported test dialect %q", dialect)
+	}
+	db := modelManagementDB(t, dialect, dsn)
+	t.Setenv(model.ChannelLogicalGroupGlobalEnableEnv, "true")
+	require.NoError(t, db.AutoMigrate(&model.ChannelRatioMonitor{}, &model.ChannelSmartScheduleRouteState{}, &model.Token{}, &model.Log{}, &model.ChannelLogicalGroup{}, &model.ChannelLogicalGroupMember{}))
+	// Save and reload the single global policy, including explicit zero values.
+	for _, count := range []int{0, 2} {
+		current, err := loadChannelMonitorSettings(context.Background())
+		require.NoError(t, err)
+		ctx, recorder := newChannelMonitorControllerContext(t, http.MethodPut, "/api/channel_monitor/settings", map[string]any{
+			"smart_schedule_rate_limit_same_channel_retry_count": count,
+			"smart_schedule_rate_limit_retry_delay_ms":           0,
+			"smart_schedule_control_revision":                    current.SmartScheduleControlRevision,
+		})
+		UpdateChannelMonitorSettings(ctx)
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		stored, err := loadChannelMonitorSettings(context.Background())
+		require.NoError(t, err)
+		assert.Equal(t, count, stored.SmartScheduleRateLimitRetryCount)
+		assert.Zero(t, stored.SmartScheduleRateLimitRetryDelayMs)
+	}
+	oldRetries, oldErrorLog, oldConsume, oldCount := common.RetryTimes, constant.ErrorLogEnabled, common.LogConsumeEnabled, constant.CountToken
+	oldRanges := operation_setting.AutomaticRetryStatusCodeRanges
+	oldRatios := ratio_setting.ModelRatio2JSONString()
+	oldAffinity := operation_setting.GetChannelAffinitySetting().Enabled
+	oldMemory := common.MemoryCacheEnabled
+	t.Cleanup(func() {
+		common.RetryTimes, constant.ErrorLogEnabled, common.LogConsumeEnabled, constant.CountToken = oldRetries, oldErrorLog, oldConsume, oldCount
+		operation_setting.AutomaticRetryStatusCodeRanges = oldRanges
+		operation_setting.GetChannelAffinitySetting().Enabled = oldAffinity
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(oldRatios))
+		common.MemoryCacheEnabled = oldMemory
+		model.InitChannelCache()
+	})
+	constant.ErrorLogEnabled, common.LogConsumeEnabled, constant.CountToken = false, false, false
+	operation_setting.GetChannelAffinitySetting().Enabled = false
+	operation_setting.AutomaticRetryStatusCodeRanges = []operation_setting.StatusCodeRange{{Start: 429, End: 429}}
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"rate-limit-cache-model":0}`))
+	user := model.User{Username: "rate-limit-retry", AffCode: "rate-limit-retry", Quota: 1000000}
+	require.NoError(t, db.Create(&user).Error)
+	token := model.Token{UserId: user.Id, Key: "rate-limit-test-token", RemainQuota: 1000000}
+	require.NoError(t, db.Create(&token).Error)
+	for _, cached := range []bool{false, true} {
+		for _, tc := range []struct {
+			name              string
+			failures, retries int
+			want              []string
+			invalidate        bool
+			logical           bool
+		}{
+			{"recovers in place", 1, 0, []string{"Bearer key-a", "Bearer key-a"}, false, false},
+			{"exhausts same-channel budget", 3, 1, []string{"Bearer key-a", "Bearer key-a", "Bearer key-a", "Bearer backup"}, false, false},
+			{"ordinary budget exhausted", 3, 0, []string{"Bearer key-a", "Bearer key-a", "Bearer key-a"}, false, false},
+			{"disabled original key", 1, 1, []string{"Bearer key-a", "Bearer backup"}, true, false},
+			{"logical group keeps original member", 1, 0, []string{"Bearer key-a", "Bearer key-a"}, false, true},
+		} {
+			t.Run(tc.name+map[bool]string{false: "/database", true: "/cache"}[cached], func(t *testing.T) {
+				common.MemoryCacheEnabled = cached
+				common.RetryTimes = tc.retries
+				policy := channelSmartScheduleTestGroupPolicy("default", channelMonitorSmartScheduleStrategySmart, false, channelMonitorSmartScheduleApplyPriorityWeight, []string{"rate-limit-cache-model"}, 5, 80, 30)
+				policy.FastFailureSameChannelRetryCount = common.GetPointer(0)
+				useChannelMonitorOptionMap(t, map[string]string{channelMonitorSmartScheduleEnabledOption: "true", channelMonitorSmartScheduleGroupPoliciesOption: channelSmartScheduleTestGroupPoliciesJSON(t, policy), channelMonitorSmartScheduleRateLimitRetryCountOption: "2", channelMonitorSmartScheduleRateLimitRetryDelayOption: "0"})
+				service.ClearChannelRateLimitCooldowns()
+				t.Cleanup(service.ClearChannelRateLimitCooldowns)
+				var channels []model.Channel
+				var credentials []string
+				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					credentials = append(credentials, r.Header.Get("Authorization"))
+					var body map[string]any
+					assert.NoError(t, common.DecodeJson(r.Body, &body))
+					assert.Equal(t, "upstream-model", body["model"])
+					assert.Equal(t, "existing-cache", body["prompt_cache_key"])
+					w.Header().Set("Content-Type", "application/json")
+					if len(credentials) <= tc.failures {
+						// The cooldown affects new requests, not this request's pending retry.
+						service.StartChannelRateLimitCooldown(channels[0].Id, "rate-limit-cache-model", 30)
+						if len(credentials) == 1 {
+							newContext, _ := gin.CreateTestContext(httptest.NewRecorder())
+							selected, _, err := service.CacheGetRandomSatisfiedChannel(&service.RetryParam{Ctx: newContext, TokenGroup: "default", ModelName: "rate-limit-cache-model", RequestPath: "/v1/chat/completions"})
+							assert.NoError(t, err)
+							if assert.NotNil(t, selected) {
+								assert.Equal(t, channels[1].Id, selected.Id, "new requests must still avoid the cooled member")
+							}
+						}
+						if tc.invalidate {
+							info := channels[0].ChannelInfo
+							info.MultiKeyStatusList = map[int]int{0: common.ChannelStatusAutoDisabled}
+							encoded, err := common.Marshal(info)
+							assert.NoError(t, err)
+							assert.NoError(t, db.Model(&model.Channel{}).Where("id = ?", channels[0].Id).Update("channel_info", string(encoded)).Error)
+							model.InitChannelCache()
+						}
+						w.WriteHeader(http.StatusTooManyRequests)
+						_, err := w.Write([]byte(`{"error":{"message":"temporarily busy","type":"rate_limit_error"}}`))
+						assert.NoError(t, err)
+						return
+					}
+					_, err := w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"recovered"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}`))
+					assert.NoError(t, err)
+				}))
+				defer upstream.Close()
+				mapping := `{"rate-limit-cache-model":"upstream-model"}`
+				channels = []model.Channel{
+					{Name: "original", Type: constant.ChannelTypeOpenAI, Key: "key-a\nkey-b", Status: common.ChannelStatusEnabled, Group: "default", Models: "rate-limit-cache-model", BaseURL: &upstream.URL, AutoBan: common.GetPointer(0), ModelMapping: &mapping, Priority: common.GetPointer(int64(100)), Weight: common.GetPointer(uint(10)), ChannelInfo: model.ChannelInfo{IsMultiKey: true, MultiKeyMode: constant.MultiKeyModePolling}},
+					{Name: "backup", Type: constant.ChannelTypeOpenAI, Key: "backup", Status: common.ChannelStatusEnabled, Group: "default", Models: "rate-limit-cache-model", BaseURL: &upstream.URL, AutoBan: common.GetPointer(0), ModelMapping: &mapping, Priority: common.GetPointer(int64(100)), Weight: common.GetPointer(uint(10))},
+				}
+				require.NoError(t, db.Create(&channels).Error)
+				if tc.logical {
+					group := model.ChannelLogicalGroup{Name: "rate-limit-retry", Status: model.ChannelLogicalGroupStatusEnabled, Revision: 1}
+					require.NoError(t, db.Create(&group).Error)
+					for i := range channels {
+						channels[i].LogicalChannelID = &group.Id
+						require.NoError(t, db.Model(&channels[i]).Update("logical_channel_id", group.Id).Error)
+						require.NoError(t, db.Create(&model.ChannelLogicalGroupMember{LogicalGroupID: group.Id, ChannelID: channels[i].Id, Weight: 100, AddressFingerprint: strings.Repeat("a", 64)}).Error)
+					}
+					t.Cleanup(func() {
+						require.NoError(t, db.Where("logical_group_id = ?", group.Id).Delete(&model.ChannelLogicalGroupMember{}).Error)
+						require.NoError(t, db.Delete(&group).Error)
+					})
+				}
+				for _, ch := range channels {
+					require.NoError(t, ch.AddAbilities(db))
+					require.NoError(t, db.Create(&model.ChannelSmartScheduleRouteState{ChannelId: ch.Id, GroupName: "default", ModelName: "rate-limit-cache-model", ParticipationSet: true}).Error)
+				}
+				t.Cleanup(func() {
+					for _, ch := range channels {
+						require.NoError(t, db.Where("channel_id = ?", ch.Id).Delete(&model.ChannelSmartScheduleRouteState{}).Error)
+						require.NoError(t, db.Where("channel_id = ?", ch.Id).Delete(&model.Ability{}).Error)
+						require.NoError(t, db.Delete(&ch).Error)
+					}
+				})
+				model.InitChannelCache()
+				recorder := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(recorder)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"rate-limit-cache-model","prompt_cache_key":"existing-cache","messages":[{"role":"user","content":"hello"}]}`))
+				c.Request.Header.Set("Content-Type", "application/json")
+				common.SetContextKey(c, constant.ContextKeyUserId, user.Id)
+				common.SetContextKey(c, constant.ContextKeyTokenId, token.Id)
+				common.SetContextKey(c, constant.ContextKeyTokenKey, token.Key)
+				common.SetContextKey(c, constant.ContextKeyUserSetting, dto.UserSetting{BillingPreference: "wallet_only"})
+				common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+				common.SetContextKey(c, constant.ContextKeyTokenGroup, "default")
+				common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+				require.Nil(t, middleware.SetupContextForSelectedChannel(c, &channels[0], "rate-limit-cache-model"))
+				Relay(c, types.RelayFormatOpenAI)
+				assert.Equal(t, tc.want, credentials, recorder.Body.String())
+				if tc.failures < len(tc.want) {
+					assert.Equal(t, http.StatusOK, recorder.Code)
+					assert.Contains(t, recorder.Body.String(), "recovered")
+				} else {
+					assert.Equal(t, http.StatusTooManyRequests, recorder.Code)
+				}
+				if !tc.invalidate && len(tc.want) > 1 {
+					events := service.RequestPolicy(c).Events()
+					require.GreaterOrEqual(t, len(events), 3)
+					assert.Equal(t, "429 原渠道原 Key 重试", events[2].Decision.Reason)
+				}
+			})
+		}
+	}
+}
+
+func TestRateLimitAndFastFailureDoNotConsumeEachOthersBudget(t *testing.T) {
+	policy := channelSmartScheduleTestGroupPolicy("vip", channelMonitorSmartScheduleStrategySmart, false,
+		channelMonitorSmartScheduleApplyPriorityWeight, []string{"model-a"}, 5, 80, 30)
+	policy.FastFailureSameChannelRetryCount, policy.FastFailureRetryDelayMs = common.GetPointer(1), common.GetPointer(250)
+	budget := &relayFastFailureRetryBudget{loaded: true, enabled: true, policies: smartScheduleGroupPolicies{policy}, rateLimitRetryCount: 2, rateLimitRetryDelayMs: 1500}
+	for _, tc := range []struct {
+		status int
+		want   relayRetryDecision
+		delay  time.Duration
+	}{
+		{429, relayRetryFastFailureSameChannel, 1500 * time.Millisecond},
+		{502, relayRetryFastFailureSameChannel, 250 * time.Millisecond},
+		{502, relayRetryNone, 0},
+		{429, relayRetryFastFailureSameChannel, 1500 * time.Millisecond},
+		{429, relayRetryNone, 0},
+	} {
+		decision, delay := budget.decide("vip", "model-a", 7, time.Millisecond, true, false, tc.status)
+		assert.Equal(t, tc.want, decision)
+		assert.Equal(t, tc.delay, delay)
+	}
+}
+
+func TestGlobalRateLimitRetrySettingsRejectInvalidUpdates(t *testing.T) {
+	setupChannelMonitorControllerTestDB(t)
+	for _, fields := range []map[string]any{
+		{"smart_schedule_rate_limit_same_channel_retry_count": -1},
+		{"smart_schedule_rate_limit_same_channel_retry_count": 11},
+		{"smart_schedule_rate_limit_retry_delay_ms": -1},
+		{"smart_schedule_rate_limit_retry_delay_ms": 60001},
+	} {
+		fields["smart_schedule_control_revision"] = ""
+		ctx, recorder := newChannelMonitorControllerContext(t, http.MethodPut, "/api/channel_monitor/settings", fields)
+		UpdateChannelMonitorSettings(ctx)
+		assert.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+		assert.Contains(t, recorder.Body.String(), "429")
+	}
+	defaults := channelMonitorSettingsFromOptions(map[string]string{})
+	assert.Equal(t, 3, defaults.SmartScheduleRateLimitRetryCount)
+	assert.Equal(t, 1000, defaults.SmartScheduleRateLimitRetryDelayMs)
+}
+
+func TestGlobalRateLimitRetryAppliesSameValuesAcrossGroups(t *testing.T) {
+	first := channelSmartScheduleTestGroupPolicy("vip", channelMonitorSmartScheduleStrategySmart, false,
+		channelMonitorSmartScheduleApplyPriorityWeight, []string{"model-a"}, 5, 80, 30)
+	second := first
+	second.Group = "default"
+	first.FastFailureSameChannelRetryCount = common.GetPointer(0)
+	second.FastFailureSameChannelRetryCount = common.GetPointer(8)
+	useChannelMonitorOptionMap(t, map[string]string{
+		channelMonitorSmartScheduleEnabledOption:             "true",
+		channelMonitorSmartScheduleGroupPoliciesOption:       channelSmartScheduleTestGroupPoliciesJSON(t, first, second),
+		channelMonitorSmartScheduleRateLimitRetryCountOption: "2",
+		channelMonitorSmartScheduleRateLimitRetryDelayOption: "750",
+	})
+	for _, group := range []string{"vip", "default"} {
+		budget := &relayFastFailureRetryBudget{}
+		for range 2 {
+			decision, delay := budget.decide(group, "model-a", 7, time.Minute, true, false, 429)
+			assert.Equal(t, relayRetryFastFailureSameChannel, decision)
+			assert.Equal(t, 750*time.Millisecond, delay)
+		}
+		decision, _ := budget.decide(group, "model-a", 7, time.Minute, true, false, 429)
+		assert.Equal(t, relayRetryNone, decision)
 	}
 }

@@ -185,6 +185,8 @@ const formValues = {
   smartScheduleRealtimeRetentionMinutes: 120,
   smartScheduleRealtimeSampleLimit: 20_000,
   smartScheduleRateLimitCooldownSeconds: 30,
+  smartScheduleRateLimitSameChannelRetryCount: 2,
+  smartScheduleRateLimitRetryDelayMs: 750,
   smartScheduleForceReset: true,
 } as ChannelMonitorSettingsFormValues
 
@@ -219,10 +221,19 @@ describe('channel monitor settings submit payload', () => {
       'smart_schedule_group_policies',
       'smart_schedule_performance_window_minutes',
       'smart_schedule_rate_limit_cooldown_seconds',
+      'smart_schedule_rate_limit_retry_delay_ms',
+      'smart_schedule_rate_limit_same_channel_retry_count',
       'smart_schedule_realtime_retention_minutes',
       'smart_schedule_realtime_sample_limit',
     ])
     assert.equal(payload.smart_schedule_control_revision, 'revision-a')
+    assert.equal(payload.smart_schedule_rate_limit_same_channel_retry_count, 2)
+    assert.equal(payload.smart_schedule_rate_limit_retry_delay_ms, 750)
+    assert.equal(
+      'rate_limit_same_channel_retry_count' in
+        (payload.smart_schedule_group_policies?.[0] ?? {}),
+      false
+    )
     assert.equal(payload.smart_schedule_group_policies?.[0]?.group, 'vip')
     assert.equal(
       payload.smart_schedule_group_policies?.[0]?.immediate_ejection_enabled,

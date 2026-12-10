@@ -850,6 +850,8 @@ export type ChannelMonitorSettings = {
   smart_schedule_realtime_retention_minutes: number
   smart_schedule_realtime_sample_limit: number
   smart_schedule_rate_limit_cooldown_seconds: number
+  smart_schedule_rate_limit_same_channel_retry_count?: number
+  smart_schedule_rate_limit_retry_delay_ms?: number
   smart_schedule_control_revision: string
   smart_schedule_force_reset_task_created?: boolean
   smart_schedule_force_reset_task_id?: string
