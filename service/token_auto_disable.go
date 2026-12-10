@@ -127,6 +127,8 @@ func (cause *TokenAutoDisableCause) Error() string { return cause.Record.Respons
 
 type tokenProtectionContextKey struct{}
 type tokenProtectionRequest struct {
+	terminationLogged    atomic.Bool
+	monitorRecorded      atomic.Bool
 	channelId            atomic.Int64
 	manager              *tokenProtectionManager
 	epoch                *tokenProtectionEpoch

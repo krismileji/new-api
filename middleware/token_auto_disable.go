@@ -55,6 +55,7 @@ func protectTokenRequest(c *gin.Context, token *model.Token) (func(), bool) {
 		}
 	})
 	return func() {
+		defer unregister()
 		if !stopInterrupt() {
 			<-interrupted
 		}
@@ -66,7 +67,7 @@ func protectTokenRequest(c *gin.Context, token *model.Token) (func(), bool) {
 			_ = response.SetReadDeadline(time.Time{})
 			_ = response.SetWriteDeadline(time.Time{})
 		}
-		unregister()
+		service.FinalizeTokenProtectionRequest(c)
 	}, false
 }
 

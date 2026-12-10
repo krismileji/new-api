@@ -17,9 +17,16 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  RouterProvider,
+} from '@tanstack/react-router'
 import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, expect, test } from 'vitest'
+import { afterEach, expect, test, vi } from 'vitest'
 
 import { api } from '@/lib/api'
 
@@ -41,11 +48,20 @@ afterEach(() => {
 function renderProtection(
   settings: TokenProtectionSettings = { revision: 1, enabled: false, rules: [] }
 ) {
+  vi.spyOn(window, 'scrollTo').mockImplementation(() => undefined)
   const requests: Array<{ method?: string; url?: string; data: unknown }> = []
-  const network = { saveFails: false, released: false }
-  client = new QueryClient({
+  const network = {
+    saveFails: false,
+    released: false,
+    recordsEmpty: false,
+    recordsFail: false,
+    missingEvidence: false,
+    pending: false,
+  }
+  const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   })
+  client = queryClient
   api.defaults.adapter = async (config) => {
     if (config.method !== 'get') {
       requests.push({
@@ -66,28 +82,28 @@ function renderProtection(
       data = null
     }
     if (config.url?.endsWith('/records')) {
+      if (network.recordsFail) throw new Error('记录加载失败')
+      const record = {
+        id: 'incident',
+        token_id: 42,
+        user_id: 7,
+        token_name: '测试 Key',
+        rule_name: '策略拦截',
+        channel_id: 3,
+        request_id: network.missingEvidence ? '' : 'request-test',
+        upstream_status: 403,
+        error_summary: network.missingEvidence ? '' : 'policy violation',
+        response_status: 451,
+        response_message: '此 Key 已禁用',
+        canceled_requests: 2,
+        created_at: 1726540000,
+        released_at: network.released ? 1726540001 : 0,
+        released_by: network.released ? 1 : 0,
+      }
       data = {
-        total: 1,
-        pending: [],
-        records: [
-          {
-            id: 'incident',
-            token_id: 42,
-            user_id: 7,
-            token_name: '测试 Key',
-            rule_name: '策略拦截',
-            channel_id: 3,
-            request_id: 'request-test',
-            upstream_status: 403,
-            error_summary: 'policy violation',
-            response_status: 451,
-            response_message: '此 Key 已禁用',
-            canceled_requests: 2,
-            created_at: 1726540000,
-            released_at: network.released ? 1726540001 : 0,
-            released_by: network.released ? 1 : 0,
-          },
-        ],
+        total: network.recordsEmpty ? 0 : 1,
+        pending: network.pending ? [record] : [],
+        records: network.recordsEmpty ? [] : [record],
       }
     }
     return {
@@ -98,11 +114,25 @@ function renderProtection(
       config,
     }
   }
-  render(
-    <QueryClientProvider client={client}>
-      <TokenProtectionDialog onOpenChange={() => {}} />
-    </QueryClientProvider>
-  )
+  const root = createRootRoute()
+  const dialog = createRoute({
+    getParentRoute: () => root,
+    path: '/',
+    component: () => (
+      <QueryClientProvider client={queryClient}>
+        <TokenProtectionDialog onOpenChange={() => {}} />
+      </QueryClientProvider>
+    ),
+  })
+  const logs = createRoute({
+    getParentRoute: () => root,
+    path: '/usage-logs/$section',
+  })
+  const router = createRouter({
+    routeTree: root.addChildren([dialog, logs]),
+    history: createMemoryHistory({ initialEntries: ['/'] }),
+  })
+  render(<RouterProvider router={router} />)
   return { requests, network }
 }
 
@@ -118,6 +148,7 @@ test('新增规则时拒绝空关键词并保存状态码、关键词和全局�
   expect(requests).toHaveLength(0)
   await user.type(screen.getByLabelText('错误信息包含'), 'policy violation')
   await user.click(screen.getByRole('switch', { name: '自动禁用用户 API Key' }))
+  expect(screen.getByText('有未保存的更改，保存后生效')).toBeVisible()
   await user.clear(screen.getByLabelText('返回状态码'))
   await user.type(screen.getByLabelText('返回状态码'), '451')
   await user.click(screen.getByRole('button', { name: '保存规则' }))
@@ -135,6 +166,7 @@ test('新增规则时拒绝空关键词并保存状态码、关键词和全局�
       },
     ],
   })
+  expect(await screen.findByText('配置已保存')).toBeVisible()
 })
 
 test('保存失败时保留规则草稿并允许再次提交', async () => {
@@ -171,6 +203,67 @@ test('禁用记录必须确认后解除且刷新为已解除状态', async () =>
   expect(
     screen.queryByRole('button', { name: '解除禁用' })
   ).not.toBeInTheDocument()
+})
+
+test('打开禁用记录直接显示触发原因并可复制请求 ID、定位对应日志', async () => {
+  const user = userEvent.setup()
+  renderProtection()
+  await user.click(await screen.findByRole('tab', { name: '禁用记录' }))
+  const record = await screen.findByRole('article', {
+    name: 'API Key 42 禁用记录',
+  })
+  expect(within(record).getByText('policy violation')).toBeVisible()
+  expect(within(record).getByText('命中规则：策略拦截')).toBeVisible()
+  expect(within(record).getByText('上游 HTTP 403')).toBeVisible()
+  expect(within(record).getByText('客户端收到的错误 · HTTP 451')).toBeVisible()
+  const logs = within(record).getByRole('link', { name: '查看使用日志' })
+  const url = new URL(logs.getAttribute('href') ?? '', 'http://localhost')
+  expect(url.pathname).toBe('/usage-logs/common')
+  expect(url.searchParams.get('requestId')).toBe('request-test')
+  expect(url.searchParams.get('startTime')).toBe('1726536400000')
+  await user.click(within(record).getByRole('button', { name: '复制请求 ID' }))
+  expect(await navigator.clipboard.readText()).toBe('request-test')
+})
+
+test('历史记录缺少追溯信息时说明原因且不显示无效日志入口', async () => {
+  const user = userEvent.setup()
+  const { network } = renderProtection()
+  network.missingEvidence = true
+  await user.click(await screen.findByRole('tab', { name: '禁用记录' }))
+  expect(await screen.findByText('此历史记录未保存触发错误摘要')).toBeVisible()
+  expect(screen.getByText('此历史记录未保存请求 ID')).toBeVisible()
+  expect(
+    screen.queryByRole('link', { name: '查看使用日志' })
+  ).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole('button', { name: '复制请求 ID' })
+  ).not.toBeInTheDocument()
+})
+
+test('禁用记录尚未保存时突出提示且不允许解除', async () => {
+  const user = userEvent.setup()
+  const { network } = renderProtection()
+  network.pending = true
+  await user.click(await screen.findByRole('tab', { name: '禁用记录' }))
+  expect(
+    await screen.findByText('本机已拦截，禁用记录正在保存。')
+  ).toBeVisible()
+  expect(screen.getAllByRole('article')).toHaveLength(1)
+  expect(screen.getByRole('button', { name: '解除禁用' })).toBeDisabled()
+})
+
+test('禁用记录加载失败可重试且空记录显示明确说明', async () => {
+  const user = userEvent.setup()
+  const { network } = renderProtection()
+  network.recordsFail = true
+  await user.click(await screen.findByRole('tab', { name: '禁用记录' }))
+  expect(await screen.findByText('禁用记录加载失败')).toBeVisible()
+  network.recordsFail = false
+  network.recordsEmpty = true
+  await user.click(screen.getByRole('button', { name: 'Retry' }))
+  expect(await screen.findByText('暂无自动禁用记录')).toBeVisible()
+  expect(screen.queryByRole('article')).not.toBeInTheDocument()
+  expect(screen.getByRole('button', { name: '下一页' })).toBeDisabled()
 })
 
 test('规则校验拒绝成功返回码和非数字渠道编号', () => {

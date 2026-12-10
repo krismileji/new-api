@@ -21,6 +21,8 @@ import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Controller, useFieldArray, useForm } from 'react-hook-form'
 import { toast } from 'sonner'
 
+import { EmptyState } from '@/components/empty-state'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Field, FieldDescription, FieldLabel } from '@/components/ui/field'
 import { Switch } from '@/components/ui/switch'
@@ -71,11 +73,19 @@ export function TokenProtectionSettings(props: { settings: Settings }) {
           control={form.control}
           name='enabled'
           render={({ field }) => (
-            <Field orientation='horizontal' className='rounded-lg border p-4'>
+            <Field
+              orientation='horizontal'
+              className='bg-muted/30 rounded-xl border p-4'
+            >
               <div className='flex-1'>
-                <FieldLabel htmlFor='token-protection-enabled'>
-                  自动禁用用户 API Key
-                </FieldLabel>
+                <div className='flex flex-wrap items-center gap-2'>
+                  <FieldLabel htmlFor='token-protection-enabled'>
+                    自动禁用用户 API Key
+                  </FieldLabel>
+                  <Badge variant={field.value ? 'default' : 'secondary'}>
+                    {field.value ? '开启' : '关闭'}
+                  </Badge>
+                </div>
                 <FieldDescription>
                   关闭后停止触发新禁用，已有禁用仍需管理员解除。
                 </FieldDescription>
@@ -88,14 +98,22 @@ export function TokenProtectionSettings(props: { settings: Settings }) {
             </Field>
           )}
         />
-        <p className='text-muted-foreground text-sm'>
-          按顺序匹配，采用首条命中规则。已开始的流式响应会结束，无法更改已发出的
-          HTTP 状态码。
-        </p>
-        {rules.fields.length === 0 && (
-          <p className='text-muted-foreground py-6 text-center'>
-            尚未配置规则，添加后保存即可生效。
+        <div className='space-y-2 rounded-lg border p-3 text-sm'>
+          <p className='font-medium'>禁用的是用户 API Key，不是上游渠道密钥</p>
+          <p className='text-muted-foreground'>
+            上游状态码与错误关键词同时满足时，按顺序采用首条命中规则；禁用该 Key
+            在所有渠道的新请求，并通知取消它的在途请求。恢复使用需在「禁用记录」中解除。
           </p>
+          <p className='text-muted-foreground text-xs'>
+            已开始的流式响应会结束，无法更改已发出的 HTTP 状态码。
+          </p>
+        </div>
+        {rules.fields.length === 0 && (
+          <EmptyState
+            title='尚未配置禁用规则'
+            description='先添加上游状态码和错误关键词，再保存规则。仅开启开关不会触发禁用。'
+            className='min-h-40'
+          />
         )}
         {rules.fields.map((rule, index) => (
           <TokenProtectionRuleFields
@@ -116,7 +134,10 @@ export function TokenProtectionSettings(props: { settings: Settings }) {
           添加规则
         </Button>
       </fieldset>
-      <div className='flex justify-end border-t pt-4'>
+      <div className='flex flex-wrap items-center justify-between gap-2 border-t pt-4'>
+        <p className='text-muted-foreground text-xs' role='status'>
+          {form.formState.isDirty ? '有未保存的更改，保存后生效' : '配置已保存'}
+        </p>
         <Button type='submit' disabled={save.isPending}>
           {save.isPending ? '正在保存…' : '保存规则'}
         </Button>

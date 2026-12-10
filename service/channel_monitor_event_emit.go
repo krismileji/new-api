@@ -78,11 +78,6 @@ func EmitChannelMonitorSuccessEvent(
 	event.IsFinalAttempt = true
 	event.RequestDispatched = true
 	event.SchedulingEligible = channelMonitorEventSchedulingEligible(ctx, source)
-	if ctx != nil && ctx.Request != nil && TokenAutoDisableFromContext(ctx.Request.Context()) != nil {
-		event.Outcome = model.ChannelMonitorEventOutcomeCanceled
-		event.SchedulingEligible = false
-		event.ErrorCode = string(TokenAutoDisabledCode)
-	}
 	event.PromptTokens = channelMonitorNonNegativeIntPointer(input.PromptTokens)
 	event.CompletionTokens = channelMonitorNonNegativeIntPointer(input.CompletionTokens)
 	event.CacheReadTokens = channelMonitorNonNegativeIntPointer(input.CacheReadTokens)
@@ -111,6 +106,9 @@ func EmitChannelMonitorSuccessEvent(
 		event.SettledCostNanoCNY = *settledCost
 	} else {
 		event.CostStatus = model.ChannelMonitorEventCostUnresolved
+	}
+	if !applyTokenProtectionEvent(ctx, &event) {
+		return ChannelMonitorEventPublishStatusInvalid
 	}
 	status, err := EnqueueChannelMonitorEvent(event)
 	ObserveChannelMonitorEventPublishStatus(channelMonitorPublishContext(ctx), status, err)
@@ -188,6 +186,9 @@ func EmitChannelMonitorFailureEvent(
 			durationMs = 0
 		}
 		event.AttemptDurationMs = &durationMs
+	}
+	if !applyTokenProtectionEvent(ctx, &event) {
+		return ChannelMonitorEventPublishStatusInvalid
 	}
 	status, enqueueErr := EnqueueChannelMonitorEvent(event)
 	ObserveChannelMonitorEventPublishStatus(channelMonitorPublishContext(ctx), status, enqueueErr)

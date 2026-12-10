@@ -5,23 +5,35 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
 
-func setupTokenProtectionTest(t *testing.T) (*gorm.DB, *model.Token) {
+func setupTokenProtectionTest(t *testing.T, dialects ...gorm.Dialector) (*gorm.DB, *model.Token) {
 	t.Helper()
 	t.Setenv("TOKEN_AUTO_DISABLE_JOURNAL_DIR", t.TempDir())
-	db, err := gorm.Open(sqlite.Open(t.TempDir()+"/tokens.db"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	var dialect gorm.Dialector = sqlite.Open(t.TempDir() + "/tokens.db")
+	if len(dialects) > 0 {
+		dialect = dialects[0]
+	}
+	db, err := gorm.Open(dialect, &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	require.NoError(t, err)
 	oldDB, oldManager, redis := model.DB, tokenProtection.Load(), common.RedisEnabled
 	model.DB, common.RedisEnabled = db, false
@@ -43,6 +55,115 @@ func setupTokenProtectionTest(t *testing.T) (*gorm.DB, *model.Token) {
 
 func tokenProtectionTestSettings() TokenAutoDisableSettings {
 	return TokenAutoDisableSettings{Enabled: true, Rules: []TokenAutoDisableRule{{Id: "policy", Name: "内容拒绝", Enabled: true, StatusCodes: []int{403}, Keywords: []string{"policy violation"}, ResponseStatus: 451, ResponseMessage: "此 Key 已被禁用"}}}
+}
+
+func TestTokenProtectionTerminationRetainsCorrelatedEvidence(t *testing.T) {
+	engine := os.Getenv("TOKEN_PROTECTION_LOG_TEST_ENGINE")
+	if engine == "" {
+		engine = "sqlite"
+	}
+	var dialect gorm.Dialector
+	switch engine {
+	case "sqlite":
+		dialect = sqlite.Open(t.TempDir() + "/logs.db")
+	case "mysql", "postgres":
+		dsn := os.Getenv("TOKEN_PROTECTION_LOG_TEST_DSN")
+		// External runs must use the disposable database for this regression.
+		require.Contains(t, dsn, "/new_api_token_log_test")
+		if engine == "mysql" {
+			dialect = mysql.Open(dsn)
+		} else {
+			dialect = postgres.Open(dsn)
+		}
+	default:
+		t.Fatalf("unsupported test database: %s", engine)
+	}
+	oldMainType, oldLogType := common.MainDatabaseType(), common.LogDatabaseType()
+	common.SetDatabaseTypes(common.DatabaseType(engine), common.DatabaseType(engine))
+	t.Cleanup(func() { common.SetDatabaseTypes(oldMainType, oldLogType) })
+	for _, settled := range []bool{false, true} {
+		t.Run(map[bool]string{false: "before-settlement", true: "after-partial-settlement"}[settled], func(t *testing.T) {
+			db, token := setupTokenProtectionTest(t, dialect)
+			t.Cleanup(func() {
+				require.NoError(t, db.Migrator().DropTable(&model.Log{}, &model.User{}, &model.Token{}, &model.TokenAutoDisableConfig{}, &model.TokenAutoDisableRecord{}, &model.ChannelMonitorRequestStatsDisable{}))
+			})
+			var version string
+			query := "SELECT version()"
+			if engine == "sqlite" {
+				query = "SELECT sqlite_version()"
+			}
+			require.NoError(t, db.Raw(query).Scan(&version).Error)
+			t.Logf("database=%s version=%s", engine, version)
+			require.NoError(t, db.AutoMigrate(&model.Log{}, &model.User{}))
+			require.NoError(t, db.Create(&model.User{Id: token.UserId, Username: "owner"}).Error)
+			oldLogDB, oldEnabled := model.LOG_DB, constant.ErrorLogEnabled
+			model.LOG_DB, constant.ErrorLogEnabled = db, true
+			t.Cleanup(func() { model.LOG_DB, constant.ErrorLogEnabled = oldLogDB, oldEnabled })
+			writer := newChannelMonitorEventWriter(nil, channelMonitorEventWriterConfig{QueueCapacity: 8, MaxAttempts: 1})
+			setChannelMonitorEventWriterForTest(t, writer)
+			t.Cleanup(writer.cancelRun)
+			_, err := SaveTokenAutoDisableSettings(t.Context(), tokenProtectionTestSettings())
+			require.NoError(t, err)
+			contexts := make([]*gin.Context, 0, 2)
+			for _, id := range []string{"trigger", "peer"} {
+				ctx, done, denied := RegisterTokenProtection(t.Context(), token, id)
+				t.Cleanup(done)
+				require.Nil(t, denied)
+				SetTokenProtectionChannel(ctx, 7)
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(ctx)
+				c.Set(common.RequestIdKey, id)
+				c.Set("id", token.UserId)
+				c.Set("token_id", token.Id)
+				c.Set("token_name", token.Name)
+				c.Set("original_model", "test-model")
+				contexts = append(contexts, c)
+			}
+			ObserveTokenAutoDisableError(contexts[0].Request.Context(), 7, 403, "policy violation api_key:"+token.Key)
+			for _, c := range contexts {
+				if settled {
+					EmitChannelMonitorSuccessEvent(c, &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelId: 7}, StartTime: time.Now()}, ChannelMonitorSuccessEventInput{})
+				}
+				FinalizeTokenProtectionRequest(c)
+				FinalizeTokenProtectionRequest(c)
+			}
+			var logs []model.Log
+			require.NoError(t, db.Order("id").Find(&logs).Error)
+			require.Len(t, logs, 2)
+			assert.Equal(t, "trigger", logs[0].RequestId)
+			assert.Contains(t, logs[0].Content, "policy violation")
+			assert.Contains(t, logs[0].Content, "403")
+			assert.Equal(t, "peer", logs[1].RequestId)
+			assert.Contains(t, logs[1].Content, "取消")
+			assert.NotContains(t, logs[1].Content, "policy violation")
+			assert.NotContains(t, logs[0].Other, token.Key)
+			assert.NotContains(t, logs[0].Content, token.Key)
+			var other map[string]any
+			require.NoError(t, common.UnmarshalJsonStr(logs[0].Other, &other))
+			adminInfo, ok := other["admin_info"].(map[string]any)
+			require.True(t, ok)
+			incident, ok := adminInfo["token_auto_disable"].(map[string]any)
+			require.True(t, ok)
+			assert.Equal(t, "trigger", incident["trigger_request_id"])
+			assert.Equal(t, "policy", incident["rule_id"])
+			require.Len(t, writer.queue, 2)
+			for i := range 2 {
+				event := (<-writer.queue).event
+				assert.False(t, event.SchedulingEligible)
+				assert.False(t, event.RuntimeProtectionEligible)
+				assert.NotContains(t, event.ErrorMessage, token.Key)
+				if i == 0 {
+					assert.Equal(t, "trigger", event.RequestId)
+					assert.Equal(t, model.ChannelMonitorEventOutcomeFailure, event.Outcome)
+					assert.Equal(t, 403, *event.StatusCode)
+					assert.Contains(t, event.ErrorMessage, "policy violation")
+				} else {
+					assert.Equal(t, "peer", event.RequestId)
+					assert.Equal(t, model.ChannelMonitorEventOutcomeCanceled, event.Outcome)
+				}
+			}
+		})
+	}
 }
 
 func TestTokenProtectionRequiresStatusChannelAndError(t *testing.T) {
