@@ -166,6 +166,7 @@ func (s *captureSSE) flush(output *captureResponseText, limit int) {
 type captureResponse struct {
 	Type         string              `json:"type"`
 	Text         string              `json:"text"`
+	Refusal      string              `json:"refusal"`
 	Message      string              `json:"message"`
 	Error        captureError        `json:"error"`
 	Content      []capturePart       `json:"content"`
@@ -269,6 +270,16 @@ func (out *captureResponseText) appendEvent(event captureResponse, limit int) {
 	case "response.output_text.delta", "response.refusal.delta":
 		var text string
 		if common.Unmarshal(event.Delta, &text) == nil {
+			out.text.appendString(text, limit)
+		}
+	case "response.output_text.done", "response.refusal.done":
+		// Done events repeat the completed value after its delta events. Keep
+		// the snapshot when it was not already emitted as the end of the text.
+		text := event.Text
+		if text == "" {
+			text = event.Refusal
+		}
+		if text != "" && !strings.HasSuffix(out.text.String(), text) {
 			out.text.appendString(text, limit)
 		}
 	case "response.output_item.added", "response.output_item.done":

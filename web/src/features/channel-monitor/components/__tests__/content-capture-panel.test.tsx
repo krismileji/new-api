@@ -27,7 +27,8 @@ function summary(
   id: string,
   userId: number,
   username: string,
-  preview: string
+  preview: string,
+  overrides: Partial<ContentCaptureSummary> = {}
 ): ContentCaptureSummary {
   return {
     id,
@@ -49,6 +50,7 @@ function summary(
     request_truncated: false,
     response_truncated: false,
     request_preview: preview,
+    ...overrides,
   }
 }
 
@@ -75,8 +77,13 @@ const enabled: ContentCaptureState = {
   },
   items: [
     summary('r1', 7, 'alice', 'translate this'),
-    summary('r2', 7, 'alice', 'translate that'),
-    summary('r3', 8, 'bob', 'hello world'),
+    summary('r2', 7, 'alice', 'translate that', {
+      channel_id: 2,
+      token_id: 71,
+      token_name: 'alice-key-secondary',
+      model: 'claude-test',
+    }),
+    summary('r3', 8, 'bob', 'hello world', { model: 'gemini-test' }),
   ],
 }
 
@@ -159,9 +166,12 @@ describe('ContentCapturePanel', () => {
 
     await user.click(await screen.findByRole('button', { name: '查看请求 r1' }))
     const detail = await screen.findByRole('dialog', { name: '请求内容' })
-    expect(await within(detail).findByText('翻译这一句')).toBeVisible()
+    const conversation = within(detail).getByRole('region', {
+      name: '本轮对话内容',
+    })
+    expect(await within(conversation).findByText('翻译这一句')).toBeVisible()
     expect(
-      within(detail).getByText(/Translation\s+with a newline/)
+      within(conversation).getByText(/Translation\s+with a newline/)
     ).toBeVisible()
     const raw = within(detail).getByRole('button', { name: '原始报文' })
     expect(raw).toHaveAttribute('aria-expanded', 'false')
@@ -181,9 +191,56 @@ describe('ContentCapturePanel', () => {
     expect(await screen.findByText('hello world')).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: /alice（#7）2 条/ }))
 
-    expect(screen.getByLabelText('筛选抓取记录')).toHaveValue('7')
+    expect(screen.getByLabelText('按用户筛选')).toHaveValue('7')
+    expect(screen.getByLabelText('筛选抓取记录')).toHaveValue('')
     expect(screen.queryByText('hello world')).not.toBeInTheDocument()
     expect(screen.getByText('translate this')).toBeInTheDocument()
+  })
+
+  test('combines channel, user, model and API Key filters', async () => {
+    getContentCaptureMock.mockResolvedValue(enabled)
+    const user = userEvent.setup()
+    renderPanel()
+
+    expect(await screen.findByText('hello world')).toBeInTheDocument()
+    await user.selectOptions(screen.getByLabelText('按渠道筛选'), '2')
+    await user.selectOptions(screen.getByLabelText('按用户筛选'), '7')
+    await user.selectOptions(screen.getByLabelText('按模型筛选'), 'claude-test')
+    await user.selectOptions(screen.getByLabelText('按 API Key 筛选'), '71')
+
+    expect(screen.getByText('translate that')).toBeVisible()
+    expect(screen.queryByText('translate this')).not.toBeInTheDocument()
+    expect(screen.queryByText('hello world')).not.toBeInTheDocument()
+
+    await user.selectOptions(screen.getByLabelText('按渠道筛选'), '1')
+    expect(screen.queryByText('translate that')).not.toBeInTheDocument()
+  })
+
+  test('shows an overview of captured records before the record list', async () => {
+    getContentCaptureMock.mockResolvedValue(enabled)
+    renderPanel()
+
+    const overview = await screen.findByLabelText('抓取数据概览')
+    expect(within(overview).getByText('当前记录')).toBeVisible()
+    expect(within(overview).getByText('涉及用户')).toBeVisible()
+    expect(within(overview).getByText('涉及模型')).toBeVisible()
+    expect(within(overview).getByText('流式请求')).toBeVisible()
+    expect(within(overview).getByText('失败请求')).toBeVisible()
+    expect(
+      within(overview).getByText('当前记录').parentElement
+    ).toHaveTextContent('3')
+    expect(
+      within(overview).getByText('涉及用户').parentElement
+    ).toHaveTextContent('2')
+    expect(
+      within(overview).getByText('涉及模型').parentElement
+    ).toHaveTextContent('3')
+    expect(
+      within(overview).getByText('流式请求').parentElement
+    ).toHaveTextContent('3')
+    expect(
+      within(overview).getByText('失败请求').parentElement
+    ).toHaveTextContent('0')
   })
 
   test('stopping capture asks before clearing records', async () => {

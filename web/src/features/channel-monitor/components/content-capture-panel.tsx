@@ -10,8 +10,10 @@ import { useMemo, useState } from 'react'
 import { DataTablePagination, DataTableView } from '@/components/data-table'
 import { ErrorState } from '@/components/error-state'
 import { LoadingState } from '@/components/loading-state'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { formatNumber, formatTimestamp } from '@/lib/format'
 
 import {
@@ -29,6 +31,9 @@ type UserTotal = {
   tokens: number
   models: number
 }
+
+const ALL_FILTER_VALUE = 'all'
+const UNKNOWN_MODEL_FILTER_VALUE = '__unknown_model__'
 
 function summarizeUsers(items: ContentCaptureSummary[]): UserTotal[] {
   const users = new Map<
@@ -76,6 +81,10 @@ function matchesSearch(item: ContentCaptureSummary, search: string): boolean {
 
 export function ContentCapturePanel() {
   const [search, setSearch] = useState('')
+  const [channelFilter, setChannelFilter] = useState(ALL_FILTER_VALUE)
+  const [userFilter, setUserFilter] = useState(ALL_FILTER_VALUE)
+  const [modelFilter, setModelFilter] = useState(ALL_FILTER_VALUE)
+  const [tokenFilter, setTokenFilter] = useState(ALL_FILTER_VALUE)
   const [selected, setSelected] = useState<string | null>(null)
   const capture = useQuery({
     queryKey: contentCaptureQueryKey,
@@ -85,11 +94,87 @@ export function ContentCapturePanel() {
   })
   const items = useMemo(() => capture.data?.items ?? [], [capture.data])
   const keyword = search.trim().toLowerCase()
+  const channels = useMemo(() => {
+    const counts = new Map<number, number>()
+    for (const item of items) {
+      counts.set(item.channel_id, (counts.get(item.channel_id) ?? 0) + 1)
+    }
+    return [...counts.entries()]
+      .sort(([left], [right]) => left - right)
+      .map(([id, count]) => ({
+        id,
+        count,
+        label: id > 0 ? `渠道 #${id}` : '未识别渠道',
+      }))
+  }, [items])
+  const userOptions = useMemo(
+    () =>
+      summarizeUsers(items).map((user) => ({
+        id: user.user_id,
+        count: user.count,
+        label: `${user.username || '未命名用户'}（#${user.user_id}）`,
+      })),
+    [items]
+  )
+  const models = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const item of items) {
+      const model = item.model || UNKNOWN_MODEL_FILTER_VALUE
+      counts.set(model, (counts.get(model) ?? 0) + 1)
+    }
+    return [...counts.entries()]
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([model, count]) => ({
+        value: model,
+        count,
+        label: model === UNKNOWN_MODEL_FILTER_VALUE ? '未识别模型' : model,
+      }))
+  }, [items])
+  const tokens = useMemo(() => {
+    const counts = new Map<number, { name: string; count: number }>()
+    for (const item of items) {
+      const token = counts.get(item.token_id) ?? {
+        name: item.token_name,
+        count: 0,
+      }
+      token.count += 1
+      counts.set(item.token_id, token)
+    }
+    return [...counts.entries()]
+      .sort(([left], [right]) => left - right)
+      .map(([id, token]) => ({
+        id,
+        count: token.count,
+        label: `${token.name || '未命名 API Key'}（#${id}）`,
+      }))
+  }, [items])
   const rows = useMemo(
-    () => items.filter((item) => matchesSearch(item, keyword)),
-    [items, keyword]
+    () =>
+      items.filter(
+        (item) =>
+          matchesSearch(item, keyword) &&
+          (channelFilter === ALL_FILTER_VALUE ||
+            String(item.channel_id) === channelFilter) &&
+          (userFilter === ALL_FILTER_VALUE ||
+            String(item.user_id) === userFilter) &&
+          (modelFilter === ALL_FILTER_VALUE ||
+            (item.model || UNKNOWN_MODEL_FILTER_VALUE) === modelFilter) &&
+          (tokenFilter === ALL_FILTER_VALUE ||
+            String(item.token_id) === tokenFilter)
+      ),
+    [items, keyword, channelFilter, userFilter, modelFilter, tokenFilter]
   )
   const users = useMemo(() => summarizeUsers(items), [items])
+  const overview = useMemo(
+    () => ({
+      records: items.length,
+      users: users.length,
+      models: new Set(items.map((item) => item.model).filter(Boolean)).size,
+      streams: items.filter((item) => item.is_stream).length,
+      failures: items.filter((item) => item.status_code >= 400).length,
+    }),
+    [items, users.length]
+  )
   const columns = useMemo<ColumnDef<ContentCaptureSummary>[]>(
     () => [
       {
@@ -112,22 +197,36 @@ export function ContentCapturePanel() {
       },
       {
         id: 'model',
-        header: '模型',
+        header: '模型 / 接口',
         cell: ({ row }) => (
-          <span className='break-all'>{row.original.model || '-'}</span>
+          <div className='space-y-1'>
+            <div className='break-all'>{row.original.model || '-'}</div>
+            <div className='text-muted-foreground text-xs break-all'>
+              {row.original.path || '-'}
+            </div>
+          </div>
         ),
       },
       {
         id: 'status',
         header: '状态',
-        cell: ({ row }) =>
-          `${row.original.status_code}${row.original.is_stream ? ' 流式' : ''}`,
+        cell: ({ row }) => (
+          <div className='flex flex-wrap gap-1'>
+            <Badge
+              variant={
+                row.original.status_code >= 400 ? 'destructive' : 'secondary'
+              }
+            >
+              HTTP {row.original.status_code || '-'}
+            </Badge>
+            {row.original.is_stream && <Badge variant='outline'>流式</Badge>}
+          </div>
+        ),
       },
       {
-        id: 'size',
-        header: '原始请求 / 响应字节',
-        cell: ({ row }) =>
-          `${formatNumber(row.original.request_size)} / ${formatNumber(row.original.response_size)}`,
+        id: 'duration',
+        header: '耗时',
+        cell: ({ row }) => `${formatNumber(row.original.duration_ms)} ms`,
       },
       {
         id: 'preview',
@@ -179,6 +278,27 @@ export function ContentCapturePanel() {
         key={`${capture.data.config.enabled}-${capture.data.config.started_at}`}
         config={capture.data.config}
       />
+      <dl
+        aria-label='抓取数据概览'
+        className='grid grid-cols-2 gap-2 sm:grid-cols-5'
+      >
+        {(
+          [
+            ['当前记录', overview.records],
+            ['涉及用户', overview.users],
+            ['涉及模型', overview.models],
+            ['流式请求', overview.streams],
+            ['失败请求', overview.failures],
+          ] as const
+        ).map(([label, value]) => (
+          <div key={label} className='bg-muted/30 rounded-lg border px-3 py-2'>
+            <dt className='text-muted-foreground text-xs'>{label}</dt>
+            <dd className='mt-1 font-semibold tabular-nums'>
+              {formatNumber(value)}
+            </dd>
+          </div>
+        ))}
+      </dl>
       {users.length > 0 && (
         <section className='space-y-2'>
           <h3 className='font-medium'>按用户汇总（当前已记录）</h3>
@@ -189,7 +309,7 @@ export function ContentCapturePanel() {
                 variant='outline'
                 size='sm'
                 onClick={() => {
-                  setSearch(String(user.user_id))
+                  setUserFilter(String(user.user_id))
                   table.setPageIndex(0)
                 }}
               >
@@ -202,7 +322,7 @@ export function ContentCapturePanel() {
         </section>
       )}
       <div className='flex flex-wrap items-end gap-3'>
-        <label className='space-y-1 text-sm'>
+        <label className='min-w-56 flex-1 space-y-1 text-sm'>
           筛选
           <Input
             aria-label='筛选抓取记录'
@@ -215,6 +335,90 @@ export function ContentCapturePanel() {
               table.setPageIndex(0)
             }}
           />
+        </label>
+        <label className='space-y-1 text-sm'>
+          渠道
+          <NativeSelect
+            aria-label='按渠道筛选'
+            value={channelFilter}
+            onChange={(event) => {
+              setChannelFilter(event.target.value)
+              table.setPageIndex(0)
+            }}
+            className='min-w-32'
+          >
+            <NativeSelectOption value={ALL_FILTER_VALUE}>
+              全部渠道
+            </NativeSelectOption>
+            {channels.map((channel) => (
+              <NativeSelectOption key={channel.id} value={String(channel.id)}>
+                {channel.label}（{formatNumber(channel.count)}）
+              </NativeSelectOption>
+            ))}
+          </NativeSelect>
+        </label>
+        <label className='space-y-1 text-sm'>
+          用户
+          <NativeSelect
+            aria-label='按用户筛选'
+            value={userFilter}
+            onChange={(event) => {
+              setUserFilter(event.target.value)
+              table.setPageIndex(0)
+            }}
+            className='min-w-36'
+          >
+            <NativeSelectOption value={ALL_FILTER_VALUE}>
+              全部用户
+            </NativeSelectOption>
+            {userOptions.map((user) => (
+              <NativeSelectOption key={user.id} value={String(user.id)}>
+                {user.label}（{formatNumber(user.count)}）
+              </NativeSelectOption>
+            ))}
+          </NativeSelect>
+        </label>
+        <label className='space-y-1 text-sm'>
+          模型
+          <NativeSelect
+            aria-label='按模型筛选'
+            value={modelFilter}
+            onChange={(event) => {
+              setModelFilter(event.target.value)
+              table.setPageIndex(0)
+            }}
+            className='min-w-36'
+          >
+            <NativeSelectOption value={ALL_FILTER_VALUE}>
+              全部模型
+            </NativeSelectOption>
+            {models.map((model) => (
+              <NativeSelectOption key={model.value} value={model.value}>
+                {model.label}（{formatNumber(model.count)}）
+              </NativeSelectOption>
+            ))}
+          </NativeSelect>
+        </label>
+        <label className='space-y-1 text-sm'>
+          API Key
+          <NativeSelect
+            aria-label='按 API Key 筛选'
+            value={tokenFilter}
+            onChange={(event) => {
+              setTokenFilter(event.target.value)
+              table.setPageIndex(0)
+            }}
+            className='min-w-40'
+          >
+            <NativeSelectOption value={ALL_FILTER_VALUE}>
+              全部 API Key
+            </NativeSelectOption>
+            {tokens.map((token) => (
+              <NativeSelectOption key={token.id} value={String(token.id)}>
+                {token.label}（{formatNumber(token.count)}）
+              </NativeSelectOption>
+            ))}
+          </NativeSelect>
         </label>
         <Button
           variant='outline'

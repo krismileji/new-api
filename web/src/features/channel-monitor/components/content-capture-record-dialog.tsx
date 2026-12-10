@@ -4,6 +4,7 @@ import { CopyButton } from '@/components/copy-button'
 import { Dialog } from '@/components/dialog'
 import { ErrorState } from '@/components/error-state'
 import { LoadingState } from '@/components/loading-state'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
   Collapsible,
@@ -11,6 +12,7 @@ import {
   CollapsibleTrigger,
 } from '@/components/ui/collapsible'
 import { formatNumber, formatTimestamp } from '@/lib/format'
+import { cn } from '@/lib/utils'
 
 import {
   contentCaptureQueryKey,
@@ -31,12 +33,24 @@ function CapturedBody(props: {
   size: number
   truncated?: boolean
   raw?: boolean
+  tone?: 'request' | 'response'
 }) {
   const text = props.raw ? prettyBody(props.body) : props.body
   return (
-    <section className='space-y-2'>
+    <section
+      className={cn(
+        'space-y-2 rounded-lg border p-3',
+        props.tone === 'request' && 'border-sky-500/30 bg-sky-500/5',
+        props.tone === 'response' && 'border-emerald-500/30 bg-emerald-500/5'
+      )}
+    >
       <div className='flex items-center justify-between gap-2'>
         <h3 className='font-medium'>
+          {props.tone && (
+            <Badge variant={props.tone === 'request' ? 'outline' : 'secondary'}>
+              {props.tone === 'request' ? '用户' : '模型'}
+            </Badge>
+          )}{' '}
           {props.label}
           <span className='text-muted-foreground ml-2 text-xs font-normal'>
             {props.size >= 0
@@ -118,20 +132,30 @@ export function ContentCaptureRecordDialog(props: {
             ))}
           </dl>
           {data.content_extracted && (
-            <>
-              <CapturedBody
-                label='本轮用户输入'
-                body={data.request_text ?? ''}
-                size={data.request_size}
-                truncated={data.request_text_truncated}
-              />
-              <CapturedBody
-                label='模型回复'
-                body={data.response_text ?? ''}
-                size={data.response_size}
-                truncated={data.response_text_truncated}
-              />
-            </>
+            <section aria-label='本轮对话内容' className='space-y-3'>
+              <div>
+                <h3 className='font-medium'>本轮对话</h3>
+                <p className='text-muted-foreground text-xs'>
+                  已提取的用户输入与模型回复；截断时内容可能不完整。
+                </p>
+              </div>
+              <div className='grid gap-3 md:grid-cols-2'>
+                <CapturedBody
+                  tone='request'
+                  label='输入'
+                  body={data.request_text ?? ''}
+                  size={data.request_size}
+                  truncated={data.request_text_truncated}
+                />
+                <CapturedBody
+                  tone='response'
+                  label='模型回复'
+                  body={data.response_text ?? ''}
+                  size={data.response_size}
+                  truncated={data.response_text_truncated}
+                />
+              </div>
+            </section>
           )}
           {(data.request_body || data.response_body) && (
             <Collapsible defaultOpen={!data.content_extracted}>

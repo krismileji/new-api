@@ -215,6 +215,16 @@ func TestContentCaptureConversationFormats(t *testing.T) {
 			wantOut: "你好",
 		},
 		{
+			name:    "Responses ignores the completed output text snapshot after deltas",
+			request: `{"input":"问好"}`,
+			response: `data: {"type":"response.output_text.delta","delta":"你"}` + "\n\n" +
+				`data: {"type":"response.output_text.delta","delta":"好"}` + "\n\n" +
+				`data: {"type":"response.output_text.done","text":"你好"}` + "\n\n",
+			stream:  true,
+			wantIn:  "问好",
+			wantOut: "你好",
+		},
+		{
 			name:     "Claude tool follow-up with a tool-only response",
 			request:  `{"messages":[{"role":"user","content":"Old question"},{"role":"assistant","content":[{"type":"tool_use","name":"fetch"}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"id","content":"secret"}]}]}`,
 			response: `{"type":"message","content":[{"type":"thinking","thinking":"hidden"},{"type":"tool_use","name":"lookup","input":{"secret":true}}]}`,
