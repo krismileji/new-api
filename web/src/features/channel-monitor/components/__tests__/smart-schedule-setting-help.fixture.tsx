@@ -93,6 +93,18 @@ const defaultScenario: SettingHelpScenario = {
 }
 
 const scenarios: Record<string, SettingHelpScenario> = {
+  'failure-rate': {
+    label: '窗口失败阈值',
+    helpKey: 'burstFailureThresholdPercent',
+    expectedPhrases: ['10 个独立请求', '连续失败'],
+    expectedMetadata: ['默认值：10；'],
+  },
+  'switch-threshold': {
+    label: '主渠道切换分差',
+    helpKey: 'primarySwitchThreshold',
+    expectedPhrases: ['替换当前主渠道'],
+    expectedMetadata: ['默认值：10；'],
+  },
   'first-token-warning': defaultScenario,
   'sampling-order': {
     label: '统一采样顺序',

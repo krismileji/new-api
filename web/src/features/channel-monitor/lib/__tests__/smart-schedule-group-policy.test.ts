@@ -20,13 +20,37 @@ import assert from 'node:assert/strict'
 
 import { describe, expect, test } from 'vitest'
 
-import type { ChannelMonitorSmartSchedulePolicyFormValues } from '../schema'
+import {
+  createChannelMonitorSmartSchedulePolicySchema,
+  type ChannelMonitorSmartSchedulePolicyFormValues,
+} from '../schema'
 import {
   CHANNEL_MONITOR_SMART_SCHEDULE_POLICY_TEMPLATE,
   channelMonitorSmartScheduleGroupPoliciesToApi,
   channelMonitorSmartScheduleGroupPoliciesToForm,
   createChannelMonitorSmartScheduleGroupPolicy,
 } from '../smart-schedule-group-policy'
+
+test('missing protection thresholds use new policy defaults without overriding explicit values', () => {
+  const schema = createChannelMonitorSmartSchedulePolicySchema()
+  const policy = {
+    ...CHANNEL_MONITOR_SMART_SCHEDULE_POLICY_TEMPLATE,
+    burstFailureThresholdPercent: undefined,
+    consecutiveFailureThreshold: undefined,
+    fastFailureSameChannelRetryCount: undefined,
+  }
+  expect(schema.parse(policy)).toMatchObject({
+    burstFailureThresholdPercent: 10,
+    consecutiveFailureThreshold: 5,
+    fastFailureSameChannelRetryCount: 3,
+  })
+  const explicit = {
+    burstFailureThresholdPercent: 3,
+    consecutiveFailureThreshold: 2,
+    fastFailureSameChannelRetryCount: 0,
+  }
+  expect(schema.parse({ ...policy, ...explicit })).toMatchObject(explicit)
+})
 
 const defaultPolicy: ChannelMonitorSmartSchedulePolicyFormValues = {
   strategy: 'smart',

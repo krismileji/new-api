@@ -1283,7 +1283,9 @@ export function ChannelMonitorSmartScheduleGroupPolicyFields(
                       <InputGroupAddon align='inline-end'>次</InputGroupAddon>
                     </InputGroup>
                   </FormControl>
-                  <FormDescription>时间范围内只取最近这些请求</FormDescription>
+                  <FormDescription>
+                    同一请求在同一渠道重试只计一次
+                  </FormDescription>
                   <FormMessage />
                 </FormItem>
               )}
@@ -1358,7 +1360,7 @@ export function ChannelMonitorSmartScheduleGroupPolicyFields(
                     </InputGroup>
                   </FormControl>
                   <FormDescription>
-                    窗口内失败请求占比达标即摘除
+                    至少 10 个独立请求才判断失败率，窗口上限不足 10 时取上限
                   </FormDescription>
                   <FormMessage />
                 </FormItem>

@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"testing"
 
@@ -74,7 +75,7 @@ func TestRedisRuntimeEffectPositionUsesHighestSequenceEventTime(t *testing.T) {
 func TestRedisRuntimeFailuresUseEventSequenceAsPrimaryOrder(t *testing.T) {
 	rateLimitedStatus := http.StatusTooManyRequests
 	failureStatus := http.StatusBadGateway
-	rateLimited, failure := channelSmartScheduleRedisRuntimeFailures([]model.ChannelMonitorEvent{
+	rateLimited, failures := channelSmartScheduleRedisRuntimeFailures([]model.ChannelMonitorEvent{
 		{
 			EventId: "rate-limited-later-time", EventSequence: 10, OccurredAt: 300,
 			Source: model.ChannelMonitorEventSourceBusiness, Outcome: model.ChannelMonitorEventOutcomeFailure,
@@ -97,11 +98,92 @@ func TestRedisRuntimeFailuresUseEventSequenceAsPrimaryOrder(t *testing.T) {
 		},
 	})
 	require.NotNil(t, rateLimited)
-	require.NotNil(t, failure)
+	require.Len(t, failures, 2)
 	assert.Equal(t, uint64(11), rateLimited.EventSequence)
 	assert.Equal(t, int64(100), rateLimited.OccurredAt)
-	assert.Equal(t, uint64(21), failure.EventSequence)
-	assert.Equal(t, int64(100), failure.OccurredAt)
+	assert.Equal(t, uint64(20), failures[0].EventSequence)
+	assert.Equal(t, uint64(21), failures[1].EventSequence)
+	assert.Equal(t, int64(100), failures[1].OccurredAt)
+}
+
+func TestChannelSmartScheduleRedisEjectionUsesDistinctRequestsAtEachFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		outcomes  string
+		threshold int
+		percent   float64
+		reason    string
+	}{
+		{"one failure in a quiet pool", "F", 5, 10, ""},
+		{"below the rate minimum", "SSSSSSSSF", 5, 10, ""},
+		{"same second success after rate threshold", "SSSSSSSSSFS", 5, 10, "窗口失败率"},
+		{"consecutive before later success and failure", "SFFSF", 2, 100, "连续失败"},
+		{"retries of one request", "FRRRR", 2, 10, ""},
+		{"recovered request no longer counts as failed", "FRRCSSSSSSSSF", 5, 20, ""},
+		{"recovery resets streak", "FCF", 2, 100, ""},
+		{"two independent failures", "FRF", 2, 100, "连续失败"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupChannelMonitorControllerTestDB(t)
+			policy := channelSmartScheduleTestGroupPolicy("vip", channelMonitorSmartScheduleStrategySmart,
+				true, channelMonitorSmartScheduleApplyPriorityWeight, []string{"model-a"}, 3, 90, 30)
+			policy.BurstFailureWindowSeconds, policy.BurstFailureThreshold = nil, nil
+			policy.BurstFailureWindowMinutes = common.GetPointer(1)
+			policy.BurstFailureWindowRequests = common.GetPointer(100)
+			policy.BurstFailureThresholdPercent = &tc.percent
+			policy.ConsecutiveFailureThreshold = &tc.threshold
+			policy.AdaptiveSamplingEnabled = common.GetPointer(false)
+			useChannelMonitorOptionMap(t, map[string]string{
+				channelMonitorSmartScheduleEnabledOption:       "true",
+				channelMonitorSmartScheduleGroupPoliciesOption: channelSmartScheduleTestGroupPoliciesJSON(t, policy),
+			})
+			priority, weight := int64(80), uint(50)
+			require.NoError(t, db.Create(&model.Channel{Id: 1511, Name: "test", Status: common.ChannelStatusEnabled,
+				Group: "vip", Models: "model-a", Priority: &priority, Weight: &weight}).Error)
+			require.NoError(t, db.Create(&model.Ability{ChannelId: 1511, Group: "vip", Model: "model-a",
+				Enabled: true, Priority: &priority, Weight: weight}).Error)
+			state := model.ChannelSmartScheduleRouteState{ChannelId: 1511, GroupName: "vip", ModelName: "model-a",
+				ParticipationSet: true, Revision: 1, BaseRank: 1, BasePriority: priority, BaseWeight: weight}
+			require.NoError(t, db.Create(&state).Error)
+			now := common.GetTimestamp() - 2
+			require.NoError(t, common.RDB.Set(t.Context(), service.ChannelMonitorRedisRouteProjectionPrefix+"health:started_at:v2", now-300, 0).Err())
+			var events []model.ChannelMonitorEvent
+			var requestID string
+			// S/F start requests. R/C are a retry failure or recovery of the previous request.
+			for index, outcome := range tc.outcomes {
+				event := model.NewChannelMonitorEvent(1511, model.ChannelMonitorEventSourceBusiness, model.ChannelMonitorEventOutcomeSuccess, now)
+				event.ModelName = "model-a"
+				event.EventSequence = uint64(index + 1)
+				event.RequestDispatched = true
+				event.IsRetryAttempt = outcome == 'R' || outcome == 'C'
+				if !event.IsRetryAttempt {
+					requestID = fmt.Sprintf("request-%d", index)
+				}
+				event.RequestId = requestID
+				if outcome == 'F' || outcome == 'R' {
+					event.RuntimeProtectionEligible = true
+					event.Outcome = model.ChannelMonitorEventOutcomeFailure
+					event.StatusCode = common.GetPointer(http.StatusBadGateway)
+				}
+				events = append(events, event)
+			}
+			projection, err := service.NewChannelMonitorRedisRouteHealthProjectionForClient(common.RDB)
+			require.NoError(t, err)
+			require.NoError(t, projection.HandleChannelMonitorEvents(t.Context(), events))
+			require.NoError(t, applyChannelSmartScheduleRedisRuntimeEffects(t.Context(), events))
+			var actual model.ChannelSmartScheduleRouteState
+			require.NoError(t, db.First(&actual, state.Id).Error)
+			if tc.reason == "" {
+				assert.Empty(t, actual.StabilityState)
+				return
+			}
+			assert.Equal(t, model.ChannelSmartScheduleStabilityDegraded, actual.StabilityState)
+			assert.Contains(t, actual.LastScheduleError, tc.reason)
+			if tc.reason == "连续失败" {
+				assert.NotContains(t, actual.LastScheduleError, "窗口失败率达到保护阈值")
+			}
+		})
+	}
 }
 
 func TestRedisAdaptiveRefreshPropagatesCooldownReadError(t *testing.T) {

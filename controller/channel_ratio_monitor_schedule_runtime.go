@@ -19,6 +19,7 @@ import (
 )
 
 const maxChannelSmartScheduleRuntimeRequestEvents = 1000
+const minChannelSmartScheduleFailureRateRequests = 10
 
 const channelSmartScheduleAdaptiveRefreshDelay = time.Second
 
@@ -251,11 +252,13 @@ func channelSmartScheduleRuntimeWindowFailureThresholdReached(
 	failureCount, requestCount, _ := channelSmartScheduleRuntimeWindowFailureRate(
 		snapshot, now, windowSeconds, maxRequests,
 	)
-	if requestCount == 0 || thresholdPercent <= 0 || math.IsNaN(thresholdPercent) || math.IsInf(thresholdPercent, 0) {
-		return false, failureCount, requestCount
-	}
-	return float64(failureCount)*100 >= float64(requestCount)*thresholdPercent,
-		failureCount, requestCount
+	return channelSmartScheduleFailureRateReached(failureCount, requestCount, maxRequests, thresholdPercent), failureCount, requestCount
+}
+
+func channelSmartScheduleFailureRateReached(failures, requests, limit int, threshold float64) bool {
+	// A time-complete window can still contain a single failed request.
+	return requests > 0 && requests >= min(limit, minChannelSmartScheduleFailureRateRequests) &&
+		threshold > 0 && float64(failures)*100 >= float64(requests)*threshold
 }
 
 func maxChannelSmartScheduleRuntimeRetentionSeconds() int {
@@ -276,48 +279,66 @@ func getChannelSmartScheduleRuntimeHealth(
 	if now <= 0 {
 		now = common.GetTimestamp()
 	}
-	windowStart := now - int64(maxChannelSmartScheduleRuntimeRetentionSeconds())
-	events, snapshot, err := channelSmartScheduleRealtimeEvents(
-		context.Background(),
-		channelId,
-		modelName,
-		windowStart,
-		0,
-		maxChannelSmartScheduleRuntimeRequestEvents,
-	)
+	window, available, err := service.GetChannelMonitorRedisRouteHealthWindow(context.Background(), channelId, modelName)
 	if err != nil {
 		common.SysError("读取渠道监控 Redis 运行时健康窗口失败: " + err.Error())
+	}
+	if err != nil || !available {
 		return channelSmartScheduleRuntimeHealthSnapshot{
-			CoverageStart:  service.ChannelMonitorRedisRouteHealthCoverageStart(),
-			WindowComplete: false,
+			CoverageStart: service.ChannelMonitorRedisRouteHealthCoverageStart(),
 		}
 	}
-	return channelSmartScheduleRuntimeHealthFromEvents(events, snapshot.CoverageStart, windowStart)
+	return channelSmartScheduleRuntimeHealth(window, now, 0)
 }
 
-func channelSmartScheduleRuntimeHealthFromEvents(
-	events []model.ChannelMonitorEvent,
-	coverageStart int64,
-	windowStart int64,
+// The projection is ordered by timestamp then sequence. Only hard protection
+// collapses retries; scoring and attempt statistics retain the original samples.
+func channelSmartScheduleRuntimeHealth(
+	window service.ChannelMonitorRedisRouteHealthWindow,
+	now int64,
+	throughSequence uint64,
 ) channelSmartScheduleRuntimeHealthSnapshot {
-	runtimeEvents := make([]channelSmartScheduleRuntimeRequestEvent, 0, len(events))
-	failureTimes := make([]int64, 0, len(events))
-	for _, event := range events {
-		if event.Source != model.ChannelMonitorEventSourceBusiness {
+	windowStart := now - int64(maxChannelSmartScheduleRuntimeRetentionSeconds())
+	runtimeEvents := make([]channelSmartScheduleRuntimeRequestEvent, 0, min(len(window.Samples), maxChannelSmartScheduleRuntimeRequestEvents))
+	seen := make(map[string]struct{})
+	for i := len(window.Samples) - 1; i >= 0 && len(runtimeEvents) < maxChannelSmartScheduleRuntimeRequestEvents; i-- {
+		sample := &window.Samples[i]
+		if sample.OccurredAt < windowStart {
+			break
+		}
+		if sample.OccurredAt > now || (throughSequence > 0 && sample.EventSequence > throughSequence) ||
+			sample.Source != model.ChannelMonitorEventSourceBusiness || !sample.SchedulingEligible ||
+			!sample.RequestDispatched || sample.FinalRetrySummary {
 			continue
 		}
-		failure := event.Outcome == model.ChannelMonitorEventOutcomeFailure
-		if failure && !event.RuntimeProtectionEligible {
+		if sample.StatusCode != nil && *sample.StatusCode >= http.StatusBadRequest && *sample.StatusCode < http.StatusInternalServerError {
 			continue
+		}
+		failure := sample.Outcome == model.ChannelMonitorEventOutcomeFailure
+		if failure && !sample.RuntimeProtectionEligible {
+			continue
+		}
+		if !failure && sample.Outcome != model.ChannelMonitorEventOutcomeSuccess {
+			continue
+		}
+		if key := sample.RequestFingerprint; key != "" {
+			if _, exists := seen[key]; exists {
+				continue
+			}
+			seen[key] = struct{}{}
 		}
 		runtimeEvents = append(runtimeEvents, channelSmartScheduleRuntimeRequestEvent{
-			Timestamp: event.OccurredAt,
-			Failure:   failure,
+			Timestamp: sample.OccurredAt, Failure: failure,
 		})
-		if failure {
-			failureTimes = append(failureTimes, event.OccurredAt)
+	}
+	slices.Reverse(runtimeEvents)
+	var failureTimes []int64
+	for _, event := range runtimeEvents {
+		if event.Failure {
+			failureTimes = append(failureTimes, event.Timestamp)
 		}
 	}
+	coverageStart := window.Snapshot.CoverageStart
 	return channelSmartScheduleRuntimeHealthSnapshot{
 		ConsecutiveFailures: channelSmartScheduleRuntimeConsecutiveFailures(runtimeEvents),
 		FailureTimes:        failureTimes,
@@ -577,12 +598,13 @@ func applyChannelSmartScheduleRuntimeFailureWithSource(
 			requestCount >= windowRequestLimit
 		if policy.BurstFailureThresholdLegacy > 0 {
 			windowReached = failureCount >= policy.BurstFailureThresholdLegacy
-		} else if windowComplete && requestCount > 0 && policy.BurstFailureThresholdPercent > 0 {
-			windowReached = float64(failureCount)*100 >=
-				float64(requestCount)*policy.BurstFailureThresholdPercent
+		} else if windowComplete {
+			windowReached = channelSmartScheduleFailureRateReached(
+				failureCount, requestCount, windowRequestLimit, policy.BurstFailureThresholdPercent,
+			)
 		}
-		thresholdReached := policy.ImmediateEjectionEnabled &&
-			(consecutiveFailures >= policy.ConsecutiveFailureThreshold || windowReached)
+		consecutiveReached := consecutiveFailures >= policy.ConsecutiveFailureThreshold
+		thresholdReached := policy.ImmediateEjectionEnabled && (consecutiveReached || windowReached)
 		probing := matched.route.StabilityState == model.ChannelSmartScheduleStabilityProbing
 		temporaryTraffic := matched.route.TemporaryTrafficKind != ""
 		degradedProbe := scheduledProbe &&
@@ -608,32 +630,25 @@ func applyChannelSmartScheduleRuntimeFailureWithSource(
 			reason = "稳定性试放请求失败，已重新进入降级保护"
 		} else if degradedProbe {
 			reason = "降级期间定时探测失败，已延长稳定性保护"
-		} else if temporaryTraffic {
-			if policy.BurstFailureThresholdLegacy > 0 {
-				reason = fmt.Sprintf(
-					"临时流量渠道突发失败达到保护阈值（连续 %d 次，%d 秒内 %d 次），已停止临时流量并进入稳定性保护",
-					consecutiveFailures, policy.BurstFailureWindowSeconds, failureCount,
-				)
-			} else {
-				reason = fmt.Sprintf(
-					"临时流量渠道窗口失败率达到保护阈值（连续 %d 次，最近 %d 分钟内最多 %d 次请求，实际 %d 次中失败 %d 次，失败率 %.1f%%，阈值 %.1f%%），已停止临时流量并进入稳定性保护",
-					consecutiveFailures, policy.BurstFailureWindowMinutes,
-					windowRequestLimit, requestCount, failureCount, failureRatePercent,
-					policy.BurstFailureThresholdPercent,
-				)
-			}
 		} else {
+			prefix, action := "渠道", "已进入稳定性保护"
+			if temporaryTraffic {
+				prefix, action = "临时流量渠道", "已停止临时流量并进入稳定性保护"
+			}
 			if policy.BurstFailureThresholdLegacy > 0 {
-				reason = fmt.Sprintf(
-					"渠道短期失败达到保护阈值（连续 %d 次，%d 秒内 %d 次），已进入稳定性保护",
-					consecutiveFailures, policy.BurstFailureWindowSeconds, failureCount,
-				)
+				reason = fmt.Sprintf("%s短期失败达到保护阈值（连续 %d 次，%d 秒内 %d 次），%s",
+					prefix, consecutiveFailures, policy.BurstFailureWindowSeconds, failureCount, action)
 			} else {
+				trigger := "窗口失败率"
+				if consecutiveReached && windowReached {
+					trigger = "连续失败和窗口失败率"
+				} else if consecutiveReached {
+					trigger = "连续失败"
+				}
 				reason = fmt.Sprintf(
-					"渠道窗口失败率达到保护阈值（连续 %d 次，最近 %d 分钟内最多 %d 次请求，实际 %d 次中失败 %d 次，失败率 %.1f%%，阈值 %.1f%%），已进入稳定性保护",
-					consecutiveFailures, policy.BurstFailureWindowMinutes,
-					windowRequestLimit, requestCount, failureCount, failureRatePercent,
-					policy.BurstFailureThresholdPercent,
+					"%s%s达到保护阈值（连续 %d 次，连续阈值 %d 次，最近 %d 分钟内最多 %d 个请求，实际 %d 个中失败 %d 个，失败率 %.1f%%，比例阈值 %.1f%%），%s",
+					prefix, trigger, consecutiveFailures, policy.ConsecutiveFailureThreshold, policy.BurstFailureWindowMinutes,
+					windowRequestLimit, requestCount, failureCount, failureRatePercent, policy.BurstFailureThresholdPercent, action,
 				)
 			}
 		}

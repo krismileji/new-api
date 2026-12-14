@@ -592,22 +592,33 @@ const smartSchedulePolicyShape = {
   fastFailurePenaltyPercent: smartScheduleFastFailurePenaltySchema,
   fastFailureSeconds: smartScheduleFastFailureSecondsSchema,
   fastFailureSameChannelRetryCount:
-    smartScheduleFastFailureSameChannelRetryCountSchema.default(0),
+    smartScheduleFastFailureSameChannelRetryCountSchema.default(
+      DEFAULT_CHANNEL_MONITOR_SMART_SCHEDULE_POLICY_CONTROLS.fastFailureSameChannelRetryCount
+    ),
   fastFailureSameChannelRetryDelayMs:
     smartScheduleFastFailureSameChannelRetryDelaySchema.default(
       DEFAULT_CHANNEL_MONITOR_SMART_SCHEDULE_POLICY_CONTROLS.fastFailureSameChannelRetryDelayMs
     ),
   slowFailureSeconds: smartScheduleFailureSecondsSchema,
   burstFailureWindowMinutes:
-    smartScheduleBurstFailureWindowMinutesSchema.default(1),
+    smartScheduleBurstFailureWindowMinutesSchema.default(
+      DEFAULT_CHANNEL_MONITOR_SMART_SCHEDULE_POLICY_CONTROLS.burstFailureWindowMinutes
+    ),
   burstFailureWindowRequests:
-    smartScheduleBurstFailureWindowRequestsSchema.default(100),
+    smartScheduleBurstFailureWindowRequestsSchema.default(
+      DEFAULT_CHANNEL_MONITOR_SMART_SCHEDULE_POLICY_CONTROLS.burstFailureWindowRequests
+    ),
   burstFailureThresholdPercent:
-    smartScheduleBurstFailureThresholdPercentSchema.default(3),
+    smartScheduleBurstFailureThresholdPercentSchema.default(
+      DEFAULT_CHANNEL_MONITOR_SMART_SCHEDULE_POLICY_CONTROLS.burstFailureThresholdPercent
+    ),
   consecutiveFailureThreshold:
-    smartScheduleRuntimeFailureThresholdSchema.default(2),
-  recoverySuccessThreshold:
-    smartScheduleRuntimeFailureThresholdSchema.default(2),
+    smartScheduleRuntimeFailureThresholdSchema.default(
+      DEFAULT_CHANNEL_MONITOR_SMART_SCHEDULE_POLICY_CONTROLS.consecutiveFailureThreshold
+    ),
+  recoverySuccessThreshold: smartScheduleRuntimeFailureThresholdSchema.default(
+    DEFAULT_CHANNEL_MONITOR_SMART_SCHEDULE_POLICY_CONTROLS.recoverySuccessThreshold
+  ),
   cooldownMinutes: smartScheduleCooldownSchema,
   sampleMode: z.enum(channelMonitorSmartScheduleSampleModes),
   samplingOrder: z.enum(channelMonitorSmartScheduleSamplingOrders),

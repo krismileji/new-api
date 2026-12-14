@@ -64,22 +64,7 @@ func applyChannelSmartScheduleRedisRuntimeEffects(
 		if err != nil {
 			return err
 		}
-		windowStart := effectAt - int64(maxChannelSmartScheduleRuntimeRetentionSeconds())
-		runtimeEvents := channelSmartScheduleRedisWindowEvents(
-			window,
-			key.channelId,
-			key.modelName,
-			windowStart,
-			0,
-			maxChannelSmartScheduleRuntimeRequestEvents,
-			eventSequence,
-		)
-		health := channelSmartScheduleRuntimeHealthFromEvents(
-			runtimeEvents,
-			window.Snapshot.CoverageStart,
-			windowStart,
-		)
-		rateLimited, failure := channelSmartScheduleRedisRuntimeFailures(affected[key])
+		rateLimited, failures := channelSmartScheduleRedisRuntimeFailures(affected[key])
 		if rateLimited != nil {
 			if err := applyChannelSmartScheduleRuntimeFailureWithSource(
 				key.channelId,
@@ -88,7 +73,7 @@ func applyChannelSmartScheduleRedisRuntimeEffects(
 				false,
 				false,
 				false,
-				&health,
+				nil,
 				false,
 				rateLimited.OccurredAt,
 				int64(rateLimited.EventSequence),
@@ -96,7 +81,10 @@ func applyChannelSmartScheduleRedisRuntimeEffects(
 				return err
 			}
 		}
-		if failure != nil {
+		// Redis already contains the whole batch. Evaluate each failure at its own
+		// position, including a threshold crossing followed by a success and a failure.
+		for _, failure := range failures {
+			health := channelSmartScheduleRuntimeHealth(window, failure.OccurredAt, failure.EventSequence)
 			if err := applyChannelSmartScheduleRuntimeFailureWithSource(
 				key.channelId,
 				key.modelName,
@@ -146,7 +134,7 @@ func channelSmartScheduleRedisRuntimeEffectPosition(
 
 func channelSmartScheduleRedisRuntimeFailures(
 	events []model.ChannelMonitorEvent,
-) (*model.ChannelMonitorEvent, *model.ChannelMonitorEvent) {
+) (*model.ChannelMonitorEvent, []*model.ChannelMonitorEvent) {
 	sort.SliceStable(events, func(i int, j int) bool {
 		if events[i].EventSequence != events[j].EventSequence {
 			return events[i].EventSequence < events[j].EventSequence
@@ -157,23 +145,21 @@ func channelSmartScheduleRedisRuntimeFailures(
 		return events[i].EventId < events[j].EventId
 	})
 	var rateLimited *model.ChannelMonitorEvent
-	var failure *model.ChannelMonitorEvent
+	var failures []*model.ChannelMonitorEvent
 	for index := range events {
-		event := events[index]
+		event := &events[index]
 		if event.Source != model.ChannelMonitorEventSourceBusiness ||
 			!event.RuntimeProtectionEligible || !event.RequestDispatched ||
 			event.FinalRetrySummary || event.Outcome != model.ChannelMonitorEventOutcomeFailure {
 			continue
 		}
 		if event.StatusCode != nil && *event.StatusCode == http.StatusTooManyRequests {
-			copy := event
-			rateLimited = &copy
+			rateLimited = event
 			continue
 		}
-		copy := event
-		failure = &copy
+		failures = append(failures, event)
 	}
-	return rateLimited, failure
+	return rateLimited, failures
 }
 
 func channelSmartScheduleRedisEventError(event model.ChannelMonitorEvent) *types.NewAPIError {

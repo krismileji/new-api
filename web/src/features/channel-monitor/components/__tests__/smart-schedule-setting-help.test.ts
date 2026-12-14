@@ -45,6 +45,16 @@ function runSettingHelpFixture(scenario: string): SettingHelpResult {
   return JSON.parse(output) as SettingHelpResult
 }
 
+test.each(['failure-rate', 'switch-threshold'])(
+  'shows the new policy default and trigger conditions for %s',
+  { timeout: 15_000 },
+  (scenario) => {
+    const result = runSettingHelpFixture(scenario)
+    assert.equal(result.coversRequiredMetadata, true)
+    assert.equal(result.focusShowsExplanation, true)
+  }
+)
+
 test(
   'shows first-token warning request help when its icon receives keyboard focus',
   { timeout: 15_000 },

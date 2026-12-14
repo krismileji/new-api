@@ -750,9 +750,13 @@ func TestChannelSmartScheduleRuntimeSuccessEntersFailureRateDenominator(t *testi
 	reached, failures, requests := channelSmartScheduleRuntimeWindowFailureThresholdReached(
 		requestSuccess, now+1, 3600, 100, 50,
 	)
-	assert.True(t, reached)
+	assert.False(t, reached, "two requests do not meet the minimum for a 100-request window")
 	assert.Equal(t, 1, failures)
 	assert.Equal(t, 2, requests)
+	reached, _, _ = channelSmartScheduleRuntimeWindowFailureThresholdReached(
+		requestSuccess, now+1, 3600, 2, 50,
+	)
+	assert.True(t, reached, "a deliberately smaller window is full")
 }
 
 func TestChannelSmartScheduleRuntimeHealthKeepsFailuresForLongerConfiguredWindows(t *testing.T) {
