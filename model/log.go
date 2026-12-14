@@ -164,7 +164,7 @@ func formatUserLogs(logs []*Log, startIdx int) {
 				logs[i].Content = "请求失败"
 			}
 		}
-		logs[i].Other = formatLogOtherJSON(logs[i].Other, logOtherVisibilityUser)
+		logs[i].formatForViewer(logOtherVisibilityUser)
 	}
 	assignDisplayLogIds(logs, startIdx)
 }
@@ -232,7 +232,7 @@ func userVisibleLogs(tx *gorm.DB) *gorm.DB {
 // admin_info. Root callers must not pass their results through this formatter.
 func FormatAdminLogs(logs []*Log) {
 	for i := range logs {
-		logs[i].Other = formatLogOtherJSON(logs[i].Other, logOtherVisibilityAdmin)
+		logs[i].formatForViewer(logOtherVisibilityAdmin)
 	}
 }
 
@@ -240,8 +240,15 @@ func FormatAdminLogs(logs []*Log) {
 // without removing root-only diagnostics.
 func FormatRootLogs(logs []*Log) {
 	for i := range logs {
-		logs[i].Other = formatLogOtherJSON(logs[i].Other, logOtherVisibilityRoot)
+		logs[i].formatForViewer(logOtherVisibilityRoot)
 	}
+}
+
+func (log *Log) formatForViewer(visibility logOtherVisibility) {
+	if log.Type == LogTypeError || log.Type == LogTypeRefund {
+		log.Content = common.PublicErrorText(log.Content)
+	}
+	log.Other = common.PublicErrorFieldsJSON(formatLogOtherJSON(log.Other, visibility))
 }
 
 func GetLogByTokenId(tokenId int) (logs []*Log, err error) {
@@ -596,8 +603,8 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 	}
 }
 
-// LogFilter is the usage-log search shared by the log list and the log export.
-// Username and Channel are administrator filters.
+// LogFilter holds usage-log search criteria. Personal queries scope the logs
+// by user ID before applying these filters.
 type LogFilter struct {
 	Type              int
 	StartTimestamp    int64
@@ -725,7 +732,7 @@ func StreamAllLogs(ctx context.Context, filter LogFilter, role int, fn func(*Log
 			}
 			log.ChannelName = name
 		}
-		log.Other = formatLogOtherJSON(log.Other, visibility)
+		log.formatForViewer(visibility)
 		return fn(log)
 	})
 }
@@ -742,7 +749,7 @@ func StreamUserLogs(ctx context.Context, userId int, filter LogFilter, fn func(*
 		count++
 		log.Id = count
 		log.ChannelName = ""
-		log.Other = formatLogOtherJSON(log.Other, logOtherVisibilityUser)
+		log.formatForViewer(logOtherVisibilityUser)
 		return fn(log)
 	})
 }
@@ -765,7 +772,10 @@ func streamLogs(tx *gorm.DB, order string, fn func(*Log) error) error {
 			return err
 		}
 	}
-	return rows.Err()
+	if err := rows.Err(); err != nil {
+		return reportDirectDatabaseError(tx, err)
+	}
+	return nil
 }
 
 type Stat struct {
@@ -788,6 +798,14 @@ func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelNa
 		"",
 		"",
 	)
+}
+
+func SumUserUsedQuota(userId int, startTimestamp, endTimestamp int64, modelName, tokenName string, channel int, group string) (Stat, error) {
+	if userId <= 0 {
+		return Stat{}, common.NewMessage("Invalid user ID")
+	}
+	return sumUsedQuotaFromQuery(userVisibleLogs(LOG_DB.Table("logs")).Where("logs.user_id = ?", userId),
+		LogTypeConsume, startTimestamp, endTimestamp, modelName, "", tokenName, channel, group, "", "")
 }
 
 func SumUsedToken(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string) (token int) {

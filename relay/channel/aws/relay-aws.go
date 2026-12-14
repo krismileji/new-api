@@ -290,85 +290,76 @@ func awsStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, a *Adaptor) (
 	}
 	defer stream.Close()
 
-	claudeInfo := &claude.ClaudeResponseInfo{
-		ResponseId:   helper.GetResponseID(c),
-		Created:      common.GetTimestamp(),
-		Model:        info.UpstreamModelName,
-		ResponseText: strings.Builder{},
-		Usage:        &dto.Usage{},
-	}
-
+	// Bedrock uses the SDK event reader instead of StreamScannerHandler.
+	// Keep the same per-attempt status for policy, logs and rate limiting.
+	info.StreamStatus = relaycommon.NewStreamStatus()
+	info.StreamStatus.RequireTerminal()
+	helper.SetEventStreamHeaders(c)
+	output := claude.NewStream(c, info)
+	var streamErr *types.NewAPIError
 	events := stream.Events()
 	receivedChunk := false
-	streamCompleted := false
-	started := false
 streamLoop:
 	for {
 		select {
 		case <-ctx.Done():
-			if requestContext.Err() != nil {
-				if receivedChunk {
-					break streamLoop
-				}
-				return types.NewClientGoneError(requestContext.Err()), nil
-			}
-			if !receivedChunk {
-				apiErr := newAwsInvokeError(requestContext, ctx.Err(), "InvokeModelWithResponseStream")
-				// The SDK returned a live response stream before its own timeout.
-				// The invocation may already be running even when no chunk was
-				// decoded, so replaying it can create a duplicate generation.
-				types.ErrOptionWithSkipRetry()(apiErr)
-				return apiErr, nil
-			}
 			break streamLoop
 		case event, ok := <-events:
-			if !ok {
-				streamCompleted = receivedChunk
-				break streamLoop
-			}
-			if ctx.Err() != nil {
-				if !receivedChunk && requestContext.Err() != nil {
-					return types.NewClientGoneError(requestContext.Err()), nil
-				}
+			if !ok || ctx.Err() != nil {
 				break streamLoop
 			}
 
 			switch v := event.(type) {
 			case *bedrockruntimeTypes.ResponseStreamMemberChunk:
 				if v == nil {
-					return types.NewError(errors.New("AWS returned an empty stream chunk"), types.ErrorCodeBadResponseBody, types.ErrOptionWithSkipRetry()), nil
+					streamErr = types.NewError(errors.New("AWS returned an empty stream chunk"), types.ErrorCodeBadResponseBody, types.ErrOptionWithSkipRetry())
+					break streamLoop
 				}
 				receivedChunk = true
 				info.SetFirstResponseTime()
-				respErr := claude.HandleStreamResponseData(c, info, claudeInfo, string(v.Value.Bytes))
-				if respErr != nil {
-					types.ErrOptionWithSkipRetry()(respErr)
-					usage, err := claude.HandleStartedStreamError(c, info, claudeInfo, started, respErr)
-					return err, usage
-				}
-				started = true
+				streamErr = output.HandleData(c, info, string(v.Value.Bytes))
 			case *bedrockruntimeTypes.UnknownUnionMember:
 				fmt.Println(common.LogText("unknown tag: %v", v.Tag))
-				return types.NewError(errors.New("unknown response type"), types.ErrorCodeInvalidRequest, types.ErrOptionWithSkipRetry()), nil
+				streamErr = types.NewError(errors.New("unknown response type"), types.ErrorCodeInvalidRequest)
 			default:
 				fmt.Println(common.LogText("union is nil or unknown type"))
-				return types.NewError(errors.New("nil or unknown response type"), types.ErrorCodeInvalidRequest, types.ErrOptionWithSkipRetry()), nil
+				streamErr = types.NewError(errors.New("nil or unknown response type"), types.ErrorCodeInvalidRequest)
+			}
+			if streamErr != nil {
+				break streamLoop
 			}
 		}
 	}
 
-	_ = stream.Close()
-	if !streamCompleted {
-		// The client may have gone away, or the SDK context may have timed out
-		// after partial output. The response is already committed in that case;
-		// return the partial usage without emitting a synthetic final frame.
-		if receivedChunk {
-			return nil, claudeInfo.Usage
+	switch {
+	case requestContext.Err() != nil:
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, requestContext.Err())
+		if !receivedChunk {
+			return types.NewClientGoneError(requestContext.Err()), nil
 		}
-		return types.NewError(errors.New("AWS response stream ended without any chunks"), types.ErrorCodeBadResponseBody, types.ErrOptionWithSkipRetry()), nil
+	case streamErr != nil:
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonHandlerStop, streamErr)
+	case ctx.Err() != nil:
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonTimeout, ctx.Err())
+		streamErr = newAwsInvokeError(requestContext, ctx.Err(), "InvokeModelWithResponseStream")
+		if !receivedChunk {
+			// Bedrock accepted the invocation and may still be generating.
+			types.ErrOptionWithSkipRetry()(streamErr)
+		}
+	case stream.Err() != nil:
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonScannerErr, stream.Err())
+		streamErr = newAwsInvokeError(requestContext, stream.Err(), "InvokeModelWithResponseStream")
+	default:
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
+		if !receivedChunk {
+			streamErr = types.NewError(errors.New("AWS response stream ended without any chunks"), types.ErrorCodeBadResponseBody, types.ErrOptionWithSkipRetry())
+		}
 	}
-	claude.HandleStreamFinalResponse(c, info, claudeInfo)
-	return nil, claudeInfo.Usage
+	if streamErr != nil {
+		info.StreamStatus.MarkFailed(string(streamErr.GetErrorCode()), string(streamErr.GetErrorType()), streamErr.StatusCode)
+	}
+	usage, streamErr := output.Finish(c, info, streamErr)
+	return streamErr, usage
 }
 
 // Nova模型处理函数

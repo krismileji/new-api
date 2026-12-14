@@ -472,7 +472,7 @@ func CountClaudeTokens(c *gin.Context) {
 			"type": "error",
 			"error": gin.H{
 				"type":    "invalid_request_error",
-				"message": common.MessageWithRequestId(err.Error(), c.GetString(common.RequestIdKey)),
+				"message": common.MessageWithRequestId(common.PublicError(err).Error(), c.GetString(common.RequestIdKey)),
 			},
 		})
 		return
@@ -485,7 +485,7 @@ func CountClaudeTokens(c *gin.Context) {
 			"type": "error",
 			"error": gin.H{
 				"type":    "api_error",
-				"message": common.MessageWithRequestId(err.Error(), c.GetString(common.RequestIdKey)),
+				"message": common.MessageWithRequestId(common.PublicError(err).Error(), c.GetString(common.RequestIdKey)),
 			},
 		})
 		return
@@ -826,7 +826,7 @@ func RelayMidjourney(c *gin.Context) {
 
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
-			"description": fmt.Sprintf("failed to generate relay info: %s", err.Error()),
+			"description": fmt.Sprintf("failed to generate relay info: %s", common.PublicError(err)),
 			"type":        "upstream_error",
 			"code":        4,
 		})
@@ -881,7 +881,7 @@ func RelayMidjourney(c *gin.Context) {
 		}
 		reportErr = types.NewErrorWithStatusCode(fmt.Errorf("%s %s", mjErr.Description, mjErr.Result), types.ErrorCodeBadResponseStatusCode, statusCode)
 		c.JSON(statusCode, gin.H{
-			"description": description,
+			"description": common.PublicErrorText(description),
 			"type":        "upstream_error",
 			"code":        mjErr.Code,
 		})
@@ -1574,22 +1574,24 @@ func respondTaskError(c *gin.Context, taskErr *taskdto.TaskError) {
 	if taskErr == nil || relayResponseStarted(c) {
 		return
 	}
+	public := *taskErr
 	statusCode := taskErr.StatusCode
 	if override := service.RetryExcludedErrorStatusCode(taskErrorForChannelLog(taskErr).ErrorWithStatusCode()); override != 0 {
 		statusCode = override
 	}
 	if taskErr.StatusCode == http.StatusTooManyRequests {
-		taskErr.Message = "当前分组上游负载已饱和，请稍后再试"
+		public.Message = i18n.T(c, i18n.MsgRelayGroupUpstreamSaturated)
 	}
 	if message, ok := resolveRelayUserVisibleErrorMessage(
 		c,
-		taskErr.Message,
+		public.Message,
 		taskErr.Code,
 		taskErr.StatusCode,
 	); ok {
-		taskErr.Message = message
+		public.Message = message
 	}
-	c.JSON(statusCode, taskErr)
+	public.Message = common.PublicErrorText(public.Message)
+	c.JSON(statusCode, &public)
 }
 
 func shouldRetryTaskRelay(c *gin.Context, channelId int, taskErr *taskdto.TaskError, retryTimes int) bool {

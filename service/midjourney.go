@@ -84,7 +84,7 @@ func SettleMidjourneyTaskBilling(relayInfo *relaycommon.RelayInfo, task *model.M
 	}
 	task.Quota, task.TokenId, task.BillingChannelId = stored.Quota, stored.TokenId, stored.BillingChannelId
 	if applied && task.Quota > 0 {
-		checkAndSendQuotaNotify(relayInfo, task.Quota, 0)
+		checkAndSendQuotaNotify(relayInfo)
 	}
 	return applied, nil
 }

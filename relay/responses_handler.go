@@ -73,6 +73,9 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 	}
 
 	usage, newAPIError := adaptor.DoResponse(c, httpResp, info)
+	if newAPIError == nil {
+		newAPIError = WaiveEmptyStreamFailure(c, info)
+	}
 	if newAPIError != nil {
 		deferEmptyResponseSettlement(c, info, usage, ConsumeResponsesQuota)
 		// reset status code 重置状态码

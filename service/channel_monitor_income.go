@@ -175,7 +175,7 @@ func postConsumeMonitoredIncome(c *gin.Context, info *relaycommon.RelayInfo, inc
 		fundingApplied = false
 	}
 	if fundingApplied && notify && delta+reserved != 0 {
-		checkAndSendQuotaNotify(info, delta, reserved)
+		checkAndSendQuotaNotify(info)
 	}
 	return postConsumeQuotaResult{FundingApplied: fundingApplied, TokenApplied: fundingApplied && !info.IsPlayground}, nil
 }
