@@ -31,10 +31,10 @@ func AlphaSearchHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError
 		// Provider plugin channels serve the paths of their relay routes.
 		if info.ApiType != constant.APITypeProviderPlugin {
 			// Allow retry onto another channel that may support this endpoint.
-			return types.NewError(
+			return service.ClassifyAlphaSearchError(types.NewError(
 				errors.New("channel does not support /v1/alpha/search"),
 				types.ErrorCodeInvalidRequest,
-			)
+			), false)
 		}
 	}
 
@@ -86,7 +86,7 @@ func AlphaSearchHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError
 
 	resp, err := adaptor.DoRequest(c, info, body)
 	if err != nil {
-		return types.NewOpenAIError(err, types.ErrorCodeDoRequestFailed, http.StatusInternalServerError)
+		return service.ClassifyAlphaSearchError(types.NewOpenAIError(err, types.ErrorCodeDoRequestFailed, http.StatusInternalServerError), false)
 	}
 
 	statusCodeMappingStr := c.GetString("status_code_mapping")
@@ -97,7 +97,7 @@ func AlphaSearchHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError
 	defer httpResp.Body.Close()
 
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		newAPIError = service.RelayErrorHandler(c.Request.Context(), httpResp, false)
+		newAPIError = service.ClassifyAlphaSearchError(service.RelayErrorHandler(c.Request.Context(), httpResp, false), true)
 		service.ResetStatusCode(newAPIError, statusCodeMappingStr)
 		return newAPIError
 	}

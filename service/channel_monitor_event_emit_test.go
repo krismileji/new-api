@@ -4,16 +4,20 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/gin-gonic/gin"
 	"github.com/go-redis/redis/v8"
@@ -158,6 +162,62 @@ func TestEmitChannelMonitorFailureEventExcludesBypassed429FromScheduling(t *test
 	item := <-writer.queue
 	assert.False(t, item.event.SchedulingEligible)
 	assert.False(t, item.event.RuntimeProtectionEligible)
+}
+
+func TestAlphaSearchUnsupportedEndpointDoesNotAffectChannelHealth(t *testing.T) {
+	useChannelMonitorEventPublishStatsIsolation(t)
+	writer := newChannelMonitorEventWriter(nil, channelMonitorEventWriterConfig{QueueCapacity: 1, MaxAttempts: 1})
+	setChannelMonitorEventWriterForTest(t, writer)
+	t.Cleanup(writer.cancelRun)
+	oldAutoDisable, oldRanges := common.AutomaticDisableChannelEnabled, operation_setting.AutomaticDisableStatusCodeRanges
+	common.AutomaticDisableChannelEnabled = true
+	operation_setting.AutomaticDisableStatusCodeRanges = []operation_setting.StatusCodeRange{{Start: 500, End: 599}}
+	t.Cleanup(func() {
+		common.AutomaticDisableChannelEnabled, operation_setting.AutomaticDisableStatusCodeRanges = oldAutoDisable, oldRanges
+	})
+
+	for _, tc := range []struct {
+		name, body  string
+		status      int
+		unsupported bool
+	}{
+		{"local channel type", "channel does not support /v1/alpha/search", 0, true},
+		{"local missing route", "advanced custom channel does not support request path /v1/alpha/search for model model-a", 0, true},
+		{"bare route 404", "404 page not found", http.StatusNotFound, true},
+		{"method not allowed", "Method Not Allowed", http.StatusMethodNotAllowed, true},
+		{"not implemented", "Not Implemented", http.StatusNotImplemented, true},
+		{"explicit unsupported endpoint", `{"error":{"code":"unsupported_endpoint","message":"Search is disabled here"}}`, http.StatusBadRequest, true},
+		{"model not found", `{"error":{"code":"model_not_found","message":"Model not found"}}`, http.StatusNotFound, false},
+		{"upstream unavailable", `{"error":{"code":"upstream_error","message":"Service unavailable"}}`, http.StatusServiceUnavailable, false},
+		{"transport timeout", "upstream request timed out", 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/alpha/search", nil)
+			dispatched := tc.status != 0
+			var err *relaytypes.NewAPIError
+			if dispatched {
+				err = RelayErrorHandler(ctx.Request.Context(), &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(tc.body))}, false)
+			} else {
+				err = relaytypes.NewOpenAIError(errors.New(tc.body), relaytypes.ErrorCodeDoRequestFailed, http.StatusInternalServerError)
+			}
+			originalMessage, originalCode, originalStatus := err.Error(), err.GetErrorCode(), err.StatusCode
+			err = ClassifyAlphaSearchError(err, dispatched)
+			assert.Equal(t, originalMessage, err.Error())
+			assert.Equal(t, originalCode, err.GetErrorCode())
+			assert.Equal(t, originalStatus, err.StatusCode)
+			assert.False(t, relaytypes.IsSkipRetryError(err))
+			// A channel can map a 4xx upstream response to a 5xx client status.
+			ResetStatusCode(err, `{"400":502,"404":502,"405":502}`)
+			status := EmitChannelMonitorFailureEvent(ctx, 21, "model-a", err, false, true, false, dispatched, true, nil)
+			require.Equal(t, ChannelMonitorEventPublishStatusQueued, status)
+			event := (<-writer.queue).event
+			assert.Equal(t, model.ChannelMonitorEventOutcomeFailure, event.Outcome)
+			assert.Equal(t, !tc.unsupported, event.SchedulingEligible)
+			assert.Equal(t, !tc.unsupported, event.RuntimeProtectionEligible)
+			assert.Equal(t, !tc.unsupported, ShouldDisableChannel(err))
+		})
+	}
 }
 
 func TestChannelMonitorTextGenerationExcludesNonTextAndUnknownRequests(t *testing.T) {
