@@ -112,7 +112,8 @@ describe('ContentCapturePanel', () => {
     const user = userEvent.setup()
     renderPanel()
 
-    await user.click(await screen.findByRole('button', { name: '开始抓取' }))
+    expect(await screen.findByText(/16 MiB 正文上限/)).toBeVisible()
+    await user.click(screen.getByRole('button', { name: '开始抓取' }))
     expect(screen.queryByLabelText(/自动关闭/)).not.toBeInTheDocument()
     expect(saveContentCaptureMock).not.toHaveBeenCalled()
     const dialog = await screen.findByRole('alertdialog')

@@ -22,7 +22,7 @@ const (
 
 	ContentCaptureMaxLimit       = 1000
 	ContentCaptureMaxBodyKB      = 256
-	contentCaptureMaxBytes       = 32 << 20
+	contentCaptureMaxBytes       = 16 << 20
 	contentCaptureIdleTTL        = 24 * time.Hour
 	contentCapturePreviewBytes   = 300
 	contentCaptureConfigCacheTTL = 2 * time.Second

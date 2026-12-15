@@ -40,7 +40,7 @@ func (b *captureBudget) reserve(n int) bool {
 	}
 	const chunk = 64 << 10
 	add := (b.used - b.reserved + chunk - 1) / chunk * chunk
-	if contentCaptureReserved.Add(add) > 32<<20 {
+	if contentCaptureReserved.Add(add) > 16<<20 {
 		contentCaptureReserved.Add(-add)
 		b.dropped = true
 		service.RecordContentCaptureSkipped()

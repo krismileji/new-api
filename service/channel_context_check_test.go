@@ -35,10 +35,15 @@ func TestChannelContextCheckSamples(t *testing.T) {
 		_ = client.Close()
 	})
 	ctx := context.Background()
+	defaults, err := GetChannelContextCheckConfig(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 3, defaults.RetentionDays)
+
 	config := ChannelContextCheckConfig{Enabled: true, WindowMinutes: 5, MaxChecks: 3, AnomalyCount: 2, RetentionDays: 7}
 	require.NoError(t, SaveChannelContextCheckConfig(ctx, config))
 	active, err := GetChannelContextCheckConfig(ctx)
 	require.NoError(t, err)
+	assert.Equal(t, 7, active.RetentionDays)
 
 	const body = `{"model":"gpt-6.2-sol","input":"a synthetic request"}`
 	const chatBody = `{"model":"gpt-6.2-sol","messages":[{"role":"user","content":"a synthetic request"}]}`

@@ -27,8 +27,8 @@ const (
 	contextCheckMaxBody        = 2 << 20
 	contextCheckMaxStream      = 4 << 20
 	contextCheckMaxFrames      = 16384
-	contextCheckCapacity       = 8
-	contextCheckRetentionLimit = 30000
+	contextCheckCapacity       = 4
+	contextCheckRetentionLimit = 10_000
 	contextCheckIOTimeout      = 2 * time.Second
 )
 
@@ -136,7 +136,7 @@ var contextChecks = struct {
 
 func GetChannelContextCheckConfig(ctx context.Context) (contextCheckConfigSnapshot, error) {
 	config := contextCheckConfigSnapshot{ChannelContextCheckConfig: ChannelContextCheckConfig{
-		WindowMinutes: 5, MaxChecks: 5, AnomalyCount: 3, RetentionDays: 7,
+		WindowMinutes: 5, MaxChecks: 5, AnomalyCount: 3, RetentionDays: 3,
 	}}
 	client := common.RedisMonitorReadClient()
 	if !common.RedisEnabled || client == nil {
@@ -421,8 +421,9 @@ func pruneContextCheckSamples(ctx context.Context) {
 	_ = redis.NewScript(`
 if redis.call("GET", KEYS[1]) == ARGV[1] then
   redis.call("ZREMRANGEBYSCORE", KEYS[2], "-inf", ARGV[2])
+  redis.call("ZREMRANGEBYRANK", KEYS[2], 0, -tonumber(ARGV[3]) - 1)
 end
-`).Run(pruneCtx, client, []string{contextCheckConfigKey, contextCheckSamplesKey}, config.raw, cutoff).Err()
+`).Run(pruneCtx, client, []string{contextCheckConfigKey, contextCheckSamplesKey}, config.raw, cutoff, contextCheckRetentionLimit).Err()
 }
 
 func processContextCheck(ctx context.Context, candidate *contextCheckCandidate) {
