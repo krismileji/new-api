@@ -11,7 +11,6 @@ export type ContentCaptureConfig = {
   max_body_kb: number
   capture_raw: boolean
   started_at: number
-  expires_at: number
 }
 export type ContentCaptureSummary = {
   id: string
@@ -34,6 +33,7 @@ export type ContentCaptureSummary = {
   response_truncated: boolean
   request_preview: string
   content_extracted?: boolean
+  has_dialogue?: boolean
 }
 export type ContentCaptureRecord = ContentCaptureSummary & {
   request_body: string
@@ -104,9 +104,4 @@ export const contentCaptureSchema = z.object({
     .int('请输入整数')
     .min(1, '至少 1KB')
     .max(256, '不得超过 256KB'),
-  hours: z
-    .number()
-    .int('请输入整数')
-    .min(1, '至少 1 小时')
-    .max(72, '不得超过 72 小时'),
 })

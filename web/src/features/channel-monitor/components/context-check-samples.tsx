@@ -22,7 +22,7 @@ import {
   contextCheckQueryKey,
   getContextCheck,
   type ContextCheckSample,
-  type ContextCheckTarget,
+  type ContextCheckSampleFilter,
 } from '../lib/context-check'
 
 const reasonNames = {
@@ -38,7 +38,7 @@ const reasonNames = {
 } as const
 
 export function ContextCheckSamples(props: {
-  target: ContextCheckTarget
+  target: ContextCheckSampleFilter
   since: number
   retentionDays: number
 }) {

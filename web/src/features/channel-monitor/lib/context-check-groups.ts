@@ -17,6 +17,7 @@ export type ContextCheckChannelGroup = {
 }
 
 export const contextCheckResultLabels = {
+  anomaly: '仅看异常',
   all: '全部结果',
   repeated: '重复异常',
   attribution: '归因异常',
@@ -43,6 +44,12 @@ export function matchesContextCheckResult(
   result: ContextCheckResult
 ): boolean {
   switch (result) {
+    case 'anomaly':
+      return (
+        row.attribution_anomalies > 0 ||
+        row.estimate_anomalies > 0 ||
+        row.output_estimate_anomalies > 0
+      )
     case 'repeated':
       return (
         row.repeated_attribution ||

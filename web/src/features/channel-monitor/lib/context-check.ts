@@ -2,6 +2,7 @@ import { api } from '@/lib/api'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
 import type { ChannelMonitorApiResponse } from '../types'
+import type { ContextCheckResult } from './context-check-groups'
 
 export type ContextCheckConfig = {
   enabled: boolean
@@ -21,6 +22,10 @@ export type ContextCheckTarget = {
   channel_id: number
   model: string
   protocol: keyof typeof contextCheckProtocolNames
+}
+
+export type ContextCheckSampleFilter = ContextCheckTarget & {
+  result: Exclude<ContextCheckResult, 'repeated'>
 }
 
 type ContextCheckInputRow = ContextCheckTarget & {
@@ -93,7 +98,7 @@ export const contextCheckQueryKey = ['channel-monitor-context-check']
 
 export async function getContextCheck(
   signal?: AbortSignal,
-  target?: ContextCheckTarget
+  target?: ContextCheckSampleFilter
 ): Promise<ContextCheckReport> {
   const report = requireServerSuccess(
     (

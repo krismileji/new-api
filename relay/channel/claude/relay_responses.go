@@ -86,6 +86,11 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 		}
 	})
 	info.StreamStatus.RequireTerminal()
+	if upstreamErr == nil && writeErr == nil && stream.Done && stream.Usage != nil && info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCompleted) {
+		usage := stream.Usage
+		service.RecordClaudeChannelContextCheck(c, info.UpstreamModelName, stream.ResponseId,
+			usage.PromptTokens, usage.PromptTokensDetails.CachedTokens, usage.PromptTokensDetails.CacheCreationTokensTotal(), nil)
+	}
 	if stream.hasOutput || upstreamErr == nil && writeErr == nil {
 		completeClaudeStreamUsage(c, info, stream.ClaudeResponseInfo)
 	}

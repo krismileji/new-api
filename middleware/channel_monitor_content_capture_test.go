@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -39,7 +40,7 @@ func TestContentCaptureSessionKeepsNewestAndRejectsStaleWrites(t *testing.T) {
 	server := useContentCaptureRedis(t)
 	ctx := context.Background()
 
-	config, err := service.EnableContentCapture(ctx, 2, 4, 1, false)
+	config, err := service.EnableContentCapture(ctx, 2, 4, false)
 	require.NoError(t, err)
 	require.True(t, config.Enabled)
 	assert.False(t, config.CaptureRaw)
@@ -64,9 +65,9 @@ func TestContentCaptureSessionKeepsNewestAndRejectsStaleWrites(t *testing.T) {
 	assert.Nil(t, trimmed)
 	assert.Greater(t, server.TTL("channelMonitor:contentCapture:v1:bodies"), time.Duration(0))
 
-	updated, err := service.EnableContentCapture(ctx, 1, 4, 1, true)
+	updated, err := service.EnableContentCapture(ctx, 1, 4, true)
 	require.NoError(t, err)
-	assert.Equal(t, config.Session, updated.Session, "updating limits keeps the active session")
+	assert.NotEqual(t, config.Session, updated.Session, "new settings fence off pending writes")
 	assert.True(t, updated.CaptureRaw)
 	items, err = service.ListContentCaptureSummaries(ctx)
 	require.NoError(t, err)
@@ -75,23 +76,39 @@ func TestContentCaptureSessionKeepsNewestAndRejectsStaleWrites(t *testing.T) {
 	require.NoError(t, service.DisableContentCapture(ctx))
 	stale := service.ContentCaptureRecord{}
 	stale.Id = "late"
-	require.NoError(t, service.SaveContentCaptureRecord(ctx, config.Session, stale))
-	assert.Empty(t, server.Keys(), "disable clears every key and late writes are dropped")
-
-	next, err := service.EnableContentCapture(ctx, 5, 4, 1, false)
+	require.NoError(t, service.SaveContentCaptureRecord(ctx, updated.Session, stale))
+	stopped, err := service.GetContentCaptureConfig(ctx)
 	require.NoError(t, err)
-	assert.NotEqual(t, config.Session, next.Session)
-	require.NoError(t, service.SaveContentCaptureRecord(ctx, config.Session, stale))
+	assert.False(t, stopped.Enabled)
+	assert.Equal(t, 1, stopped.Limit)
+	assert.True(t, stopped.CaptureRaw)
 	items, err = service.ListContentCaptureSummaries(ctx)
 	require.NoError(t, err)
-	assert.Empty(t, items, "a write from the previous session is rejected")
+	require.Len(t, items, 1)
+	assert.Equal(t, "c", items[0].Id)
+
+	next, err := service.EnableContentCapture(ctx, 5, 4, false)
+	require.NoError(t, err)
+	assert.NotEqual(t, config.Session, next.Session)
+	require.NoError(t, service.SaveContentCaptureRecord(ctx, updated.Session, stale))
+	items, err = service.ListContentCaptureSummaries(ctx)
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	assert.Equal(t, "c", items[0].Id, "a write from the previous session is rejected")
+	server.FastForward(25 * time.Hour)
+	items, err = service.ListContentCaptureSummaries(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, items)
+	active, err := service.GetContentCaptureConfig(ctx)
+	require.NoError(t, err)
+	assert.True(t, active.Enabled, "idle records expire independently of the switch")
 }
 
 func TestContentCaptureMiddlewareRecordsOriginalInputAndVisibleReply(t *testing.T) {
 	useContentCaptureRedis(t)
 	gin.SetMode(gin.TestMode)
 	ctx := context.Background()
-	_, err := service.EnableContentCapture(ctx, 10, 1, 1, false)
+	_, err := service.EnableContentCapture(ctx, 10, 1, false)
 	require.NoError(t, err)
 
 	router := gin.New()
@@ -108,6 +125,7 @@ func TestContentCaptureMiddlewareRecordsOriginalInputAndVisibleReply(t *testing.
 	router.POST("/v1/chat/completions", RouteTag("relay"), func(c *gin.Context) {
 		c.Set(common.RequestIdKey, c.GetHeader("X-Test-Request"))
 		c.Set("token_id", 3)
+		c.Set("username", "test-user")
 		c.Set("original_model", "gpt-test")
 		original, err := common.GetBodyStorage(c)
 		require.NoError(t, err)
@@ -139,7 +157,7 @@ func TestContentCaptureMiddlewareRecordsOriginalInputAndVisibleReply(t *testing.
 			common.SetDiskCacheConfig(common.DiskCacheConfig{
 				Enabled: tc.raw, ThresholdMB: 0, MaxSizeMB: 16, Path: t.TempDir(),
 			})
-			_, err := service.EnableContentCapture(ctx, 10, 1, 1, tc.raw)
+			_, err := service.EnableContentCapture(ctx, 10, 1, tc.raw)
 			require.NoError(t, err)
 			request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(requestBody))
 			request.Header.Set("Content-Type", "application/json")
@@ -156,6 +174,8 @@ func TestContentCaptureMiddlewareRecordsOriginalInputAndVisibleReply(t *testing.
 				require.NotNil(collect, record)
 			}, 2*time.Second, 10*time.Millisecond)
 			assert.True(t, record.ContentExtracted)
+			assert.False(t, record.HasDialogue)
+			assert.Equal(t, "test-user", record.Username)
 			assert.Equal(t, strings.Repeat("问", 341), record.RequestText)
 			assert.True(t, record.RequestTextTruncated)
 			assert.Equal(t, strings.Repeat("问", 100), record.RequestPreview)
@@ -167,6 +187,9 @@ func TestContentCaptureMiddlewareRecordsOriginalInputAndVisibleReply(t *testing.
 			assert.Equal(t, 3, record.TokenId)
 			assert.Equal(t, "gpt-test", record.Model)
 			if tc.raw {
+				entries, err := os.ReadDir(common.GetDiskCacheDir())
+				require.NoError(t, err)
+				assert.Empty(t, entries, "independent snapshot must not prevent disk cache cleanup")
 				assert.Equal(t, requestBody[:1024], record.RequestBody)
 				assert.Equal(t, rawResponse[:1024], record.ResponseBody)
 				assert.True(t, record.RequestTruncated)
@@ -195,18 +218,21 @@ func TestContentCaptureConversationFormats(t *testing.T) {
 		wantIn   string
 		wantOut  string
 		partial  bool
+		dialogue bool
 	}{
 		{
+			dialogue: true,
 			name:     "Responses retains typed user input and falls back to the final event",
 			request:  `{"instructions":"hidden","input":[{"role":"user","content":[{"type":"input_text","text":"Read this"},{"type":"input_file","file_data":"secret"}]},{"role":"user","content":"Summarize"}]}`,
-			response: "event: response.completed\n" + `data: {"type":"response.completed","response":{"output":[{"type":"reasoning","summary":[{"text":"hidden"}]},{"type":"message","content":[{"type":"output_text","text":"Summary"}]}]}}` + "\n\n",
+			response: "event: response.completed\n" + `data: {"type":"response.completed","response":{"text":{"format":{"type":"text"}},"output":[{"type":"reasoning","summary":[{"text":"hidden"}]},{"type":"message","content":[{"type":"output_text","text":"Summary"}]}]}}` + "\n\n",
 			stream:   true,
 			wantIn:   "Read this\nSummarize\n［文件 × 1］",
 			wantOut:  "Summary",
 		},
 		{
-			name:    "Responses keeps text deltas without duplicating the completed snapshot",
-			request: `{"input":"问好"}`,
+			dialogue: true,
+			name:     "Responses keeps text deltas without duplicating the completed snapshot",
+			request:  `{"input":"问好"}`,
 			response: `data: {"type":"response.output_text.delta","delta":"你"}` + "\n\n" +
 				`data: {"type":"response.output_text.delta","delta":"好"}` + "\n\n" +
 				`data: {"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"你好"}]}]}}` + "\n\n",
@@ -215,8 +241,9 @@ func TestContentCaptureConversationFormats(t *testing.T) {
 			wantOut: "你好",
 		},
 		{
-			name:    "Responses ignores the completed output text snapshot after deltas",
-			request: `{"input":"问好"}`,
+			dialogue: true,
+			name:     "Responses ignores the completed output text snapshot after deltas",
+			request:  `{"input":"问好"}`,
 			response: `data: {"type":"response.output_text.delta","delta":"你"}` + "\n\n" +
 				`data: {"type":"response.output_text.delta","delta":"好"}` + "\n\n" +
 				`data: {"type":"response.output_text.done","text":"你好"}` + "\n\n",
@@ -232,6 +259,32 @@ func TestContentCaptureConversationFormats(t *testing.T) {
 			wantOut:  "调用工具：lookup",
 		},
 		{
+			name:    "Claude SSE message metadata is not a malformed text event",
+			request: `{"messages":[{"role":"user","content":"你好"}]}`,
+			response: `data: {"type":"message_start","message":{"id":"msg_1","content":[]}}` + "\n\n" +
+				`data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"你好"}}` + "\n\n" +
+				`data: {"type":"message_stop"}` + "\n\n",
+			stream: true, wantIn: "你好", wantOut: "你好", dialogue: true,
+		},
+		{
+			name:     "only attachment metadata does not qualify as input text",
+			request:  `{"messages":[{"role":"user","content":[{"type":"image_url"}]}]}`,
+			response: `{"choices":[{"message":{"content":"An image"}}]}`,
+			wantIn:   "［图片 × 1］", wantOut: "An image",
+		},
+		{
+			name:     "tool calls do not qualify as a visible reply",
+			request:  `{"input":"weather?"}`,
+			response: `{"output":[{"type":"function_call","name":"weather"}]}`,
+			wantIn:   "weather?", wantOut: "调用工具：weather",
+		},
+		{
+			name:     "incomplete terminal event does not qualify as a full reply",
+			request:  `{"input":"Hello"}`,
+			response: `data: {"type":"response.incomplete","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"partial"}]}]}}` + "\n\n",
+			stream:   true, wantIn: "Hello", wantOut: "partial", partial: true,
+		},
+		{
 			name:    "Claude SSE preserves visible text and reports a midstream error",
 			request: `{"messages":[{"role":"user","content":[{"type":"text","text":"问"}]}]}`,
 			response: "event: content_block_delta\r\n" + `data: {"type":"content_block_delta",` + "\r\n" +
@@ -242,6 +295,7 @@ func TestContentCaptureConversationFormats(t *testing.T) {
 			wantOut: "部分回复\n错误：please retry",
 		},
 		{
+			dialogue: true,
 			name:     "Gemini attachments are counted and thought parts are skipped",
 			request:  `{"systemInstruction":{"parts":[{"text":"hidden"}]},"contents":[{"parts":[{"text":"Describe"},{"inlineData":{"mimeType":"image/png","data":"secret"}},{"fileData":{"mimeType":"image/jpeg","fileUri":"secret"}}]}]}`,
 			response: `{"candidates":[{"index":0,"content":{"parts":[{"text":"hidden","thought":true},{"text":"Description"}]}}]}`,
@@ -280,7 +334,9 @@ func TestContentCaptureConversationFormats(t *testing.T) {
 			defer storage.Close()
 
 			var record service.ContentCaptureRecord
-			recordCaptureRequest(&record, storage, "application/json", 1024, false)
+			var request captureRequestSnapshot
+			request.observe(storage, "application/json", 1024, false)
+			input := request.extract(&record, 1024, false)
 			assert.Equal(t, tc.wantIn, record.RequestText)
 
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
@@ -294,7 +350,9 @@ func TestContentCaptureConversationFormats(t *testing.T) {
 			}
 			_, err = w.WriteString(tc.response)
 			require.NoError(t, err)
-			w.recordResponse(&record)
+			record.StatusCode = w.Status()
+			output := w.recordResponse(&record)
+			assert.Equal(t, tc.dialogue, input && output)
 			assert.Equal(t, tc.wantOut, record.ResponseText)
 			assert.Equal(t, tc.partial, record.ResponseTextTruncated)
 		})
@@ -307,7 +365,9 @@ func TestContentCaptureResourceLimitsPreserveClientResponse(t *testing.T) {
 		require.NoError(t, err)
 		defer storage.Close()
 		var record service.ContentCaptureRecord
-		recordCaptureRequest(&record, storage, "application/json", 1024, false)
+		var request captureRequestSnapshot
+		request.observe(storage, "application/json", 1024, false)
+		assert.False(t, request.extract(&record, 1024, false))
 		assert.Equal(t, "（请求超过抓取解析上限，仅记录大小）", record.RequestText)
 		assert.True(t, record.RequestTextTruncated)
 	})
@@ -327,16 +387,25 @@ func TestContentCaptureResourceLimitsPreserveClientResponse(t *testing.T) {
 		assert.Equal(t, first+tail, recorder.Body.String())
 		assert.Equal(t, "abcd", record.ResponseText)
 		assert.True(t, record.ResponseTextTruncated)
-		assert.True(t, writer.sse.stopped)
+	})
+	t.Run("exactly fitting a stream limit does not truncate on DONE", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Header("Content-Type", "text/event-stream")
+		writer := capturedResponseWriter{ResponseWriter: c.Writer, limit: 4}
+		_, err := writer.WriteString("data: {\"choices\":[{\"delta\":{\"content\":\"abcd\"}}]}\n\ndata: [DONE]\n\n")
+		require.NoError(t, err)
+		var record service.ContentCaptureRecord
+		writer.recordResponse(&record)
+		assert.False(t, record.ResponseTextTruncated)
 	})
 	t.Run("saturated capture bypasses extraction", func(t *testing.T) {
 		useContentCaptureRedis(t)
-		_, err := service.EnableContentCapture(t.Context(), 10, 1, 1, false)
+		_, err := service.EnableContentCapture(t.Context(), 10, 1, false)
 		require.NoError(t, err)
-		original := contentCaptureSlots
-		contentCaptureSlots = make(chan struct{}, 1)
-		contentCaptureSlots <- struct{}{}
-		defer func() { contentCaptureSlots = original }()
+		for range cap(contentCaptureSlots) {
+			contentCaptureSlots <- struct{}{}
+			defer func() { <-contentCaptureSlots }()
+		}
 		before := service.ContentCaptureSkippedCount()
 		engine := gin.New()
 		engine.Use(ChannelMonitorContentCapture())
@@ -370,5 +439,40 @@ func TestContentCaptureStreamBudgetStopsReasoningOnlyStream(t *testing.T) {
 	assert.True(t, record.ResponseTextTruncated)
 	assert.NotContains(t, record.ResponseText, "late text")
 	assert.Equal(t, prefix+tail, recorder.Body.String())
-	assert.LessOrEqual(t, writer.sse.parsedBytes, captureStreamParseLimit)
+	assert.LessOrEqual(t, writer.body.Len(), captureStreamParseLimit)
+}
+
+func TestContentCaptureReturnsBeforeConsumersCanParseAndSave(t *testing.T) {
+	useContentCaptureRedis(t)
+	_, err := service.EnableContentCapture(t.Context(), 2, 1, false)
+	require.NoError(t, err)
+	for range cap(contentCaptureWorkers) {
+		contentCaptureWorkers <- struct{}{}
+	}
+	engine := gin.New()
+	engine.Use(BodyStorageCleanup(), ChannelMonitorContentCapture())
+	engine.POST("/v1/responses", RouteTag("relay"), func(c *gin.Context) {
+		c.Set(common.RequestIdKey, "queued")
+		_, err := common.GetBodyStorage(c)
+		require.NoError(t, err)
+		c.Data(200, "application/json", []byte(`{"output":[{"type":"message","content":[{"type":"output_text","text":"answer"}]}]}`))
+	})
+	request := httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{"input":"question"}`))
+	request.Header.Set("Content-Type", "application/json")
+	recorder := httptest.NewRecorder()
+	engine.ServeHTTP(recorder, request)
+	assert.Contains(t, recorder.Body.String(), "answer")
+	pending, err := service.ListContentCaptureSummaries(t.Context())
+	assert.NoError(t, err)
+	assert.Empty(t, pending)
+	for range cap(contentCaptureWorkers) {
+		<-contentCaptureWorkers
+	}
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		items, err := service.ListContentCaptureSummaries(t.Context())
+		require.NoError(collect, err)
+		require.Len(collect, items, 1)
+		assert.True(collect, items[0].HasDialogue)
+		assert.Equal(collect, "question", items[0].RequestPreview)
+	}, 2*time.Second, 10*time.Millisecond)
 }

@@ -10,7 +10,6 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
-	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 
 	"github.com/bytedance/gopkg/util/gopool"
@@ -20,7 +19,41 @@ import (
 // Slots cover both in-flight extraction and pending persistence, bounding memory
 // even when long streams or Redis outages prevent records from completing.
 var contentCaptureSlots = make(chan struct{}, 16)
+var contentCaptureWorkers = make(chan struct{}, 2)
+var contentCaptureReserved atomic.Int64
 var contentCaptureWarningAt atomic.Int64
+
+// Account for pending snapshots in chunks to avoid an atomic operation for
+// every SSE token. The relay never waits for another capture to release space.
+type captureBudget struct {
+	used, reserved int64
+	dropped        bool
+}
+
+func (b *captureBudget) reserve(n int) bool {
+	if b.dropped {
+		return false
+	}
+	b.used += int64(n)
+	if b.used <= b.reserved {
+		return true
+	}
+	const chunk = 64 << 10
+	add := (b.used - b.reserved + chunk - 1) / chunk * chunk
+	if contentCaptureReserved.Add(add) > 32<<20 {
+		contentCaptureReserved.Add(-add)
+		b.dropped = true
+		service.RecordContentCaptureSkipped()
+		return false
+	}
+	b.reserved += add
+	return true
+}
+
+func (b *captureBudget) release() {
+	contentCaptureReserved.Add(-b.reserved)
+	<-contentCaptureSlots
+}
 
 // ChannelMonitorContentCapture records user input and client-visible replies
 // for relay POST requests while a temporary capture session is active.
@@ -47,10 +80,13 @@ func ChannelMonitorContentCapture() gin.HandlerFunc {
 			c.Next()
 			return
 		}
+		var budget captureBudget
+		request := captureRequestSnapshot{size: -1}
 		handedOff := false
 		defer func() {
 			if !handedOff {
-				<-contentCaptureSlots
+				request.close()
+				budget.release()
 			}
 		}()
 		limit := config.MaxBodyKB << 10
@@ -63,16 +99,19 @@ func ChannelMonitorContentCapture() gin.HandlerFunc {
 			record.RequestText = "（非文本请求，仅记录大小）"
 		}
 		common.ObserveInitialBodyStorage(c, func(storage common.BodyStorage) {
-			recordCaptureRequest(&record, storage, mediaType, limit, config.CaptureRaw)
+			request.observe(storage, mediaType, limit, config.CaptureRaw)
+			if !budget.reserve(len(request.body)) {
+				request.body = nil
+			}
 		})
-		writer := &capturedResponseWriter{ResponseWriter: c.Writer, limit: limit, rawEnabled: config.CaptureRaw}
+		writer := &capturedResponseWriter{ResponseWriter: c.Writer, limit: limit, rawEnabled: config.CaptureRaw, budget: &budget}
 		c.Writer = writer
 		startedAt := time.Now()
 		c.Next()
 		if c.Writer == writer {
 			c.Writer = writer.ResponseWriter
 		}
-		if c.GetString(RouteTagKey) != "relay" {
+		if budget.dropped || c.GetString(RouteTagKey) != "relay" {
 			return
 		}
 
@@ -82,6 +121,7 @@ func ChannelMonitorContentCapture() gin.HandlerFunc {
 		}
 		record.CreatedAt = startedAt.Unix()
 		record.UserId = c.GetInt("id")
+		record.Username = common.GetContextKeyString(c, constant.ContextKeyUserName)
 		record.TokenId = c.GetInt("token_id")
 		record.TokenName = c.GetString("token_name")
 		record.Group = common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
@@ -91,19 +131,21 @@ func ChannelMonitorContentCapture() gin.HandlerFunc {
 		record.Ip = c.ClientIP()
 		record.StatusCode = writer.Status()
 		record.DurationMs = time.Since(startedAt).Milliseconds()
-		writer.recordResponse(&record)
-
+		// Detach from the pooled Gin writer before handing off to the worker.
+		response := *writer
+		response.ResponseWriter = nil
 		handedOff = true
 		gopool.Go(func() {
-			defer func() { <-contentCaptureSlots }()
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer budget.release()
+			contentCaptureWorkers <- struct{}{}
+			defer func() { <-contentCaptureWorkers }()
+			input := request.extract(&record, limit, config.CaptureRaw)
+			output := response.recordResponse(&record)
+			record.HasDialogue = input && output
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
-			if record.UserId > 0 {
-				if user, err := model.GetUserCache(record.UserId); err == nil {
-					record.Username = user.Username
-				}
-			}
 			if err := service.SaveContentCaptureRecord(ctx, config.Session, record); err != nil {
+				service.RecordContentCaptureSkipped()
 				logger.LogWarn(ctx, "save content capture record failed: %v", err)
 			}
 		})

@@ -122,39 +122,80 @@ func (p *capturePrompt) UnmarshalJSON(data []byte) error {
 	}
 }
 
-func recordCaptureRequest(record *service.ContentCaptureRecord, storage common.BodyStorage, mediaType string, limit int, raw bool) {
-	record.RequestSize = storage.Size()
-	if !captureJSON(mediaType) && !strings.HasPrefix(mediaType, "text/") {
-		record.RequestText = "（非文本请求，仅记录大小）"
+// Keep immutable in-memory bodies by reference. A disk-backed body needs its
+// own cursor before the relay rewrites or closes the original storage.
+type captureRequestSnapshot struct {
+	size   int64
+	json   bool
+	text   bool
+	body   []byte
+	reader io.ReadCloser
+}
+
+func (r *captureRequestSnapshot) observe(storage common.BodyStorage, mediaType string, limit int, raw bool) {
+	r.size = storage.Size()
+	r.json = captureJSON(mediaType)
+	r.text = strings.HasPrefix(mediaType, "text/")
+	if !r.json && !r.text {
 		return
 	}
-	if raw || !captureJSON(mediaType) {
-		reader, err := storage.NewReader()
-		if err != nil {
-			record.RequestText = "（请求读取失败）"
-			return
+	if r.json && r.size > captureRequestJSONLimit && !raw {
+		return
+	}
+	if storage.IsDisk() {
+		r.reader, _ = common.NewContentCaptureReader(storage)
+		return
+	}
+	r.body, _ = storage.Bytes()
+	// A short prefix must not pin a large upload until the stream ends.
+	if (!r.json || r.size > captureRequestJSONLimit) && len(r.body) > limit {
+		r.body = bytes.Clone(r.body[:limit])
+	}
+}
+
+func (r *captureRequestSnapshot) close() {
+	if r.reader != nil {
+		_ = r.reader.Close()
+		r.reader = nil
+	}
+}
+
+func (r *captureRequestSnapshot) extract(record *service.ContentCaptureRecord, limit int, raw bool) bool {
+	defer r.close()
+	if r.size < 0 {
+		return false
+	}
+	record.RequestSize = r.size
+	oversized := r.json && r.size > captureRequestJSONLimit
+	if r.reader != nil {
+		size := r.size
+		if oversized || !r.json {
+			size = min(size, int64(limit))
 		}
-		head, err := io.ReadAll(io.LimitReader(reader, int64(limit)))
-		_ = reader.Close()
-		if err != nil {
-			record.RequestText = "（请求读取失败）"
-			return
-		}
-		text := strings.ToValidUTF8(string(head), "")
-		truncated := storage.Size() > int64(limit)
-		if raw {
-			record.RequestBody, record.RequestTruncated = text, truncated
-		}
-		if !captureJSON(mediaType) {
-			record.RequestText, record.RequestTextTruncated = text, truncated
-			return
+		r.body = make([]byte, size)
+		if _, err := io.ReadFull(r.reader, r.body); err != nil {
+			r.body = nil
 		}
 	}
-
-	if storage.Size() > captureRequestJSONLimit {
+	if raw && len(r.body) > 0 {
+		record.RequestBody = strings.ToValidUTF8(string(r.body[:min(len(r.body), limit)]), "")
+		record.RequestTruncated = r.size > int64(limit)
+	}
+	if oversized {
 		record.RequestText = "（请求超过抓取解析上限，仅记录大小）"
 		record.RequestTextTruncated = true
-		return
+		return false
+	}
+	if r.body == nil {
+		if r.json || r.text {
+			record.RequestText = "（请求读取失败）"
+		}
+		return false
+	}
+	if !r.json {
+		record.RequestText = strings.ToValidUTF8(string(r.body), "")
+		record.RequestTextTruncated = r.size > int64(limit)
+		return strings.TrimSpace(record.RequestText) != "" && !record.RequestTextTruncated
 	}
 	var request struct {
 		Messages []captureMessage `json:"messages"`
@@ -162,34 +203,18 @@ func recordCaptureRequest(record *service.ContentCaptureRecord, storage common.B
 		Contents []captureMessage `json:"contents"`
 		Prompt   capturePrompt    `json:"prompt"`
 	}
-	var err error
-	if storage.IsDisk() {
-		reader, readErr := storage.NewReader()
-		if readErr != nil {
-			record.RequestText = "（请求读取失败）"
-			return
-		}
-		defer reader.Close()
-		err = common.DecodeJsonBody(reader, &request)
-	} else {
-		body, readErr := storage.Bytes()
-		if readErr != nil {
-			record.RequestText = "（请求读取失败）"
-			return
-		}
-		err = common.UnmarshalNoCopy(body, &request)
-	}
-	if err != nil {
+	if common.UnmarshalNoCopy(r.body, &request) != nil {
 		record.RequestText = "（无法提取请求内容）"
-		return
+		return false
 	}
+	var hasText bool
 	switch {
 	case len(request.Messages) > 0:
-		record.RequestText, record.RequestTextTruncated = captureUserTurn(request.Messages, false, limit)
+		record.RequestText, record.RequestTextTruncated, hasText = captureUserTurn(request.Messages, false, limit)
 	case len(request.Input.Messages) > 0:
-		record.RequestText, record.RequestTextTruncated = captureUserTurn(request.Input.Messages, false, limit)
+		record.RequestText, record.RequestTextTruncated, hasText = captureUserTurn(request.Input.Messages, false, limit)
 	case len(request.Contents) > 0:
-		record.RequestText, record.RequestTextTruncated = captureUserTurn(request.Contents, true, limit)
+		record.RequestText, record.RequestTextTruncated, hasText = captureUserTurn(request.Contents, true, limit)
 	default:
 		var text captureBuffer
 		for _, value := range []string{request.Input.Text, request.Prompt.Text} {
@@ -199,13 +224,15 @@ func recordCaptureRequest(record *service.ContentCaptureRecord, storage common.B
 			appendCaptureLine(&text, value, limit)
 		}
 		record.RequestText, record.RequestTextTruncated = text.text(), text.truncated
+		hasText = strings.TrimSpace(record.RequestText) != ""
 	}
 	if record.RequestText == "" {
 		record.RequestText = "（无可提取的用户输入）"
 	}
+	return hasText && !record.RequestTextTruncated
 }
 
-func captureUserTurn(messages []captureMessage, gemini bool, limit int) (string, bool) {
+func captureUserTurn(messages []captureMessage, gemini bool, limit int) (string, bool, bool) {
 	start := len(messages)
 	for start > 0 {
 		message := messages[start-1]
@@ -216,9 +243,9 @@ func captureUserTurn(messages []captureMessage, gemini bool, limit int) (string,
 	}
 	if start == len(messages) {
 		if messages[start-1].isToolResult() {
-			return "（本次仅提交工具结果）", false
+			return "（本次仅提交工具结果）", false, false
 		}
-		return "", false
+		return "", false, false
 	}
 	var text captureBuffer
 	var images, audio, videos, files int
@@ -261,6 +288,7 @@ func captureUserTurn(messages []captureMessage, gemini bool, limit int) (string,
 			}
 		}
 	}
+	hasText := len(bytes.TrimSpace(text.Bytes())) > 0
 	for _, attachment := range []struct {
 		name  string
 		count int
@@ -269,7 +297,7 @@ func captureUserTurn(messages []captureMessage, gemini bool, limit int) (string,
 			appendCaptureLine(&text, fmt.Sprintf("［%s × %d］", attachment.name, attachment.count), limit)
 		}
 	}
-	return text.text(), text.truncated
+	return text.text(), text.truncated, hasText
 }
 
 func (m captureMessage) isToolResult() bool {

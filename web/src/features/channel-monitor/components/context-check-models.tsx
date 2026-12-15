@@ -299,6 +299,7 @@ function ContextCheckModelDetails(props: {
           channel_id: selected.channel_id,
           model: selected.model,
           protocol: selected.protocol,
+          result: props.result === 'repeated' ? 'anomaly' : props.result,
         }}
         since={props.since}
         retentionDays={props.retentionDays}

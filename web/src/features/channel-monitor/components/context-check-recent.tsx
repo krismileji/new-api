@@ -41,7 +41,7 @@ export function ContextCheckRecent(props: {
   return (
     <section aria-label='保留期问题样本' className='space-y-2'>
       <p className='text-muted-foreground text-xs'>
-        保留期内最新的异常、疑似偏高和无法判定样本，最多 100 条。
+        保留期内最新的输入归因异常、输入或输出疑似偏高样本，最多 100 条。
       </p>
       <ul className='divide-y rounded-lg border'>
         {Array.from(channels, ([id, models]) => (

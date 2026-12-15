@@ -27,7 +27,7 @@ export function ContextCheckOverview(props: {
   retentionDays: number
 }) {
   const [search, setSearch] = useState('')
-  const [result, setResult] = useState<ContextCheckResult>('all')
+  const [result, setResult] = useState<ContextCheckResult>('anomaly')
   const [selectedId, setSelectedId] = useState<number>()
   const [drilled, setDrilled] = useState(false)
   const narrow = useMediaQuery('(max-width: 767px)')
@@ -72,6 +72,13 @@ export function ContextCheckOverview(props: {
     else activeChannelButton.current?.focus()
   }, [showModels])
 
+  let emptyTitle = '没有匹配的渠道或模型'
+  if (!channels.length) {
+    emptyTitle = '最近 24 小时内暂无检测样本'
+  } else if (!term && result === 'anomaly') {
+    emptyTitle = '最近 24 小时内未发现用量异常'
+  }
+
   return (
     <section aria-label='渠道检测汇总' className='space-y-3'>
       <div className='flex flex-wrap gap-2'>
@@ -103,15 +110,7 @@ export function ContextCheckOverview(props: {
       </div>
 
       {!active ? (
-        <EmptyState
-          bordered
-          className='min-h-40'
-          title={
-            channels.length
-              ? '没有匹配的渠道或模型'
-              : '最近 24 小时内暂无检测样本'
-          }
-        />
+        <EmptyState bordered className='min-h-40' title={emptyTitle} />
       ) : (
         <div className='grid min-w-0 gap-3 md:grid-cols-[minmax(12rem,1fr)_minmax(0,3fr)]'>
           {showChannels && (
@@ -126,11 +125,8 @@ export function ContextCheckOverview(props: {
                 <ul className='space-y-1 p-1'>
                   {visible.map((channel) => {
                     const selected = channel.id === active.id
-                    const affected = channel.models.filter(
-                      (model) =>
-                        model.attribution_anomalies > 0 ||
-                        model.estimate_anomalies > 0 ||
-                        model.output_estimate_anomalies > 0
+                    const affected = channel.models.filter((model) =>
+                      matchesContextCheckResult(model, 'anomaly')
                     ).length
                     const unresolved = channel.models.some(
                       (model) =>

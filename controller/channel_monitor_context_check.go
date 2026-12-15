@@ -17,6 +17,13 @@ func GetChannelMonitorContextCheck(c *gin.Context) {
 		filter.ChannelID, err = strconv.Atoi(id)
 		filter.Model = c.Query("model")
 		filter.Protocol = c.Query("protocol")
+		filter.Result = c.Query("result")
+		switch filter.Result {
+		case "", "anomaly", "attribution", "estimate", "output", "inconclusive", "all":
+		default:
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "检测结果筛选条件无效"})
+			return
+		}
 		if err != nil || filter.ChannelID <= 0 || len(filter.Model) > 256 ||
 			filter.Protocol != "responses" && filter.Protocol != "chat_completions" && filter.Protocol != "claude_messages" {
 			c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "渠道或协议筛选条件无效"})

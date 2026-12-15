@@ -85,6 +85,7 @@ export function ContentCaptureRecordDialog(props: {
     queryKey: [...contentCaptureQueryKey, 'record', props.id],
     queryFn: ({ signal }) => getContentCaptureRecord(props.id, signal),
     retry: false,
+    gcTime: 0,
   })
   const data = record.data
   return (
@@ -103,7 +104,7 @@ export function ContentCaptureRecordDialog(props: {
       {record.isError && (
         <ErrorState
           title='请求内容加载失败'
-          description='记录可能已被新请求覆盖，或抓取已关闭并清空。'
+          description='记录可能已被新请求覆盖或已过期。'
           onRetry={() => void record.refetch()}
         />
       )}

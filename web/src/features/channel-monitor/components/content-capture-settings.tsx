@@ -24,40 +24,29 @@ type Values = z.infer<typeof contentCaptureSchema>
 const fields = [
   ['limit', '保留最新记录条数', 1, 1000],
   ['max_body_kb', '每项保存上限（KB）', 1, 256],
-  ['hours', '自动关闭并清空（小时）', 1, 72],
 ] as const
 
 export function ContentCaptureSettings(props: {
   config: ContentCaptureConfig
 }) {
   const queryClient = useQueryClient()
-  const [confirm, setConfirm] = useState<'start' | 'stop' | null>(null)
   const [pendingValues, setPendingValues] = useState<Values | null>(null)
   const form = useForm<Values>({
     resolver: zodResolver(contentCaptureSchema),
     defaultValues: {
-      limit: props.config.enabled ? props.config.limit : 200,
-      capture_raw: props.config.enabled && props.config.capture_raw === true,
-      max_body_kb: props.config.enabled ? props.config.max_body_kb : 64,
-      hours: props.config.enabled
-        ? Math.max(
-            1,
-            Math.min(
-              72,
-              Math.ceil((props.config.expires_at - Date.now() / 1000) / 3600)
-            )
-          )
-        : 24,
+      limit: props.config.limit || 200,
+      capture_raw: props.config.capture_raw === true,
+      max_body_kb: props.config.max_body_kb || 64,
     },
   })
   const captureRaw = useWatch({ control: form.control, name: 'capture_raw' })
   const save = useMutation({
     mutationFn: saveContentCapture,
     onSuccess: async (value, variables) => {
-      setConfirm(null)
+      setPendingValues(null)
+      await queryClient.cancelQueries({ queryKey: contentCaptureQueryKey })
       queryClient.setQueryData(contentCaptureQueryKey, value)
-      await queryClient.invalidateQueries({ queryKey: contentCaptureQueryKey })
-      if (!variables.enabled) toast.success('已关闭抓取并清空全部记录')
+      if (!variables.enabled) toast.success('已关闭抓取，现有记录仍可查看')
       else if (props.config.enabled) toast.success('抓取设置已更新')
       else toast.success('已开始抓取请求内容')
     },
@@ -68,7 +57,6 @@ export function ContentCaptureSettings(props: {
       return
     }
     setPendingValues(values)
-    setConfirm('start')
   }
   return (
     <form onSubmit={form.handleSubmit(submit)}>
@@ -79,10 +67,14 @@ export function ContentCaptureSettings(props: {
         <legend className='px-1 font-medium'>临时请求内容抓取</legend>
         <p className='text-muted-foreground text-sm'>
           {props.config.enabled
-            ? `抓取中：开始于 ${formatTimestamp(props.config.started_at)}，将于 ${formatTimestamp(props.config.expires_at)} 自动关闭并清空。`
+            ? `抓取中：开始于 ${formatTimestamp(props.config.started_at)}，请在排查结束后手动关闭。`
             : '未开启。开启后提取本轮用户输入和模型回复，只保存在 Redis 中。'}
         </p>
-        <div className='grid gap-3 sm:grid-cols-3'>
+        <p className='text-muted-foreground text-xs'>
+          关闭后保留设置和已有记录。记录按条数和 32 MiB 容量滚动保留，连续 24
+          小时无新记录后过期。
+        </p>
+        <div className='grid gap-3 sm:grid-cols-2'>
           {fields.map(([name, label, min, max]) => (
             <Field key={name}>
               <FieldLabel htmlFor={`content-capture-${name}`}>
@@ -131,40 +123,27 @@ export function ContentCaptureSettings(props: {
           {props.config.enabled && (
             <Button
               type='button'
-              variant='destructive'
-              onClick={() => setConfirm('stop')}
+              variant='outline'
+              onClick={() => save.mutate({ enabled: false })}
             >
-              停止并清空
+              关闭抓取
             </Button>
           )}
         </div>
       </fieldset>
       <ConfirmDialog
-        open={confirm === 'start'}
+        open={pendingValues !== null}
         onOpenChange={(open) => {
-          if (!open) setConfirm(null)
+          if (!open) setPendingValues(null)
         }}
         title='开始抓取请求内容'
-        desc='抓取期间，用户输入、模型回复和选择保留的原始报文会明文保存在 Redis 中，仅 Root 可以查看。请只在排查期间短时开启，并确认符合服务条款与隐私要求。'
+        desc='抓取期间，用户输入、模型回复和选择保留的原始报文会明文保存在 Redis 中，仅 Root 可以查看。抓取会持续到手动关闭，请确认符合服务条款与隐私要求。'
         confirmText='开始抓取'
         cancelBtnText='取消'
         isLoading={save.isPending}
         handleConfirm={() => {
           if (pendingValues) save.mutate({ enabled: true, ...pendingValues })
         }}
-      />
-      <ConfirmDialog
-        open={confirm === 'stop'}
-        onOpenChange={(open) => {
-          if (!open) setConfirm(null)
-        }}
-        title='停止并清空'
-        desc='停止抓取并删除 Redis 中已记录的全部请求内容，删除后无法恢复。'
-        confirmText='停止并清空'
-        cancelBtnText='取消'
-        destructive
-        isLoading={save.isPending}
-        handleConfirm={() => save.mutate({ enabled: false })}
       />
     </form>
   )

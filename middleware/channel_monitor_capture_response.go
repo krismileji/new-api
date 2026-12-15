@@ -21,10 +21,8 @@ type capturedResponseWriter struct {
 	rawEnabled bool
 	mediaType  string
 	size       int64
-	raw        captureBuffer
-	json       captureBuffer
-	visible    captureResponseText
-	sse        captureSSE
+	body       captureBuffer
+	budget     *captureBudget
 }
 
 func (w *capturedResponseWriter) Write(p []byte) (int, error) {
@@ -49,106 +47,95 @@ func (w *capturedResponseWriter) capture(p []byte) {
 		w.mediaType = captureMediaType(w.Header().Get("Content-Type"))
 	}
 	w.size += int64(len(p))
+	limit := w.limit
 	switch {
 	case w.mediaType == "text/event-stream":
-		w.sse.write(p, &w.visible, w.limit)
+		limit = captureStreamParseLimit
 	case captureJSON(w.mediaType):
-		w.json.append(p, captureResponseJSONLimit)
-	case strings.HasPrefix(w.mediaType, "text/"):
-		w.visible.text.append(p, w.limit)
-	default:
+		limit = captureResponseJSONLimit
+	case !strings.HasPrefix(w.mediaType, "text/"):
 		return
 	}
-	if w.rawEnabled {
-		w.raw.append(p, w.limit)
+	if w.budget != nil && !w.budget.reserve(min(len(p), limit-w.body.Len())) {
+		return
 	}
+	w.body.append(p, limit)
 }
 
-func (w *capturedResponseWriter) recordResponse(record *service.ContentCaptureRecord) {
-	record.IsStream = captureMediaType(w.Header().Get("Content-Type")) == "text/event-stream"
+// Called only after the writer is detached. No Gin or HTTP state is read here.
+func (w *capturedResponseWriter) recordResponse(record *service.ContentCaptureRecord) bool {
+	record.IsStream = w.mediaType == "text/event-stream"
 	record.ResponseSize = w.size
-	record.ResponseBody, record.ResponseTruncated = w.raw.text(), w.raw.truncated
+	if w.rawEnabled {
+		record.ResponseBody = strings.ToValidUTF8(string(w.body.Bytes()[:min(w.body.Len(), w.limit)]), "")
+		record.ResponseTruncated = w.size > int64(w.limit) && w.body.Len() > 0
+	}
+	var visible captureResponseText
 	if record.IsStream {
-		w.sse.flush(&w.visible, w.limit)
-	} else if w.json.truncated {
-		record.ResponseText = "（JSON 响应超过解析上限）"
-		record.ResponseTextTruncated = true
-		return
-	} else if w.json.Len() > 0 {
-		var response captureResponse
-		if common.Unmarshal(w.json.Bytes(), &response) == nil {
-			if w.Status() >= http.StatusBadRequest && response.Error.Message == "" {
-				response.Error.Message = response.Message
-			}
-			w.visible.appendResponse(response, w.limit)
+		var stream captureSSE
+		stream.parse(w.body.Bytes(), &visible, w.limit, w.body.truncated)
+		record.ResponseTextTruncated = stream.skipped || w.body.truncated
+	} else if captureJSON(w.mediaType) {
+		if w.body.truncated {
+			record.ResponseText = "（JSON 响应超过解析上限）"
+			record.ResponseTextTruncated = true
+			return false
 		}
+		var response captureResponse
+		if common.UnmarshalNoCopy(w.body.Bytes(), &response) == nil {
+			if record.StatusCode >= http.StatusBadRequest && response.Error.Message == "" {
+				_ = common.Unmarshal(response.Message, &response.Error.Message)
+			}
+			visible.appendResponse(response, w.limit)
+		}
+	} else {
+		visible.text = w.body
 	}
 
-	if w.visible.text.Len() == 0 && w.visible.err.Len() == 0 {
-		if w.visible.tools.Len() > 0 {
-			w.visible.text = w.visible.tools
-		} else if w.Status() >= http.StatusBadRequest {
-			w.visible.err.appendString("请求失败", w.limit)
+	hasText := len(bytes.TrimSpace(visible.text.Bytes())) > 0 && visible.err.Len() == 0
+	if visible.text.Len() == 0 && visible.err.Len() == 0 {
+		if visible.tools.Len() > 0 {
+			visible.text = visible.tools
+		} else if record.StatusCode >= http.StatusBadRequest {
+			visible.err.appendString("请求失败", w.limit)
 		}
 	}
-	record.ResponseText, record.ResponseTextTruncated = w.visible.result(w.limit)
-	record.ResponseTextTruncated = record.ResponseTextTruncated || w.sse.skipped
+	text, truncated := visible.result(w.limit)
+	record.ResponseText, record.ResponseTextTruncated = text, record.ResponseTextTruncated || truncated
 	if record.ResponseText == "" {
 		record.ResponseText = "（无可提取的模型回复）"
 	}
+	return hasText && record.StatusCode >= 200 && record.StatusCode < 300 && !record.ResponseTextTruncated
 }
 
 type captureSSE struct {
-	line        captureBuffer
-	data        captureBuffer
-	skipped     bool
-	stopped     bool
-	parsedBytes int
+	data    captureBuffer
+	skipped bool
 }
 
-func (s *captureSSE) write(p []byte, output *captureResponseText, limit int) {
-	for len(p) > 0 {
-		if s.stopped || output.text.Len() >= limit || s.parsedBytes >= captureStreamParseLimit {
-			s.skipped, s.stopped = true, true
-			s.line, s.data = captureBuffer{}, captureBuffer{}
-			return
-		}
-		remaining := captureStreamParseLimit - s.parsedBytes
-		if len(p) > remaining {
-			p = p[:remaining]
-			s.skipped = true
-		}
+// The worker owns the whole snapshot, so lines can share its backing bytes.
+func (s *captureSSE) parse(p []byte, output *captureResponseText, limit int, truncated bool) {
+	for len(p) > 0 && !output.text.truncated {
 		line, rest, complete := bytes.Cut(p, []byte("\n"))
-		s.parsedBytes += len(line)
-		if complete {
-			s.parsedBytes++
-		}
-		s.line.append(line, captureResponseJSONLimit)
-		if !complete {
+		if !complete && truncated {
 			return
 		}
-		s.finishLine(output, limit)
 		p = rest
-	}
-}
-
-func (s *captureSSE) finishLine(output *captureResponseText, limit int) {
-	line := bytes.TrimSuffix(s.line.Bytes(), []byte("\r"))
-	switch {
-	case s.line.truncated:
-		s.data.truncated = true
-	case len(line) == 0:
-		s.finishEvent(output, limit)
-	default:
+		line = bytes.TrimSuffix(line, []byte("\r"))
+		if len(line) == 0 {
+			s.finishEvent(output, limit)
+			continue
+		}
 		if data, ok := bytes.CutPrefix(line, []byte("data:")); ok {
-			data = bytes.TrimPrefix(data, []byte(" "))
 			if s.data.Len() > 0 {
 				s.data.append([]byte("\n"), captureResponseJSONLimit)
 			}
-			s.data.append(data, captureResponseJSONLimit)
+			s.data.append(bytes.TrimPrefix(data, []byte(" ")), captureResponseJSONLimit)
 		}
 	}
-	s.line.resetEventBuffer()
+	if !truncated {
+		s.finishEvent(output, limit)
+	}
 }
 
 func (s *captureSSE) finishEvent(output *captureResponseText, limit int) {
@@ -156,8 +143,13 @@ func (s *captureSSE) finishEvent(output *captureResponseText, limit int) {
 		s.skipped = true
 	} else if s.data.Len() > 0 && !bytes.Equal(bytes.TrimSpace(s.data.Bytes()), []byte("[DONE]")) {
 		var event captureResponse
-		if common.Unmarshal(s.data.Bytes(), &event) == nil {
+		if common.UnmarshalNoCopy(s.data.Bytes(), &event) == nil {
+			if event.Type == "response.incomplete" || event.Type == "response.failed" {
+				s.skipped = true
+			}
 			output.appendEvent(event, limit)
+		} else {
+			s.skipped = true
 		}
 	}
 	s.data.resetEventBuffer()
@@ -173,21 +165,12 @@ func (b *captureBuffer) resetEventBuffer() {
 	b.truncated = false
 }
 
-func (s *captureSSE) flush(output *captureResponseText, limit int) {
-	if s.stopped || (s.skipped && s.parsedBytes >= captureStreamParseLimit) {
-		return
-	}
-	if s.line.Len() > 0 {
-		s.finishLine(output, limit)
-	}
-	s.finishEvent(output, limit)
-}
-
 type captureResponse struct {
 	Type         string              `json:"type"`
-	Text         string              `json:"text"`
+	Text         common.RawMessage   `json:"text"`
+	Status       string              `json:"status"`
 	Refusal      string              `json:"refusal"`
-	Message      string              `json:"message"`
+	Message      common.RawMessage   `json:"message"`
 	Error        captureError        `json:"error"`
 	Content      []capturePart       `json:"content"`
 	ContentBlock capturePart         `json:"content_block"`
@@ -257,7 +240,16 @@ func (out *captureResponseText) appendResponse(response captureResponse, limit i
 		out.err.appendString(response.Error.Message, limit)
 		return
 	}
-	out.text.appendString(response.Text, limit)
+	if response.Status == "incomplete" || response.Status == "failed" {
+		out.text.truncated = true
+	}
+	// Responses also uses "text" for an output format object.
+	if common.GetJsonType(response.Text) == "string" {
+		var text string
+		if common.Unmarshal(response.Text, &text) == nil {
+			out.text.appendString(text, limit)
+		}
+	}
 	out.appendParts(response.Content, limit)
 	for _, choice := range response.Choices {
 		if choice.Index == 0 {
@@ -295,7 +287,10 @@ func (out *captureResponseText) appendEvent(event captureResponse, limit int) {
 	case "response.output_text.done", "response.refusal.done":
 		// Done events repeat the completed value after its delta events. Keep
 		// the snapshot when it was not already emitted as the end of the text.
-		text := event.Text
+		var text string
+		if len(event.Text) > 0 {
+			_ = common.Unmarshal(event.Text, &text)
+		}
 		if text == "" {
 			text = event.Refusal
 		}
@@ -324,7 +319,7 @@ func (out *captureResponseText) appendEvent(event captureResponse, limit int) {
 	case "error":
 		message := event.Error.Message
 		if message == "" {
-			message = event.Message
+			_ = common.Unmarshal(event.Message, &message)
 		}
 		out.err.appendString(message, limit)
 	default:

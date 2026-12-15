@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -24,6 +25,8 @@ const (
 	contextCheckSamplesKey     = "channelMonitor:contextUsage:v1:samples"
 	contextCheckCandidateKey   = "channel_monitor_context_check"
 	contextCheckMaxBody        = 2 << 20
+	contextCheckMaxStream      = 4 << 20
+	contextCheckMaxFrames      = 16384
 	contextCheckCapacity       = 8
 	contextCheckRetentionLimit = 30000
 	contextCheckIOTimeout      = 2 * time.Second
@@ -67,11 +70,14 @@ type contextCheckSample struct {
 }
 
 type contextCheckCandidate struct {
-	sample      contextCheckSample
-	config      *contextCheckConfigSnapshot
-	body        []byte
-	upload      *contextCheckUpload
-	attribution string
+	sample     contextCheckSample
+	config     *contextCheckConfigSnapshot
+	body       []byte
+	upload     *contextCheckUpload
+	response   []byte
+	usagePath  string
+	frames     []string
+	frameBytes int
 
 	output contextCheckOutputCapture
 }
@@ -171,8 +177,12 @@ func SaveChannelContextCheckConfig(ctx context.Context, config ChannelContextChe
 		pipe.Expire(ctx, contextCheckSamplesKey, time.Duration(config.RetentionDays)*24*time.Hour)
 		return nil
 	})
-	if err == nil && !config.Enabled {
-		contextChecks.config.Store(nil)
+	if err == nil {
+		if config.Enabled {
+			contextChecks.config.Store(&contextCheckConfigSnapshot{ChannelContextCheckConfig: config, raw: string(raw)})
+		} else {
+			contextChecks.config.Store(nil)
+		}
 	}
 	return err
 }
@@ -191,6 +201,7 @@ func BeginChannelContextCheck(c *gin.Context, info *relaycommon.RelayInfo, req *
 	}
 	now := time.Now()
 	if !contextChecks.localMu.TryLock() {
+		contextChecks.dropped.Add(1)
 		return
 	}
 	previous := contextChecks.local[info.ChannelId]
@@ -292,18 +303,17 @@ func RecordChannelContextCheck(c *gin.Context, protocol, model, responseID strin
 	if model != "" {
 		sample.Model = model
 	}
-	sample.Model = strings.ToValidUTF8(sample.Model[:min(len(sample.Model), 256)], "")
-	sample.ResponseID = strings.ToValidUTF8(responseID[:min(len(responseID), 256)], "")
+	sample.Model = strings.Clone(strings.ToValidUTF8(sample.Model[:min(len(sample.Model), 256)], ""))
+	sample.ResponseID = strings.Clone(strings.ToValidUTF8(responseID[:min(len(responseID), 256)], ""))
 	sample.Protocol, sample.Reported, sample.At = protocol, reported, time.Now().Unix()
-	if len(response) > 0 {
-		candidate.output.observeResponse(protocol, response, usagePath)
+	if len(response) > 0 && len(response) <= contextCheckMaxBody {
+		candidate.response = bytes.Clone(response)
+		candidate.usagePath = usagePath
 	}
 	if reported <= 0 || reported > 1<<31-1 {
 		sample.Reason = "usage_unavailable"
 		sample.Reported = 0
 		candidate.body = nil
-	} else if protocol == "responses" {
-		candidate.attribution = snapshotContextCheckAttribution(response, usagePath)
 	}
 	select {
 	case contextChecks.jobs <- candidate:
@@ -313,14 +323,21 @@ func RecordChannelContextCheck(c *gin.Context, protocol, model, responseID strin
 	}
 }
 
-// AppendChannelContextCheckStreamResponse captures output text and usage for admitted samples.
-func AppendChannelContextCheckStreamResponse(c *gin.Context, protocol, data string) {
+// Snapshot only bounded frame data. Decode it after the global sampling claim
+// succeeds, never in the stream callback. A partial stream cannot be estimated.
+func AppendChannelContextCheckStreamResponse(c *gin.Context, _ string, data string) {
 	value, _ := c.Get(contextCheckCandidateKey)
 	candidate, ok := value.(*contextCheckCandidate)
-	if !ok || data == "" {
+	if !ok || data == "" || candidate.output.text.truncated {
 		return
 	}
-	candidate.output.observeStream(protocol, data)
+	if len(data) > contextCheckMaxStream-candidate.frameBytes || len(candidate.frames) >= contextCheckMaxFrames {
+		candidate.frames = nil
+		candidate.output.text.truncate()
+		return
+	}
+	candidate.frames = append(candidate.frames, strings.Clone(data))
+	candidate.frameBytes += len(data)
 }
 
 var claimContextCheck = redis.NewScript(`
@@ -426,8 +443,18 @@ func processContextCheck(ctx context.Context, candidate *contextCheckCandidate) 
 	if claimed != 1 {
 		return
 	}
-	if candidate.attribution != "" {
-		if reference, ok := contextCheckAttribution(candidate.attribution, sample.Reported); ok {
+	if len(candidate.response) > 0 {
+		candidate.output.observeResponse(sample.Protocol, candidate.response, candidate.usagePath)
+	}
+	for _, frame := range candidate.frames {
+		candidate.output.observeStream(sample.Protocol, frame)
+	}
+	var attribution string
+	if sample.Protocol == "responses" && sample.Reason == "" {
+		attribution = snapshotContextCheckAttribution(candidate.response, candidate.usagePath)
+	}
+	if attribution != "" {
+		if reference, ok := contextCheckAttribution(attribution, sample.Reported); ok {
 			sample.Method = "attribution"
 			sample.Reference = reference
 		} else {

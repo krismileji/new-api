@@ -39,7 +39,7 @@ func TestMonitorRuntimeDoesNotWaitForRedisOnRequestPath(t *testing.T) {
 		common.RedisEnabled, common.RDBMonitorRead, common.RDBMonitorWrite = oldEnabled, oldRead, oldWrite
 		require.NoError(t, client.Close())
 	})
-	config, err := EnableContentCapture(t.Context(), 10, 4, 1, false)
+	config, err := EnableContentCapture(t.Context(), 10, 4, false)
 	require.NoError(t, err)
 	require.Equal(t, config, CachedContentCaptureConfig())
 	hook := &monitorBlockingHook{command: "hgetall", entered: make(chan struct{}), proceed: make(chan struct{})}

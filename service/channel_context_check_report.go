@@ -44,6 +44,23 @@ type ChannelContextCheckFilter struct {
 	ChannelID int
 	Model     string
 	Protocol  string
+	Result    string
+}
+
+func (sample *contextCheckSample) matchesResult(result string) bool {
+	outputAnomaly := sample.Output != nil && sample.Output.Anomaly
+	switch result {
+	case "all":
+		return true
+	case "attribution", "estimate":
+		return sample.Anomaly && sample.Method == result
+	case "output":
+		return outputAnomaly
+	case "inconclusive":
+		return sample.Method == "" || (sample.Output != nil && sample.Output.Reference == nil)
+	default:
+		return sample.Anomaly || outputAnomaly
+	}
 }
 
 func GetChannelContextCheckReport(ctx context.Context, filter ChannelContextCheckFilter) (ChannelContextCheckReport, error) {
@@ -72,11 +89,10 @@ func GetChannelContextCheckReport(ctx context.Context, filter ChannelContextChec
 		if filter.ChannelID != 0 && (sample.ChannelID != filter.ChannelID || sample.Model != filter.Model || sample.Protocol != filter.Protocol) {
 			continue
 		}
-		if (filter.ChannelID != 0 || sample.Anomaly || sample.Method == "" ||
-			(sample.Output != nil && (sample.Output.Anomaly || sample.Output.Reason != ""))) && len(report.Recent) < 100 {
+		if len(report.Recent) < 100 && sample.matchesResult(filter.Result) {
 			report.Recent = append(report.Recent, sample)
 		}
-		if filter.ChannelID != 0 && len(report.Recent) == 100 {
+		if len(report.Recent) == 100 && (filter.ChannelID != 0 || sample.At < since) {
 			break
 		}
 		if filter.ChannelID != 0 || sample.At < since {

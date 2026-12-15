@@ -22,7 +22,8 @@ const (
 
 	ContentCaptureMaxLimit       = 1000
 	ContentCaptureMaxBodyKB      = 256
-	ContentCaptureMaxHours       = 72
+	contentCaptureMaxBytes       = 32 << 20
+	contentCaptureIdleTTL        = 24 * time.Hour
 	contentCapturePreviewBytes   = 300
 	contentCaptureConfigCacheTTL = 2 * time.Second
 )
@@ -46,7 +47,7 @@ type ContentCaptureConfig struct {
 	MaxBodyKB  int    `json:"max_body_kb"`
 	CaptureRaw bool   `json:"capture_raw"`
 	StartedAt  int64  `json:"started_at"`
-	ExpiresAt  int64  `json:"expires_at"`
+	ExpiresAt  int64  `json:"-"` // Only pre-upgrade sessions have a deadline.
 }
 
 type ContentCaptureSummary struct {
@@ -70,6 +71,7 @@ type ContentCaptureSummary struct {
 	ResponseTruncated bool   `json:"response_truncated"`
 	RequestPreview    string `json:"request_preview"`
 	ContentExtracted  bool   `json:"content_extracted,omitempty"`
+	HasDialogue       bool   `json:"has_dialogue"`
 }
 
 type ContentCaptureRecord struct {
@@ -105,7 +107,7 @@ func CachedContentCaptureConfig() ContentCaptureConfig {
 	contentCaptureCache.Lock()
 	defer contentCaptureCache.Unlock()
 	config := contentCaptureCache.config
-	if time.Since(contentCaptureCache.refreshed) >= contentCaptureConfigCacheTTL || config.ExpiresAt <= time.Now().Unix() {
+	if time.Since(contentCaptureCache.refreshed) >= contentCaptureConfigCacheTTL || (config.ExpiresAt != 0 && config.ExpiresAt <= time.Now().Unix()) {
 		return ContentCaptureConfig{}
 	}
 	return config
@@ -150,60 +152,78 @@ func GetContentCaptureConfig(ctx context.Context) (ContentCaptureConfig, error) 
 	if err != nil {
 		return ContentCaptureConfig{}, err
 	}
-	if values["session"] == "" {
+	if len(values) == 0 {
 		return ContentCaptureConfig{}, nil
 	}
-	config := ContentCaptureConfig{Enabled: true, Session: values["session"]}
+	config := ContentCaptureConfig{Enabled: values["session"] != "", Session: values["session"]}
 	config.Limit, _ = strconv.Atoi(values["limit"])
 	config.MaxBodyKB, _ = strconv.Atoi(values["max_body_kb"])
 	config.CaptureRaw = values["capture_raw"] == "1"
 	config.StartedAt, _ = strconv.ParseInt(values["started_at"], 10, 64)
 	config.ExpiresAt, _ = strconv.ParseInt(values["expires_at"], 10, 64)
+	if config.Limit < 1 || config.Limit > ContentCaptureMaxLimit || config.MaxBodyKB < 1 || config.MaxBodyKB > ContentCaptureMaxBodyKB {
+		return ContentCaptureConfig{}, errors.New("抓取配置无效")
+	}
 	return config, nil
 }
 
-// KEYS: config, ids, summaries, bodies. ARGV: new session, limit, body KB,
-// started at, expires at, ttl seconds, capture raw. An active session keeps its records.
-var contentCaptureEnableScript = redis.NewScript(`
-local session = redis.call('HGET', KEYS[1], 'session')
-if not session then
-  redis.call('DEL', KEYS[2], KEYS[3], KEYS[4])
-  session = ARGV[1]
-  redis.call('HSET', KEYS[1], 'session', session, 'started_at', ARGV[4])
+// KEYS: config, ids, summaries, bodies. Keep the byte counter with the
+// bodies so it expires with them. Rebuild it once for pre-upgrade records.
+const contentCaptureRetention = `
+local function trim(limit, budget, added)
+  local size = tonumber(redis.call('HGET', KEYS[4], ':bytes'))
+  if size then
+    size = size + added
+  else
+    size = 0
+    for _, id in ipairs(redis.call('LRANGE', KEYS[2], 0, -1)) do
+      size = size + redis.call('HSTRLEN', KEYS[4], id)
+    end
+  end
+  while redis.call('LLEN', KEYS[2]) > limit or size > budget do
+    local id = redis.call('RPOP', KEYS[2])
+    if not id then break end
+    size = size - redis.call('HSTRLEN', KEYS[4], id)
+    redis.call('HDEL', KEYS[3], id)
+    redis.call('HDEL', KEYS[4], id)
+  end
+  if redis.call('EXISTS', KEYS[4]) == 1 then
+    redis.call('HSET', KEYS[4], ':bytes', size)
+  end
 end
-redis.call('HSET', KEYS[1], 'limit', ARGV[2], 'max_body_kb', ARGV[3], 'expires_at', ARGV[5], 'capture_raw', ARGV[7])
-local limit = tonumber(ARGV[2])
-while redis.call('LLEN', KEYS[2]) > limit do
-  local id = redis.call('RPOP', KEYS[2])
-  redis.call('HDEL', KEYS[3], id)
-  redis.call('HDEL', KEYS[4], id)
+`
+
+var contentCaptureEnableScript = redis.NewScript(contentCaptureRetention + `
+if not redis.call('HGET', KEYS[1], 'session') then
+  redis.call('HSET', KEYS[1], 'started_at', ARGV[4])
 end
-for i = 1, 4 do
-  redis.call('EXPIRE', KEYS[i], ARGV[6])
-end
-return session
+redis.call('HSET', KEYS[1], 'session', ARGV[1], 'limit', ARGV[2], 'max_body_kb', ARGV[3], 'capture_raw', ARGV[5])
+redis.call('HDEL', KEYS[1], 'expires_at')
+redis.call('PERSIST', KEYS[1])
+trim(tonumber(ARGV[2]), tonumber(ARGV[6]), 0)
+return 1
 `)
 
-// KEYS: config, ids, summaries, bodies. ARGV: session, id, summary, body.
-// Writes from a closed or replaced session are dropped.
-var contentCapturePushScript = redis.NewScript(`
-if redis.call('HGET', KEYS[1], 'session') ~= ARGV[1] then
+var contentCaptureDisableScript = redis.NewScript(`
+redis.call('HDEL', KEYS[1], 'session', 'started_at', 'expires_at')
+redis.call('PERSIST', KEYS[1])
+return 1
+`)
+
+// Reject queued work after a settings change and duplicate writes after retries.
+var contentCapturePushScript = redis.NewScript(contentCaptureRetention + `
+if redis.call('HGET', KEYS[1], 'session') ~= ARGV[1] or redis.call('HEXISTS', KEYS[4], ARGV[2]) == 1 then
   return 0
 end
 local limit = tonumber(redis.call('HGET', KEYS[1], 'limit'))
 redis.call('LPUSH', KEYS[2], ARGV[2])
 redis.call('HSET', KEYS[3], ARGV[2], ARGV[3])
 redis.call('HSET', KEYS[4], ARGV[2], ARGV[4])
-while redis.call('LLEN', KEYS[2]) > limit do
-  local id = redis.call('RPOP', KEYS[2])
-  redis.call('HDEL', KEYS[3], id)
-  redis.call('HDEL', KEYS[4], id)
-end
+trim(limit, tonumber(ARGV[5]), string.len(ARGV[4]))
 local ttl = redis.call('PTTL', KEYS[1])
-if ttl > 0 then
-  for i = 2, 4 do
-    redis.call('PEXPIRE', KEYS[i], ttl)
-  end
+if ttl < 0 then ttl = tonumber(ARGV[6]) end
+for i = 2, 4 do
+  redis.call('PEXPIRE', KEYS[i], ttl)
 end
 return 1
 `)
@@ -212,22 +232,23 @@ func contentCaptureKeys() []string {
 	return []string{contentCaptureConfigKey, contentCaptureIdsKey, contentCaptureSummariesKey, contentCaptureBodiesKey}
 }
 
-// EnableContentCapture starts a session, or updates the limits of the active
-// one. The whole capture expires after hours even if nobody turns it off.
-func EnableContentCapture(ctx context.Context, limit, maxBodyKB, hours int, captureRaw bool) (ContentCaptureConfig, error) {
+// Each save invalidates in-flight writes, including previously opted-in raw bodies.
+func EnableContentCapture(ctx context.Context, limit, maxBodyKB int, captureRaw bool) (ContentCaptureConfig, error) {
 	contentCaptureManagement.Lock()
 	defer contentCaptureManagement.Unlock()
-	if !common.RedisEnabled {
+	client := common.RedisMonitorWriteClient()
+	if !common.RedisEnabled || client == nil {
 		return ContentCaptureConfig{}, ErrContentCaptureRedisRequired
 	}
-	now := time.Now()
-	ttl := time.Duration(hours) * time.Hour
+	if limit < 1 || limit > ContentCaptureMaxLimit || maxBodyKB < 1 || maxBodyKB > ContentCaptureMaxBodyKB {
+		return ContentCaptureConfig{}, errors.New("记录条数须为 1–1000，每项保存上限须为 1–256KB")
+	}
 	raw := "0"
 	if captureRaw {
 		raw = "1"
 	}
-	_, err := contentCaptureEnableScript.Run(ctx, common.RedisMonitorWriteClient(), contentCaptureKeys(),
-		common.GetUUID(), limit, maxBodyKB, now.Unix(), now.Add(ttl).Unix(), int64(ttl.Seconds()), raw).Result()
+	_, err := contentCaptureEnableScript.Run(ctx, client, contentCaptureKeys(),
+		common.GetUUID(), limit, maxBodyKB, time.Now().Unix(), raw, contentCaptureMaxBytes).Result()
 	if err != nil {
 		return ContentCaptureConfig{}, err
 	}
@@ -240,14 +261,15 @@ func EnableContentCapture(ctx context.Context, limit, maxBodyKB, hours int, capt
 	return config, err
 }
 
-// DisableContentCapture removes the session and every captured record.
+// DisableContentCapture stops new writes without changing the retention window.
 func DisableContentCapture(ctx context.Context) error {
 	contentCaptureManagement.Lock()
 	defer contentCaptureManagement.Unlock()
-	if !common.RedisEnabled {
+	client := common.RedisMonitorWriteClient()
+	if !common.RedisEnabled || client == nil {
 		return ErrContentCaptureRedisRequired
 	}
-	err := common.RedisMonitorWriteClient().Del(ctx, contentCaptureKeys()...).Err()
+	err := contentCaptureDisableScript.Run(ctx, client, []string{contentCaptureConfigKey}).Err()
 	contentCaptureCache.Lock()
 	contentCaptureCache.revision++
 	contentCaptureCache.config = ContentCaptureConfig{}
@@ -257,6 +279,10 @@ func DisableContentCapture(ctx context.Context) error {
 }
 
 func SaveContentCaptureRecord(ctx context.Context, session string, record ContentCaptureRecord) error {
+	client := common.RedisMonitorWriteClient()
+	if !common.RedisEnabled || client == nil {
+		return ErrContentCaptureRedisRequired
+	}
 	preview := record.RequestBody
 	if record.ContentExtracted {
 		preview = record.RequestText
@@ -273,8 +299,8 @@ func SaveContentCaptureRecord(ctx context.Context, session string, record Conten
 	if err != nil {
 		return err
 	}
-	return contentCapturePushScript.Run(ctx, common.RedisMonitorWriteClient(), contentCaptureKeys(),
-		session, record.Id, summary, body).Err()
+	return contentCapturePushScript.Run(ctx, client, contentCaptureKeys(),
+		session, record.Id, summary, body, contentCaptureMaxBytes, contentCaptureIdleTTL.Milliseconds()).Err()
 }
 
 // ListContentCaptureSummaries returns summaries newest first.
@@ -305,7 +331,7 @@ func ListContentCaptureSummaries(ctx context.Context) ([]ContentCaptureSummary, 
 	return summaries, nil
 }
 
-// GetContentCaptureRecord returns nil when the record was trimmed or cleared.
+// GetContentCaptureRecord returns nil when the record was trimmed or expired.
 func GetContentCaptureRecord(ctx context.Context, id string) (*ContentCaptureRecord, error) {
 	if !common.RedisEnabled {
 		return nil, ErrContentCaptureRedisRequired

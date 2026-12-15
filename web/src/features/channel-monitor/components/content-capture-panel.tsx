@@ -80,6 +80,7 @@ function matchesSearch(item: ContentCaptureSummary, search: string): boolean {
 }
 
 export function ContentCapturePanel() {
+  const [dialogueOnly, setDialogueOnly] = useState(true)
   const [search, setSearch] = useState('')
   const [channelFilter, setChannelFilter] = useState(ALL_FILTER_VALUE)
   const [userFilter, setUserFilter] = useState(ALL_FILTER_VALUE)
@@ -88,11 +89,17 @@ export function ContentCapturePanel() {
   const [selected, setSelected] = useState<string | null>(null)
   const capture = useQuery({
     queryKey: contentCaptureQueryKey,
+    gcTime: 0,
     queryFn: ({ signal }) => getContentCapture(signal),
     refetchInterval: (query) =>
       query.state.data?.config.enabled && !selected ? 5000 : false,
   })
-  const items = useMemo(() => capture.data?.items ?? [], [capture.data])
+  const items = useMemo(() => {
+    const records = capture.data?.items ?? []
+    return dialogueOnly
+      ? records.filter((record) => record.has_dialogue)
+      : records
+  }, [capture.data, dialogueOnly])
   const keyword = search.trim().toLowerCase()
   const channels = useMemo(() => {
     const counts = new Map<number, number>()
@@ -107,14 +114,15 @@ export function ContentCapturePanel() {
         label: id > 0 ? `渠道 #${id}` : '未识别渠道',
       }))
   }, [items])
+  const users = useMemo(() => summarizeUsers(items), [items])
   const userOptions = useMemo(
     () =>
-      summarizeUsers(items).map((user) => ({
+      users.map((user) => ({
         id: user.user_id,
         count: user.count,
         label: `${user.username || '未命名用户'}（#${user.user_id}）`,
       })),
-    [items]
+    [users]
   )
   const models = useMemo(() => {
     const counts = new Map<string, number>()
@@ -164,7 +172,6 @@ export function ContentCapturePanel() {
       ),
     [items, keyword, channelFilter, userFilter, modelFilter, tokenFilter]
   )
-  const users = useMemo(() => summarizeUsers(items), [items])
   const overview = useMemo(
     () => ({
       records: items.length,
@@ -272,12 +279,43 @@ export function ContentCapturePanel() {
       />
     )
   }
+  const total = capture.data.items.length
+  let emptyDescription = capture.data.config.enabled
+    ? '新的中继请求完成后会出现在这里。'
+    : '开启抓取后开始记录。'
+  if (total > 0) {
+    emptyDescription =
+      dialogueOnly && !items.length
+        ? '当前没有完整对话，可切换到“全部记录”查看其他请求。'
+        : '请调整筛选条件。'
+  }
   return (
     <div className='space-y-4'>
       <ContentCaptureSettings
-        key={`${capture.data.config.enabled}-${capture.data.config.started_at}`}
+        key={JSON.stringify(capture.data.config)}
         config={capture.data.config}
       />
+      <div className='flex flex-wrap items-center gap-2'>
+        <NativeSelect
+          aria-label='抓取内容'
+          value={dialogueOnly ? 'dialogue' : 'all'}
+          onChange={(event) => {
+            setDialogueOnly(event.target.value === 'dialogue')
+            setChannelFilter(ALL_FILTER_VALUE)
+            setUserFilter(ALL_FILTER_VALUE)
+            setModelFilter(ALL_FILTER_VALUE)
+            setTokenFilter(ALL_FILTER_VALUE)
+            table.setPageIndex(0)
+          }}
+        >
+          <NativeSelectOption value='dialogue'>仅完整对话</NativeSelectOption>
+          <NativeSelectOption value='all'>全部记录</NativeSelectOption>
+        </NativeSelect>
+        <span className='text-muted-foreground text-xs'>
+          {formatNumber(items.length)} / {formatNumber(total)} 条
+          {dialogueOnly && ' · 仅显示已提取输入和回复、文本未截断的成功请求'}
+        </span>
+      </div>
       <dl
         aria-label='抓取数据概览'
         className='grid grid-cols-2 gap-2 sm:grid-cols-3'
@@ -300,10 +338,12 @@ export function ContentCapturePanel() {
           </div>
         ))}
       </dl>
-      <p className='text-muted-foreground text-xs'>当前进程启动以来累计，服务重启后清零，其他实例的跳过数量不包含在内。该计数只影响抓取完整性，不影响用户请求。</p>
+      <p className='text-muted-foreground text-xs'>
+        当前进程启动以来累计，服务重启后清零，其他实例的跳过数量不包含在内。该计数只影响抓取完整性，不影响用户请求。
+      </p>
       {users.length > 0 && (
         <section className='space-y-2'>
-          <h3 className='font-medium'>按用户汇总（当前已记录）</h3>
+          <h3 className='font-medium'>按用户汇总</h3>
           <div className='flex flex-wrap gap-2'>
             {users.slice(0, 20).map((user) => (
               <Button
@@ -438,12 +478,8 @@ export function ContentCapturePanel() {
         isLoading={false}
         tableContainerClassName='overflow-x-auto'
         tableClassName='min-w-[64rem]'
-        emptyTitle='暂无抓取记录'
-        emptyDescription={
-          capture.data.config.enabled
-            ? '新的中继请求完成后会出现在这里。'
-            : '开启抓取后开始记录。'
-        }
+        emptyTitle={total ? '暂无匹配记录' : '暂无抓取记录'}
+        emptyDescription={emptyDescription}
       />
       <DataTablePagination table={table} compact />
       {selected && (

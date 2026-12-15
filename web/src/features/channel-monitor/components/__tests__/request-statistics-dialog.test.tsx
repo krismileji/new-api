@@ -250,6 +250,12 @@ function mockContextCheck() {
         max_output_difference: 1500,
       },
       { ...estimatedRow, channel_id: 77, model: '', estimate_anomalies: 0 },
+      {
+        ...estimatedRow,
+        channel_id: 79,
+        estimate_anomalies: 0,
+        inconclusive: 1,
+      },
     ],
     recent: [{ ...olderSample, channel_id: 88 }],
     instance_dropped: 0,
@@ -275,6 +281,14 @@ describe('用户请求统计弹窗', () => {
     const selected = await screen.findByRole('button', { name: /主线路.*#12/ })
     expect(selected).toHaveAttribute('aria-current', 'true')
     expect(screen.getByRole('button', { name: /主线路.*#31/ })).toBeVisible()
+    const filter = screen.getByRole('combobox', { name: '检测结果' })
+    expect(filter).toHaveValue('anomaly')
+    expect(
+      screen.queryByRole('button', { name: /#77|#79/ })
+    ).not.toBeInTheDocument()
+    await user.selectOptions(filter, 'inconclusive')
+    expect(screen.getByRole('button', { name: /#79/ })).toBeVisible()
+    await user.selectOptions(filter, 'all')
     expect(
       screen.getByRole('button', { name: /渠道名称不可用.*#77/ })
     ).toBeVisible()
@@ -345,10 +359,10 @@ describe('用户请求统计弹窗', () => {
     expect(getContextCheckMock).toHaveBeenCalledTimes(1)
     await user.click(model)
     expect(model).toHaveAttribute('aria-expanded', 'true')
-    expect(getContextCheckMock).toHaveBeenLastCalledWith(
-      expect.anything(),
-      responses
-    )
+    expect(getContextCheckMock).toHaveBeenLastCalledWith(expect.anything(), {
+      ...responses,
+      result: 'anomaly',
+    })
     const sample = await screen.findByRole('button', { name: /^查看样本/ })
     expect(sample).toBeVisible()
     await user.click(sample)
@@ -378,10 +392,10 @@ describe('用户请求统计弹窗', () => {
     )
     expect(screen.getAllByRole('button', { name: /^查看样本/ })).toHaveLength(2)
     await user.click(screen.getByRole('button', { name: 'Chat Completions' }))
-    expect(getContextCheckMock).toHaveBeenLastCalledWith(
-      expect.anything(),
-      chat
-    )
+    expect(getContextCheckMock).toHaveBeenLastCalledWith(expect.anything(), {
+      ...chat,
+      result: 'anomaly',
+    })
     expect(await screen.findByText('所选时间内暂无样本')).toBeVisible()
   })
 

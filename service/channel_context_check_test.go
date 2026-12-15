@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -38,7 +39,6 @@ func TestChannelContextCheckSamples(t *testing.T) {
 	require.NoError(t, SaveChannelContextCheckConfig(ctx, config))
 	active, err := GetChannelContextCheckConfig(ctx)
 	require.NoError(t, err)
-	contextChecks.config.Store(&active)
 
 	const body = `{"model":"gpt-6.2-sol","input":"a synthetic request"}`
 	const chatBody = `{"model":"gpt-6.2-sol","messages":[{"role":"user","content":"a synthetic request"}]}`
@@ -115,13 +115,54 @@ func TestChannelContextCheckSamples(t *testing.T) {
 	require.NoError(t, err)
 	assert.Greater(t, retained.SummarySince, stale.At)
 	assert.LessOrEqual(t, retained.SummarySince, report.Recent[0].At)
-	assert.Contains(t, retained.Recent, stale)
+	assert.NotContains(t, retained.Recent, stale, "inconclusive samples must not displace anomalies")
 	assert.Len(t, retained.Rows, 2)
 	config.RetentionDays = 1
 	require.NoError(t, SaveChannelContextCheckConfig(ctx, config))
 	cardinality, err := client.ZCard(ctx, contextCheckSamplesKey).Result()
 	require.NoError(t, err)
 	assert.EqualValues(t, 3, cardinality)
+}
+
+func TestChannelContextCheckFiltersBeforeSampleLimit(t *testing.T) {
+	server := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	enabled, savedRead := common.RedisEnabled, common.RDBMonitorRead
+	common.RedisEnabled, common.RDBMonitorRead = true, client
+	t.Cleanup(func() {
+		common.RedisEnabled, common.RDBMonitorRead = enabled, savedRead
+		require.NoError(t, client.Close())
+	})
+	now := time.Now().Unix()
+	sample := contextCheckSample{ChannelID: 7, Protocol: "responses", Model: "gpt-4.1", At: now - 101, Method: "estimate", Anomaly: true, RequestID: "older-anomaly"}
+	entries := make([]*redis.Z, 0, 101)
+	for i := range 101 {
+		if i > 0 {
+			sample.Anomaly = false
+			sample.Method = ""
+			sample.RequestID = strconv.Itoa(i)
+			sample.At++
+		}
+		data, err := common.Marshal(sample)
+		require.NoError(t, err)
+		entries = append(entries, &redis.Z{Score: float64(sample.At), Member: data})
+	}
+	require.NoError(t, client.ZAdd(t.Context(), contextCheckSamplesKey, entries...).Err())
+	report, err := GetChannelContextCheckReport(t.Context(), ChannelContextCheckFilter{})
+	require.NoError(t, err)
+	require.Len(t, report.Rows, 1)
+	assert.Equal(t, 101, report.Rows[0].Checked)
+	assert.Equal(t, 100, report.Rows[0].Inconclusive)
+	require.Len(t, report.Recent, 1)
+	assert.Equal(t, "older-anomaly", report.Recent[0].RequestID)
+	filter := ChannelContextCheckFilter{ChannelID: 7, Model: sample.Model, Protocol: sample.Protocol, Result: "anomaly"}
+	detail, err := GetChannelContextCheckReport(t.Context(), filter)
+	require.NoError(t, err)
+	assert.Equal(t, report.Recent, detail.Recent)
+	filter.Result = "inconclusive"
+	unknown, err := GetChannelContextCheckReport(t.Context(), filter)
+	require.NoError(t, err)
+	assert.Len(t, unknown.Recent, 100)
 }
 
 func TestChannelContextCheckOutputEstimates(t *testing.T) {

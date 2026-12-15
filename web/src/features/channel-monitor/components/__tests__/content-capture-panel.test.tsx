@@ -50,6 +50,7 @@ function summary(
     request_truncated: false,
     response_truncated: false,
     request_preview: preview,
+    has_dialogue: true,
     ...overrides,
   }
 }
@@ -61,7 +62,6 @@ const disabled: ContentCaptureState = {
     max_body_kb: 0,
     capture_raw: false,
     started_at: 0,
-    expires_at: 0,
   },
   items: [],
   skipped_count: 0,
@@ -74,7 +74,6 @@ const enabled: ContentCaptureState = {
     max_body_kb: 64,
     capture_raw: false,
     started_at: 1_790_000_000,
-    expires_at: Math.floor(Date.now() / 1000) + 3600,
   },
   skipped_count: 7,
   items: [
@@ -114,6 +113,7 @@ describe('ContentCapturePanel', () => {
     renderPanel()
 
     await user.click(await screen.findByRole('button', { name: '开始抓取' }))
+    expect(screen.queryByLabelText(/自动关闭/)).not.toBeInTheDocument()
     expect(saveContentCaptureMock).not.toHaveBeenCalled()
     const dialog = await screen.findByRole('alertdialog')
     await user.click(within(dialog).getByRole('button', { name: '开始抓取' }))
@@ -124,7 +124,6 @@ describe('ContentCapturePanel', () => {
           enabled: true,
           limit: 200,
           max_body_kb: 64,
-          hours: 24,
           capture_raw: false,
         },
         expect.anything()
@@ -229,7 +228,9 @@ describe('ContentCapturePanel', () => {
     expect(within(overview).getByText('流式请求')).toBeVisible()
     expect(within(overview).getByText('失败请求')).toBeVisible()
     expect(within(overview).getByText('本机跳过抓取')).toBeVisible()
-    expect(within(overview).getByText('本机跳过抓取').parentElement).toHaveTextContent('7')
+    expect(
+      within(overview).getByText('本机跳过抓取').parentElement
+    ).toHaveTextContent('7')
     expect(screen.getByText(/其他实例的跳过数量不包含在内/)).toBeVisible()
     expect(
       within(overview).getByText('当前记录').parentElement
@@ -248,21 +249,61 @@ describe('ContentCapturePanel', () => {
     ).toHaveTextContent('0')
   })
 
-  test('stopping capture asks before clearing records', async () => {
-    getContentCaptureMock.mockResolvedValue(enabled)
-    saveContentCaptureMock.mockResolvedValue(disabled)
+  test('默认只汇总完整对话，切换到全部可查看未解析记录', async () => {
+    getContentCaptureMock.mockResolvedValue({
+      ...enabled,
+      items: [
+        ...enabled.items,
+        summary('tool', 9, 'tools', '仅工具结果', { has_dialogue: false }),
+        summary('legacy', 9, 'tools', '旧记录', { has_dialogue: undefined }),
+      ],
+    })
     const user = userEvent.setup()
     renderPanel()
 
-    await user.click(await screen.findByRole('button', { name: '停止并清空' }))
-    const dialog = await screen.findByRole('alertdialog')
-    await user.click(within(dialog).getByRole('button', { name: '停止并清空' }))
+    const filter = await screen.findByRole('combobox', { name: '抓取内容' })
+    expect(filter).toHaveValue('dialogue')
+    expect(screen.queryByText('仅工具结果')).not.toBeInTheDocument()
+    expect(screen.queryByText('旧记录')).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: /tools（#9）/ })
+    ).not.toBeInTheDocument()
+    await user.selectOptions(filter, 'all')
+    expect(screen.getByText('仅工具结果')).toBeVisible()
+    expect(screen.getByText('旧记录')).toBeVisible()
+    expect(
+      screen.getByRole('button', { name: /tools（#9）2 条/ })
+    ).toBeVisible()
+  })
 
-    await waitFor(() =>
-      expect(saveContentCaptureMock).toHaveBeenCalledWith(
-        { enabled: false },
-        expect.anything()
-      )
+  test('关闭抓取后保留已保存的设置和对话', async () => {
+    const config = {
+      ...enabled.config,
+      limit: 45,
+      max_body_kb: 32,
+      capture_raw: true,
+    }
+    getContentCaptureMock.mockResolvedValue({ ...enabled, config })
+    const stopped = { ...enabled, config: { ...config, enabled: false } }
+    saveContentCaptureMock.mockResolvedValue(stopped)
+    const user = userEvent.setup()
+    renderPanel()
+
+    const stop = await screen.findByRole('button', { name: '关闭抓取' })
+    getContentCaptureMock.mockResolvedValue(stopped)
+    await user.click(stop)
+    expect(
+      await screen.findByRole('button', { name: '开始抓取' })
+    ).toBeVisible()
+    expect(saveContentCaptureMock).toHaveBeenCalledWith(
+      { enabled: false },
+      expect.anything()
     )
+    expect(screen.getByLabelText('保留最新记录条数')).toHaveValue(45)
+    expect(screen.getByLabelText('每项保存上限（KB）')).toHaveValue(32)
+    expect(
+      screen.getByRole('checkbox', { name: '同时保留原始报文' })
+    ).toBeChecked()
+    expect(screen.getByText('translate this')).toBeVisible()
   })
 })
