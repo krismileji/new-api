@@ -195,6 +195,8 @@ end
 
 var contentCaptureEnableScript = redis.NewScript(contentCaptureRetention + `
 if not redis.call('HGET', KEYS[1], 'session') then
+  -- Older versions could leave records behind while capture was disabled.
+  redis.call('UNLINK', KEYS[2], KEYS[3], KEYS[4])
   redis.call('HSET', KEYS[1], 'started_at', ARGV[4])
 end
 redis.call('HSET', KEYS[1], 'session', ARGV[1], 'limit', ARGV[2], 'max_body_kb', ARGV[3], 'capture_raw', ARGV[5])
@@ -205,6 +207,7 @@ return 1
 `)
 
 var contentCaptureDisableScript = redis.NewScript(`
+redis.call('UNLINK', KEYS[2], KEYS[3], KEYS[4])
 redis.call('HDEL', KEYS[1], 'session', 'started_at', 'expires_at')
 redis.call('PERSIST', KEYS[1])
 return 1
@@ -261,7 +264,7 @@ func EnableContentCapture(ctx context.Context, limit, maxBodyKB int, captureRaw 
 	return config, err
 }
 
-// DisableContentCapture stops new writes without changing the retention window.
+// DisableContentCapture atomically clears records and invalidates pending writes, keeping the settings.
 func DisableContentCapture(ctx context.Context) error {
 	contentCaptureManagement.Lock()
 	defer contentCaptureManagement.Unlock()
@@ -269,7 +272,7 @@ func DisableContentCapture(ctx context.Context) error {
 	if !common.RedisEnabled || client == nil {
 		return ErrContentCaptureRedisRequired
 	}
-	err := contentCaptureDisableScript.Run(ctx, client, []string{contentCaptureConfigKey}).Err()
+	err := contentCaptureDisableScript.Run(ctx, client, contentCaptureKeys()).Err()
 	contentCaptureCache.Lock()
 	contentCaptureCache.revision++
 	contentCaptureCache.config = ContentCaptureConfig{}
@@ -331,7 +334,7 @@ func ListContentCaptureSummaries(ctx context.Context) ([]ContentCaptureSummary, 
 	return summaries, nil
 }
 
-// GetContentCaptureRecord returns nil when the record was trimmed or expired.
+// GetContentCaptureRecord returns nil when the record was cleared, trimmed or expired.
 func GetContentCaptureRecord(ctx context.Context, id string) (*ContentCaptureRecord, error) {
 	if !common.RedisEnabled {
 		return nil, ErrContentCaptureRedisRequired

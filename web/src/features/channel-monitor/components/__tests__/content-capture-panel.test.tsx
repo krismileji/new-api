@@ -276,7 +276,7 @@ describe('ContentCapturePanel', () => {
     ).toBeVisible()
   })
 
-  test('关闭抓取后保留已保存的设置和对话', async () => {
+  test('关闭抓取后清空对话并保留已保存的设置', async () => {
     const config = {
       ...enabled.config,
       limit: 45,
@@ -284,12 +284,14 @@ describe('ContentCapturePanel', () => {
       capture_raw: true,
     }
     getContentCaptureMock.mockResolvedValue({ ...enabled, config })
-    const stopped = { ...enabled, config: { ...config, enabled: false } }
+    const stopped = { ...disabled, config: { ...config, enabled: false } }
     saveContentCaptureMock.mockResolvedValue(stopped)
     const user = userEvent.setup()
     renderPanel()
 
     const stop = await screen.findByRole('button', { name: '关闭抓取' })
+    expect(screen.getByText(/关闭抓取会清空全部记录/)).toBeVisible()
+    expect(screen.getByText('translate this')).toBeVisible()
     getContentCaptureMock.mockResolvedValue(stopped)
     await user.click(stop)
     expect(
@@ -304,6 +306,7 @@ describe('ContentCapturePanel', () => {
     expect(
       screen.getByRole('checkbox', { name: '同时保留原始报文' })
     ).toBeChecked()
-    expect(screen.getByText('translate this')).toBeVisible()
+    expect(screen.queryByText('translate this')).not.toBeInTheDocument()
+    expect(screen.getByText('暂无抓取记录')).toBeVisible()
   })
 })

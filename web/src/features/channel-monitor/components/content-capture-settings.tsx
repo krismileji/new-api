@@ -46,7 +46,7 @@ export function ContentCaptureSettings(props: {
       setPendingValues(null)
       await queryClient.cancelQueries({ queryKey: contentCaptureQueryKey })
       queryClient.setQueryData(contentCaptureQueryKey, value)
-      if (!variables.enabled) toast.success('已关闭抓取，现有记录仍可查看')
+      if (!variables.enabled) toast.success('已关闭抓取并清空全部记录')
       else if (props.config.enabled) toast.success('抓取设置已更新')
       else toast.success('已开始抓取请求内容')
     },
@@ -71,8 +71,8 @@ export function ContentCaptureSettings(props: {
             : '未开启。开启后提取本轮用户输入和模型回复，只保存在 Redis 中。'}
         </p>
         <p className='text-muted-foreground text-xs'>
-          关闭后保留设置和已有记录。记录按条数和 32 MiB 容量滚动保留，连续 24
-          小时无新记录后过期。
+          关闭抓取会清空全部记录并保留设置，重新开启后从零开始。抓取期间按条数和
+          32 MiB 正文上限滚动保留，连续 24 小时无新记录后过期。
         </p>
         <div className='grid gap-3 sm:grid-cols-2'>
           {fields.map(([name, label, min, max]) => (

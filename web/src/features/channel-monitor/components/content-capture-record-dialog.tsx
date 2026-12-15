@@ -104,7 +104,7 @@ export function ContentCaptureRecordDialog(props: {
       {record.isError && (
         <ErrorState
           title='请求内容加载失败'
-          description='记录可能已被新请求覆盖或已过期。'
+          description='记录可能已被清空、覆盖或过期。'
           onRetry={() => void record.refetch()}
         />
       )}

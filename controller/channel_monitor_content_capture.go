@@ -25,22 +25,22 @@ func GetChannelMonitorContentCapture(c *gin.Context) {
 
 func SaveChannelMonitorContentCapture(c *gin.Context) {
 	var request struct {
-		Enabled    bool `json:"enabled"`
-		Limit      int  `json:"limit"`
-		MaxBodyKB  int  `json:"max_body_kb"`
-		CaptureRaw bool `json:"capture_raw"`
+		Enabled    *bool `json:"enabled"`
+		Limit      int   `json:"limit"`
+		MaxBodyKB  int   `json:"max_body_kb"`
+		CaptureRaw bool  `json:"capture_raw"`
 	}
-	if err := common.DecodeJson(http.MaxBytesReader(c.Writer, c.Request.Body, 4<<10), &request); err != nil {
+	if err := common.DecodeJsonBody(http.MaxBytesReader(c.Writer, c.Request.Body, 4<<10), &request); err != nil || request.Enabled == nil {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "抓取配置无效"})
 		return
 	}
-	params := map[string]any{"enabled": request.Enabled}
-	if !request.Enabled {
+	params := map[string]any{"enabled": *request.Enabled}
+	if !*request.Enabled {
 		if err := service.DisableContentCapture(c.Request.Context()); err != nil {
 			common.ApiError(c, err)
 			return
 		}
-		model.RecordOperationAuditLog(c.GetInt("id"), c.GetInt("role"), "关闭请求内容抓取", c.ClientIP(), "content_capture_settings", params, auditOperatorInfo(c), nil, c)
+		model.RecordOperationAuditLog(c.GetInt("id"), c.GetInt("role"), "关闭请求内容抓取并清空记录", c.ClientIP(), "content_capture_settings", params, auditOperatorInfo(c), nil, c)
 		GetChannelMonitorContentCapture(c)
 		return
 	}
@@ -72,7 +72,7 @@ func GetChannelMonitorContentCaptureRecord(c *gin.Context) {
 		return
 	}
 	if record == nil {
-		c.JSON(http.StatusNotFound, gin.H{"success": false, "message": "记录已被覆盖或过期"})
+		c.JSON(http.StatusNotFound, gin.H{"success": false, "message": "记录已被清空、覆盖或过期"})
 		return
 	}
 	common.ApiSuccess(c, record)
