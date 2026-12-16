@@ -233,7 +233,7 @@ func runChannelSmartScheduleProbeOnce(
 			return result, identityErr
 		}
 		identityByChannel[route.ChannelId] = identity
-		if identity.Revision <= 0 || identity.LogicalChannelID == int64(identity.ChannelID) {
+		if identity.Revision <= 0 {
 			continue
 		}
 		snapshotKey := logicalSnapshotKey{
@@ -281,7 +281,7 @@ func runChannelSmartScheduleProbeOnce(
 	routesForSchedulingSnapshot := selectedRoutes
 	if len(selectedRoutes) == 1 {
 		identity := identityByChannel[selectedRoutes[0].ChannelId]
-		if identity.Revision > 0 && identity.LogicalChannelID != int64(identity.ChannelID) {
+		if identity.Revision > 0 {
 			routesForSchedulingSnapshot = append(
 				append([]model.ChannelSmartScheduleRoute(nil), selectedRoutes...),
 				selectedRoutes[0],
@@ -344,7 +344,7 @@ func runChannelSmartScheduleProbeOnce(
 		if !exists {
 			probeOrder = append(probeOrder, key)
 			probe.identity = identity
-			if identity.Revision > 0 && identity.LogicalChannelID != int64(identity.ChannelID) {
+			if identity.Revision > 0 {
 				snapshotKey := logicalSnapshotKey{
 					logicalChannelId: identity.LogicalChannelID,
 					logicalRevision:  identity.Revision,

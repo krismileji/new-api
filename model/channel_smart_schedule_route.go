@@ -1724,7 +1724,7 @@ func protectChannelSmartScheduleRouteOnRuntimeFailure(
 		if identityErr != nil {
 			return result, identityErr
 		}
-		if identity.Revision > 0 && identity.LogicalChannelID != int64(identity.ChannelID) {
+		if identity.Revision > 0 {
 			return protectLogicalChannelSmartScheduleRouteOnRuntimeFailure(
 				identity, group, modelName, protectionUntil, reason, expectedControlRevision,
 				allowNormalRoute, recoveryProbeOnly, redisEventSequence,

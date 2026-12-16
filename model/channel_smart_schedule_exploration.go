@@ -90,18 +90,15 @@ func filterChannelSmartScheduleRequestLimits(
 	if options.IgnoreSmartScheduleRequestLimits || len(routes) == 0 || !options.HasRequestSize() {
 		return routes
 	}
-	preferred := make([]channelSmartScheduleCachedRoute, 0, len(routes))
-	for _, route := range routes {
-		if !shouldAvoidChannelSmartScheduleRoute(
+	preferred := matchingChannelSmartScheduleRoutes(routes, func(route *channelSmartScheduleCachedRoute) bool {
+		return !shouldAvoidChannelSmartScheduleRoute(
 			route.temporaryTrafficKind,
 			route.stabilityState,
 			route.explorationMaxPromptTokens,
 			route.stabilityReleaseMaxPromptTokens,
 			options,
-		) {
-			preferred = append(preferred, route)
-		}
-	}
+		)
+	})
 	if len(preferred) == 0 {
 		return routes
 	}

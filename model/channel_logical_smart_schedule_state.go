@@ -68,7 +68,7 @@ func normalizeLogicalSmartScheduleIdentity(identity LogicalChannelIdentity, grou
 	groupName = strings.TrimSpace(groupName)
 	modelName = channelSmartScheduleModelName(modelName)
 	if identity.ChannelID <= 0 || identity.LogicalChannelID <= 0 || identity.Revision <= 0 ||
-		groupName == "" || modelName == "" || identity.LogicalChannelID == int64(identity.ChannelID) {
+		groupName == "" || modelName == "" {
 		return "", "", errors.New("逻辑智能调度身份缺少逻辑组、修订号、分组或模型")
 	}
 	return groupName, modelName, nil
@@ -108,8 +108,7 @@ func SaveLogicalChannelSmartScheduleModelSample(
 	result ChannelSmartScheduleModelSampleResult,
 	expectedControlRevision string,
 ) (ChannelSmartScheduleModelSampleState, error) {
-	if !IsLogicalChannelGroupingEnabled() || identity.Revision == 0 ||
-		identity.LogicalChannelID == int64(identity.ChannelID) {
+	if !IsLogicalChannelGroupingEnabled() || identity.Revision == 0 {
 		return SaveChannelSmartScheduleModelSample(result)
 	}
 	groupName, modelName, err := normalizeLogicalSmartScheduleIdentity(identity, groupName, result.Model)

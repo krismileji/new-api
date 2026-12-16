@@ -214,7 +214,7 @@ func ChannelSmartSchedulePoolPublished(ctx context.Context, group, modelName str
 		expected, ok := physical[row.ChannelId]
 		// Shared samples belong to the live measurement window, not the
 		// published route. Keep all state, including internal write guards.
-		expected.SharedSamples = ChannelSmartScheduleModelSampleState{}
+		expected.SharedSamples = ChannelSmartScheduleModelSampleState{ObservationSince: expected.SharedSamples.ObservationSince}
 		if !ok || !reflect.DeepEqual(row, &expected) {
 			return false
 		}

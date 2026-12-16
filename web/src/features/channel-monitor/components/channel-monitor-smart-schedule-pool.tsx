@@ -26,7 +26,7 @@ import {
   ViewIcon,
 } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
-import { useMemo, useState } from 'react'
+import { type ReactElement, useMemo, useState } from 'react'
 
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -46,6 +46,7 @@ import {
 } from '@/components/ui/select'
 import { Spinner } from '@/components/ui/spinner'
 import { Switch } from '@/components/ui/switch'
+import { formatNumber } from '@/lib/format'
 import { cn } from '@/lib/utils'
 
 import { DEFAULT_CHANNEL_MONITOR_SMART_SCHEDULE_POLICY_CONTROLS } from '../constants'
@@ -54,6 +55,7 @@ import {
   formatChannelMonitorSmartScheduleEstimatedShare,
   formatChannelMonitorSmartScheduleTemporaryTraffic,
   formatChannelMonitorSmartScheduleUntil,
+  formatSmartScheduleWindowHealth,
   getChannelMonitorSmartScheduleTemporaryTrafficLabel,
 } from '../lib/smart-schedule-display'
 import { getChannelMonitorSmartScheduleSamplingOrderLabel } from '../lib/smart-schedule-options'
@@ -113,9 +115,11 @@ type ChannelMonitorSmartSchedulePoolProps = {
     string,
     ChannelMonitorSmartScheduleRouteStability
   >
-  samplesByModel?: ReadonlyMap<string, ChannelMonitorSmartScheduleSampleItem>
+  samplesByRoute?: ReadonlyMap<string, ChannelMonitorSmartScheduleSampleItem>
   realtimeDegraded: boolean
+  metricsUnavailable?: boolean
   routingAvailable?: boolean
+  refreshFailed?: boolean
   updateRouteKey: string | null
   groupPauseKey: string | null
   rateLimitCooldownKey: string | null
@@ -139,7 +143,7 @@ type RouteSort = 'channel' | 'schedule' | 'traffic' | 'score' | 'cost' | 'name'
 
 const ROUTE_FILTER_OPTIONS = [
   { value: 'all', label: '全部状态' },
-  { value: 'traffic', label: '正在承接流量' },
+  { value: 'traffic', label: '近 5 分钟有流量（含重试）' },
   { value: 'attention', label: '需要关注' },
   { value: 'backup', label: '备用渠道' },
   { value: 'excluded', label: '未参与' },
@@ -223,13 +227,14 @@ function routeMatchesFilter(
   filter: RouteFilter
 ) {
   if (filter === 'all') return true
+  if (filter === 'traffic') {
+    const traffic = route.recent_traffic
+    return !!traffic && (traffic.first_count > 0 || traffic.retry_count > 0)
+  }
   const status = getChannelMonitorSmartScheduleRouteDisplayStatus(
     route,
     placement
   )
-  if (filter === 'traffic') {
-    return (placement?.estimatedShare ?? 0) > 0
-  }
   if (filter === 'attention') return ATTENTION_STATUSES.has(status)
   if (filter === 'backup') {
     return status === 'backup'
@@ -249,11 +254,15 @@ function compareNullableDescending(
 
 function RouteSamples(props: {
   route: ChannelMonitorSmartScheduleRoute
+  metricsUnavailable?: boolean
   performance?: ChannelMonitorSmartScheduleRoutePerformance
   businessPerformance?: ChannelMonitorSmartScheduleRoutePerformance
   stability?: ChannelMonitorSmartScheduleRouteStability
   samples?: ChannelMonitorSmartScheduleSampleItem
-}) {
+}): ReactElement {
+  if (props.metricsUnavailable) {
+    return <span className='text-muted-foreground'>窗口统计暂不可用</span>
+  }
   const runtimeState = channelMonitorSmartScheduleRouteRuntimeState(props.route)
   const performanceSamples =
     props.samples?.performance_window ?? props.route.shared_samples
@@ -321,24 +330,15 @@ function RouteSamples(props: {
 function RouteAdaptiveHealthSummary(props: {
   route: ChannelMonitorSmartScheduleRoute
   placement: ChannelMonitorSmartScheduleRoutePlacement | undefined
-}) {
+  metricsUnavailable?: boolean
+}): ReactElement | null {
   if (!props.placement?.isActualPrimary && !props.placement?.isScoringWinner) {
     return null
   }
-  const runtimeState = channelMonitorSmartScheduleRouteRuntimeState(props.route)
-  const details =
-    props.route.current_window_score_details ??
-    runtimeState.last_schedule_score_details
-  const state = runtimeState.adaptive_health_state || details?.health.state
-  const stateLabels: Record<string, string> = {
-    unknown: '未知',
-    healthy: '健康',
-    observation: '观察',
-    pressure: '压力',
-    high_risk: '高风险',
-  }
-  const stateLabel = state ? stateLabels[state] : undefined
-  if (!stateLabel && !details?.health.evidence) return null
+  const health = formatSmartScheduleWindowHealth(
+    props.route.current_window_score_details?.health
+  )
+  if (props.metricsUnavailable || !health) return null
   let contextLabel = '当前主渠道'
   if (props.placement.isScoringWinner && !props.placement.isActualPrimary) {
     contextLabel = '评分第一渠道'
@@ -353,10 +353,7 @@ function RouteAdaptiveHealthSummary(props: {
       className='text-muted-foreground mt-1 block text-[11px] leading-4'
       title={`${contextLabel}自适应备援秒级窗口状态`}
     >
-      {contextLabel}软健康 {stateLabel ?? '-'}
-      {details?.health.evidence
-        ? ` · 错误 ${details.health.error_request_percent.toFixed(1)}% · 首字告警 ${details.health.first_token_warning_request_percent.toFixed(1)}% · 风险 ${details.health.risk_request_percent.toFixed(1)}% · 健康 ${details.health.healthy_request_percent.toFixed(1)}%`
-        : ''}
+      {contextLabel}软健康 {health.state} · {health.ratios}
     </span>
   )
 }
@@ -485,7 +482,7 @@ function PoolDecisionSummary(props: {
       </div>
       <div className='min-w-0'>
         <div className='text-muted-foreground text-[11px]'>
-          {summary.degradedFallback ? '当前托底渠道' : '实际主渠道'}
+          {summary.degradedFallback ? '当前托底渠道' : '实际主渠道（当前生效）'}
         </div>
         <div className='mt-0.5 truncate text-xs font-medium'>
           {formatPoolChannelReference(
@@ -578,17 +575,83 @@ function RouteTemporaryTraffic(props: {
   )
 }
 
+function summarizePoolTraffic(
+  routes: readonly ChannelMonitorSmartScheduleRoute[]
+): {
+  available: boolean
+  complete: boolean
+  first: number
+  retries: number
+  leaders: string[]
+} {
+  let first = 0
+  let retries = 0
+  let available = false
+  let complete = routes.length > 0
+  let highest = 0
+  const leaders: string[] = []
+  for (const route of routes) {
+    const traffic = route.recent_traffic
+    if (!traffic?.complete) complete = false
+    if (!traffic) continue
+    available = true
+    first += traffic.first_count
+    retries += traffic.retry_count
+    if (traffic.first_count > highest) {
+      highest = traffic.first_count
+      leaders.length = 0
+    }
+    if (highest > 0 && traffic.first_count === highest) {
+      leaders.push(route.channel_name)
+    }
+  }
+  return { available, complete, first, retries, leaders }
+}
+
+function formatTrafficCounts(first: number, retries: number): string {
+  return `首次 ${formatNumber(first, 'zh-CN')} 次 · 重试 ${formatNumber(retries, 'zh-CN')} 次`
+}
+
+function firstRequestShare(
+  route: ChannelMonitorSmartScheduleRoute,
+  poolFirst: number
+): number | null {
+  if (!route.recent_traffic || poolFirst <= 0) return null
+  return route.recent_traffic.first_count / poolFirst
+}
+
+function RouteTraffic(props: {
+  route: ChannelMonitorSmartScheduleRoute
+  poolFirst: number
+  placement: ChannelMonitorSmartScheduleRoutePlacement | undefined
+}): ReactElement {
+  const traffic = props.route.recent_traffic
+  const share = firstRequestShare(props.route, props.poolFirst)
+  return (
+    <div className='flex flex-col gap-0.5 tabular-nums'>
+      <span>
+        预计 {formatChannelMonitorSmartScheduleEstimatedShare(props.placement)}
+      </span>
+      <span className='font-medium'>
+        实际 {share == null ? '—' : `${(share * 100).toFixed(1)}%`}
+      </span>
+      <span className='text-muted-foreground text-[11px]'>
+        {traffic
+          ? formatTrafficCounts(traffic.first_count, traffic.retry_count)
+          : '统计暂不可用'}
+      </span>
+    </div>
+  )
+}
+
 function TrafficDistribution(props: {
   routes: readonly ChannelMonitorSmartScheduleRoute[]
-  placements: ReadonlyMap<string, ChannelMonitorSmartScheduleRoutePlacement>
+  getShare: (
+    route: ChannelMonitorSmartScheduleRoute
+  ) => number | null | undefined
 }) {
   const trafficRoutes = props.routes
-    .map((route) => ({
-      route,
-      share:
-        props.placements.get(channelMonitorSmartScheduleRouteKey(route))
-          ?.estimatedShare ?? null,
-    }))
+    .map((route) => ({ route, share: props.getShare(route) }))
     .filter(
       (
         item
@@ -603,7 +666,7 @@ function TrafficDistribution(props: {
 
   if (visibleTrafficRoutes.length === 0) {
     return (
-      <div className='text-muted-foreground py-1 text-xs'>当前没有流入渠道</div>
+      <div className='text-muted-foreground py-1 text-xs'>当前没有预计流量</div>
     )
   }
 
@@ -766,6 +829,11 @@ export function ChannelMonitorSmartSchedulePool(
   const [sort, setSort] = useState<RouteSort>('channel')
   const [detailRouteKey, setDetailRouteKey] = useState<string | null>(null)
   const status = getChannelMonitorSmartSchedulePoolStatus(props.pool.summary)
+  const traffic = useMemo(
+    () => summarizePoolTraffic(props.pool.routes),
+    [props.pool.routes]
+  )
+  const poolFirst = traffic.complete ? traffic.first : 0
   const filteredRoutes = useMemo(() => {
     const normalizedQuery = query.trim().toLowerCase()
     return props.pool.routes
@@ -849,9 +917,10 @@ export function ChannelMonitorSmartSchedulePool(
     props.pool.routes.find(
       (route) => channelMonitorSmartScheduleRouteKey(route) === detailRouteKey
     ) ?? null
-  const detailPlacement = detailRoute
-    ? props.placements.get(channelMonitorSmartScheduleRouteKey(detailRoute))
-    : undefined
+  const detailPlacement =
+    detailRoute && props.routingAvailable !== false
+      ? props.placements.get(channelMonitorSmartScheduleRouteKey(detailRoute))
+      : undefined
   const detailPerformance = detailRouteKey
     ? props.performanceByRoute?.get(detailRouteKey)
     : undefined
@@ -864,10 +933,8 @@ export function ChannelMonitorSmartSchedulePool(
   const detailChannel = detailRoute
     ? props.channelsById.get(detailRoute.channel_id)
     : undefined
-  const detailSamples = detailRoute
-    ? props.samplesByModel?.get(
-        `${detailRoute.channel_id}\u0000${detailRoute.sample_model ?? detailRoute.model}`
-      )
+  const detailSamples = detailRouteKey
+    ? props.samplesByRoute?.get(detailRouteKey)
     : undefined
   const openDetails = (route: ChannelMonitorSmartScheduleRoute) => {
     setDetailRouteKey(channelMonitorSmartScheduleRouteKey(route))
@@ -887,19 +954,35 @@ export function ChannelMonitorSmartSchedulePool(
             >
               {props.pool.summary.model}
             </h3>
-            <Badge variant={getPoolStatusVariant(status)}>{status}</Badge>
+            {props.routingAvailable === false ? (
+              <Badge variant='warning' className='text-foreground'>
+                路由状态未知
+              </Badge>
+            ) : (
+              <Badge variant={getPoolStatusVariant(status)}>{status}</Badge>
+            )}
+            {props.refreshFailed && (
+              <span className='text-muted-foreground text-xs' role='status'>
+                窗口数据和实际流量来自上次查询
+              </span>
+            )}
           </div>
           <p className='text-muted-foreground mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-xs'>
-            <span>
-              可调度 {props.pool.summary.activeCount}/
-              {props.pool.summary.participatingCount}
-            </span>
-            <span>
-              {props.pool.summary.topPriority == null
-                ? '无实际最高层'
-                : `实际最高层 P${props.pool.summary.topPriority} · ${props.pool.summary.candidateCount} 条`}
-            </span>
-            {props.pool.summary.breakEvenFallbackCount > 0 ? (
+            {props.routingAvailable !== false ? (
+              <>
+                <span>
+                  可调度 {props.pool.summary.activeCount}/
+                  {props.pool.summary.participatingCount}
+                </span>
+                <span>
+                  {props.pool.summary.topPriority == null
+                    ? '无实际最高层'
+                    : `实际最高层 P${props.pool.summary.topPriority} · ${props.pool.summary.candidateCount} 条`}
+                </span>
+              </>
+            ) : null}
+            {props.routingAvailable !== false &&
+            props.pool.summary.breakEvenFallbackCount > 0 ? (
               <span>
                 保本兜底 {props.pool.summary.breakEvenFallbackCount} 条
                 {props.pool.summary.breakEvenFallbackFixedCount > 0
@@ -907,7 +990,8 @@ export function ChannelMonitorSmartSchedulePool(
                   : ''}
               </span>
             ) : null}
-            {props.pool.summary.pausedCount > 0 ? (
+            {props.routingAvailable !== false &&
+            props.pool.summary.pausedCount > 0 ? (
               <span>流量暂停 {props.pool.summary.pausedCount} 条</span>
             ) : null}
             <span>{formatSampleMode(props.policy)}</span>
@@ -916,37 +1000,89 @@ export function ChannelMonitorSmartSchedulePool(
         </div>
       </header>
 
-      <PoolDecisionSummary
-        pool={props.pool}
-        realtimeDegraded={props.realtimeDegraded}
-      />
+      {props.routingAvailable !== false ? (
+        <PoolDecisionSummary
+          pool={props.pool}
+          realtimeDegraded={props.realtimeDegraded}
+        />
+      ) : null}
 
-      <div className='bg-muted/15 grid gap-3 border-b px-4 py-3 lg:grid-cols-[8rem_minmax(0,1fr)]'>
-        <div>
-          <div className='text-sm font-medium'>预计流量分布</div>
-          <div className='text-muted-foreground mt-0.5 text-xs'>
-            {props.pool.summary.degradedFallback
-              ? '池内首次请求 · 降级托底'
-              : '当前候选层 · 优先级与权重'}
+      <div
+        role='group'
+        aria-label='流量分布对比'
+        className='bg-muted/15 grid gap-x-6 gap-y-3 border-b px-4 py-3 lg:grid-cols-2'
+      >
+        <div className='grid min-w-0 content-start gap-2'>
+          <div className='flex flex-wrap items-baseline gap-x-3 gap-y-1'>
+            <div className='text-sm font-medium'>预计流量分布</div>
+            <span className='text-muted-foreground text-xs'>
+              {props.pool.summary.degradedFallback
+                ? '池内首次请求 · 降级托底'
+                : '池内首次请求 · 当前优先级与权重'}
+            </span>
           </div>
-        </div>
-        {props.routingAvailable === false ? (
-          <p className='text-muted-foreground text-xs' role='status'>
-            当前路由不可用，预计占比未知
-          </p>
-        ) : (
-          <div className='grid gap-2'>
+          {props.routingAvailable === false ? (
+            <p className='text-muted-foreground text-xs' role='status'>
+              当前路由不可用，预计占比未知
+            </p>
+          ) : (
             <TrafficDistribution
               routes={props.pool.routes}
-              placements={props.placements}
+              getShare={(route) =>
+                props.placements.get(channelMonitorSmartScheduleRouteKey(route))
+                  ?.estimatedShare
+              }
             />
-            {props.pool.summary.degradedFallback ? (
-              <p className='text-muted-foreground text-xs'>
-                预计占比按当前分组和模型池的首次请求计算，逻辑组按可用成员权重分配；失败重试、模型匹配和请求限制可能改变实际流量。
-              </p>
+          )}
+          {props.pool.summary.degradedFallback ? (
+            <p className='text-muted-foreground text-xs'>
+              预计占比按当前分组和模型池的首次请求计算，逻辑组按可用成员权重分配；失败重试、模型匹配和请求限制可能改变实际流量。
+            </p>
+          ) : null}
+        </div>
+        <div
+          role='group'
+          aria-label='实际流量（近 5 分钟）'
+          className='grid min-w-0 content-start gap-2 text-xs'
+        >
+          <div className='flex flex-wrap items-baseline gap-x-3 gap-y-1'>
+            <div className='text-sm font-medium'>实际流量（近 5 分钟）</div>
+            {traffic.available ? (
+              <span className='text-muted-foreground tabular-nums'>
+                {formatTrafficCounts(traffic.first, traffic.retries)}
+              </span>
             ) : null}
           </div>
-        )}
+          {!traffic.available ? (
+            <p className='text-muted-foreground'>实际流量暂不可用</p>
+          ) : null}
+          {traffic.available && !traffic.complete ? (
+            <p className='text-foreground border-warning border-l-2 pl-2'>
+              统计不完整，仅展示已记录的次数
+            </p>
+          ) : null}
+          {traffic.complete && poolFirst === 0 ? (
+            <p className='text-muted-foreground'>暂无首次请求</p>
+          ) : null}
+          {poolFirst > 0 ? (
+            <>
+              <TrafficDistribution
+                routes={props.pool.routes}
+                getShare={(route) => firstRequestShare(route, poolFirst)}
+              />
+              <p
+                className='text-muted-foreground truncate'
+                title={traffic.leaders.join('、')}
+              >
+                首次请求最多{traffic.leaders.length > 1 ? '（并列）' : ''} ·{' '}
+                {traffic.leaders.join('、')}
+              </p>
+            </>
+          ) : null}
+          <p className='text-muted-foreground'>
+            只统计已记录的业务请求，不含在途请求。占比按本池首次请求计算，重试单列。
+          </p>
+        </div>
       </div>
 
       <div className='flex flex-col gap-2 border-b px-3 py-2.5 lg:flex-row lg:items-center'>
@@ -983,18 +1119,18 @@ export function ChannelMonitorSmartSchedulePool(
           >
             <SelectTrigger
               size='sm'
-              className='w-36 text-xs'
+              className='w-48 text-xs'
               aria-label='按状态筛选'
             >
               <SelectValue />
             </SelectTrigger>
             <SelectContent alignItemWithTrigger={false}>
               <SelectGroup>
-                <SelectItem value='all'>全部状态</SelectItem>
-                <SelectItem value='traffic'>正在承接流量</SelectItem>
-                <SelectItem value='attention'>需要关注</SelectItem>
-                <SelectItem value='backup'>备用渠道</SelectItem>
-                <SelectItem value='excluded'>未参与</SelectItem>
+                {ROUTE_FILTER_OPTIONS.map((item) => (
+                  <SelectItem key={item.value} value={item.value}>
+                    {item.label}
+                  </SelectItem>
+                ))}
               </SelectGroup>
             </SelectContent>
           </Select>
@@ -1053,14 +1189,17 @@ export function ChannelMonitorSmartSchedulePool(
                   <th className='w-[18%] px-3 py-2 font-medium'>渠道</th>
                   <th className='w-[10%] px-2 py-2 font-medium'>状态</th>
                   <th className='w-[9%] px-2 py-2 font-medium'>
-                    成本倍率 / 当前预计得分
+                    成本倍率 /{' '}
+                    {props.refreshFailed ? '上次预计得分' : '当前预计得分'}
                   </th>
                   <th className='w-[7%] px-2 py-2 font-medium'>基础排名</th>
                   <th className='w-[9%] px-2 py-2 font-medium'>基础 P / W</th>
                   <th className='w-[9%] px-2 py-2 font-medium'>当前 P / W</th>
                   <th className='w-[14%] px-2 py-2 font-medium'>决策结果</th>
                   <th className='w-[11%] px-2 py-2 font-medium'>当前采样</th>
-                  <th className='w-[8%] px-2 py-2 font-medium'>预计流量</th>
+                  <th className='w-[13%] px-2 py-2 font-medium'>
+                    首次占比 / 近 5 分钟
+                  </th>
                   <th className='w-[15%] px-2 py-2 font-medium'>
                     窗口数据 / 测试样本
                   </th>
@@ -1077,7 +1216,10 @@ export function ChannelMonitorSmartSchedulePool(
                   const key = channelMonitorSmartScheduleRouteKey(route)
                   const channel = props.channelsById.get(route.channel_id)
                   const remark = channel?.channel_remark || channel?.remark
-                  const placement = props.placements.get(key)
+                  const placement =
+                    props.routingAvailable === false
+                      ? undefined
+                      : props.placements.get(key)
                   const updatePending = props.updateRouteKey === key
                   const runtimeState =
                     channelMonitorSmartScheduleRouteRuntimeState(route)
@@ -1116,6 +1258,7 @@ export function ChannelMonitorSmartSchedulePool(
                           <ChannelMonitorSmartScheduleRouteStatus
                             route={route}
                             placement={placement}
+                            routingAvailable={props.routingAvailable}
                             onClearProtection={() =>
                               props.onClearProtection(route)
                             }
@@ -1123,6 +1266,7 @@ export function ChannelMonitorSmartSchedulePool(
                           <RouteAdaptiveHealthSummary
                             route={route}
                             placement={placement}
+                            metricsUnavailable={props.metricsUnavailable}
                           />
                         </div>
                       </td>
@@ -1134,11 +1278,12 @@ export function ChannelMonitorSmartSchedulePool(
                         </span>
                         <span
                           className='text-muted-foreground mt-0.5 block truncate text-[11px] whitespace-nowrap'
-                          title={`当前 ${route.current_window_score == null ? '-' : (route.current_window_score * 100).toFixed(1)} · 最近 ${runtimeState.last_schedule_score == null ? '-' : (runtimeState.last_schedule_score * 100).toFixed(1)}`}
+                          title={`${props.refreshFailed ? '上次查询' : '当前'} ${route.current_window_score == null ? '-' : (route.current_window_score * 100).toFixed(1)} · 最近 ${runtimeState.last_schedule_score == null ? '-' : (runtimeState.last_schedule_score * 100).toFixed(1)}`}
                         >
+                          {props.refreshFailed ? '上次查询' : '当前'}{' '}
                           {route.current_window_score == null
-                            ? '当前 -'
-                            : `当前 ${(route.current_window_score * 100).toFixed(1)}`}
+                            ? '-'
+                            : (route.current_window_score * 100).toFixed(1)}
                           {' · '}
                           {runtimeState.last_schedule_score == null
                             ? '最近 -'
@@ -1156,30 +1301,37 @@ export function ChannelMonitorSmartSchedulePool(
                           : '-'}
                       </td>
                       <td className='px-2 py-2 align-middle font-mono font-medium'>
-                        P{runtimePriority} · W{runtimeWeight}
+                        {placement
+                          ? `P${runtimePriority} · W${runtimeWeight}`
+                          : '未知'}
                       </td>
                       <td className='px-2 py-2 align-middle'>
                         <RouteDecisionBadges placement={placement} />
                       </td>
                       <td className='px-2 py-2 align-middle'>
-                        <RouteTemporaryTraffic route={route} />
-                      </td>
-                      <td className='px-2 py-2 align-middle font-mono font-medium'>
-                        {formatChannelMonitorSmartScheduleEstimatedShare(
-                          placement
+                        {placement ? (
+                          <RouteTemporaryTraffic route={route} />
+                        ) : (
+                          '未知'
                         )}
+                      </td>
+                      <td className='px-2 py-2 align-middle'>
+                        <RouteTraffic
+                          route={route}
+                          poolFirst={poolFirst}
+                          placement={placement}
+                        />
                       </td>
                       <td className='px-2 py-2 align-middle'>
                         <RouteSamples
                           route={route}
+                          metricsUnavailable={props.metricsUnavailable}
                           performance={props.performanceByRoute?.get(key)}
                           businessPerformance={props.businessPerformanceByRoute?.get(
                             key
                           )}
                           stability={props.stabilityByRoute?.get(key)}
-                          samples={props.samplesByModel?.get(
-                            `${route.channel_id}\u0000${route.sample_model ?? route.model}`
-                          )}
+                          samples={props.samplesByRoute?.get(key)}
                         />
                       </td>
                       <td className='w-[6%] min-w-[4.5rem] px-2 py-2 text-center align-middle'>
@@ -1229,7 +1381,10 @@ export function ChannelMonitorSmartSchedulePool(
               const key = channelMonitorSmartScheduleRouteKey(route)
               const channel = props.channelsById.get(route.channel_id)
               const remark = channel?.channel_remark || channel?.remark
-              const placement = props.placements.get(key)
+              const placement =
+                props.routingAvailable === false
+                  ? undefined
+                  : props.placements.get(key)
               const updatePending = props.updateRouteKey === key
               const runtimeState =
                 channelMonitorSmartScheduleRouteRuntimeState(route)
@@ -1259,11 +1414,13 @@ export function ChannelMonitorSmartSchedulePool(
                       <ChannelMonitorSmartScheduleRouteStatus
                         route={route}
                         placement={placement}
+                        routingAvailable={props.routingAvailable}
                         onClearProtection={() => props.onClearProtection(route)}
                       />
                       <RouteAdaptiveHealthSummary
                         route={route}
                         placement={placement}
+                        metricsUnavailable={props.metricsUnavailable}
                       />
                     </div>
                   </div>
@@ -1271,7 +1428,9 @@ export function ChannelMonitorSmartSchedulePool(
                   <div className='mt-3 grid grid-cols-2 gap-x-4 gap-y-2 border-y py-2 text-xs'>
                     <div>
                       <span className='text-muted-foreground block'>
-                        成本倍率 / 当前预计 / 最近调度
+                        成本倍率 /{' '}
+                        {props.refreshFailed ? '上次预计' : '当前预计'} /
+                        最近调度
                       </span>
                       <span className='font-mono font-medium tabular-nums'>
                         {formatMonitorRatio(
@@ -1312,7 +1471,9 @@ export function ChannelMonitorSmartSchedulePool(
                         当前 P / W
                       </span>
                       <span className='font-mono font-medium'>
-                        P{runtimePriority} · W{runtimeWeight}
+                        {placement
+                          ? `P${runtimePriority} · W${runtimeWeight}`
+                          : '未知'}
                       </span>
                     </div>
                     <div>
@@ -1320,21 +1481,23 @@ export function ChannelMonitorSmartSchedulePool(
                         当前采样
                       </span>
                       <span className='font-medium'>
-                        {formatChannelMonitorSmartScheduleTemporaryTraffic(
-                          runtimeState.temporary_traffic_kind,
-                          runtimeState.temporary_traffic_target_percent
-                        )}
+                        {placement
+                          ? formatChannelMonitorSmartScheduleTemporaryTraffic(
+                              runtimeState.temporary_traffic_kind,
+                              runtimeState.temporary_traffic_target_percent
+                            )
+                          : '未知'}
                       </span>
                     </div>
                     <div>
                       <span className='text-muted-foreground block'>
-                        预计流量
+                        首次占比 / 近 5 分钟
                       </span>
-                      <span className='font-mono font-medium'>
-                        {formatChannelMonitorSmartScheduleEstimatedShare(
-                          placement
-                        )}
-                      </span>
+                      <RouteTraffic
+                        route={route}
+                        poolFirst={poolFirst}
+                        placement={placement}
+                      />
                     </div>
                   </div>
 
@@ -1345,14 +1508,13 @@ export function ChannelMonitorSmartSchedulePool(
                   <div className='mt-2 flex items-center justify-between gap-3'>
                     <RouteSamples
                       route={route}
+                      metricsUnavailable={props.metricsUnavailable}
                       performance={props.performanceByRoute?.get(key)}
                       businessPerformance={props.businessPerformanceByRoute?.get(
                         key
                       )}
                       stability={props.stabilityByRoute?.get(key)}
-                      samples={props.samplesByModel?.get(
-                        `${route.channel_id}\u0000${route.sample_model ?? route.model}`
-                      )}
+                      samples={props.samplesByRoute?.get(key)}
                     />
                     <div className='flex shrink-0 items-center gap-2'>
                       {updatePending ? (
@@ -1396,6 +1558,9 @@ export function ChannelMonitorSmartSchedulePool(
         channel={detailChannel}
         poolRoutes={props.pool.routes}
         placement={detailPlacement}
+        refreshFailed={props.refreshFailed}
+        metricsUnavailable={props.metricsUnavailable}
+        routingAvailable={props.routingAvailable}
         performance={detailPerformance}
         businessPerformance={detailBusinessPerformance}
         stability={detailStability}

@@ -51,13 +51,9 @@ func filterChannelSmartScheduleParticipatingCachedRoutes(
 	if policy == nil || !policy.managesPool(group, modelName) {
 		return routes
 	}
-	filtered := make([]channelSmartScheduleCachedRoute, 0, len(routes))
-	for _, route := range routes {
-		if route.participates {
-			filtered = append(filtered, route)
-		}
-	}
-	return filtered
+	return matchingChannelSmartScheduleRoutes(routes, func(route *channelSmartScheduleCachedRoute) bool {
+		return route.participates
+	})
 }
 
 func filterChannelSmartScheduleStableCachedRoutes(
@@ -70,13 +66,9 @@ func filterChannelSmartScheduleStableCachedRoutes(
 	if policy == nil || !policy.managesPool(group, modelName) || allowDegradedFallback {
 		return routes
 	}
-	filtered := make([]channelSmartScheduleCachedRoute, 0, len(routes))
-	for _, route := range routes {
-		if route.stabilityState != ChannelSmartScheduleStabilityDegraded {
-			filtered = append(filtered, route)
-		}
-	}
-	return filtered
+	return matchingChannelSmartScheduleRoutes(routes, func(route *channelSmartScheduleCachedRoute) bool {
+		return route.stabilityState != ChannelSmartScheduleStabilityDegraded
+	})
 }
 
 func filterChannelSmartScheduleParticipatingAbilities(

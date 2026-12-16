@@ -44,7 +44,11 @@ test('数据库已排除但已发布快照仍参与时，预计流量保留该�
   route.state.excluded = true
   expect(channelMonitorSmartScheduleRouteParticipates(route)).toBe(false)
   expect(channelMonitorSmartScheduleRouteRuntimeParticipates(route)).toBe(true)
-  expect(placeChannelMonitorSmartScheduleRoutes([route]).get(channelMonitorSmartScheduleRouteKey(route))?.estimatedShare).toBe(1)
+  expect(
+    placeChannelMonitorSmartScheduleRoutes([route]).get(
+      channelMonitorSmartScheduleRouteKey(route)
+    )?.estimatedShare
+  ).toBe(1)
 })
 
 test('逻辑组内一个成员冷却时，仅可用成员分配预计流量', () => {
@@ -62,6 +66,41 @@ test('逻辑组内一个成员冷却时，仅可用成员分配预计流量', ()
   ).toBe(0)
   expect(
     placements.get(channelMonitorSmartScheduleRouteKey(second))?.estimatedShare
+  ).toBe(1)
+  expect(
+    placements.get(channelMonitorSmartScheduleRouteKey(first))
+  ).toMatchObject({
+    role: 'rate_limited',
+    isActualPrimary: false,
+    isActualTopLayer: false,
+  })
+})
+
+test('逻辑组成员冷却后，旧成员的高优先级不应压过独立的可用渠道', () => {
+  const available = createRoute(1, 'vip', 'model-a', 10, 30)
+  const cooling = createRoute(2, 'vip', 'model-a', 100, 80)
+  const standalone = createRoute(3, 'vip', 'model-a', 50, 60)
+  for (const route of [available, cooling]) {
+    route.routing_candidate_channel_id = 1
+    route.logical_channel_id = 40
+  }
+  available.logical_member_ids = [1]
+  available.logical_member_weights = [1]
+  cooling.logical_member_ids = [1, 2]
+  cooling.logical_member_weights = [1, 1]
+  cooling.rate_limit_cooldown_until = 4_102_444_800
+  const routes = [cooling, available, standalone]
+  const [summary] = summarizeChannelMonitorSmartSchedulePools(routes)
+  expect(summary.actualHighestPriority).toBe(50)
+  expect(summary.actualPrimaryChannelId).toBe(3)
+  expect(summary.activeCount).toBe(2)
+  expect(summarizeChannelMonitorSmartScheduleOverview(routes).activeCount).toBe(
+    2
+  )
+  const placements = placeChannelMonitorSmartScheduleRoutes(routes)
+  expect(
+    placements.get(channelMonitorSmartScheduleRouteKey(standalone))
+      ?.estimatedShare
   ).toBe(1)
 })
 
@@ -179,6 +218,9 @@ test('正常渠道处于冷却时，优先展示未冷却的降级托底渠道�
   fallback.degraded_fallback = true
   const routes = [cooling, fallback]
   const placements = placeChannelMonitorSmartScheduleRoutes(routes)
+  expect(summarizeChannelMonitorSmartScheduleOverview(routes).activeCount).toBe(
+    1
+  )
   expect(
     placements.get(channelMonitorSmartScheduleRouteKey(cooling))?.estimatedShare
   ).toBe(0)
@@ -727,6 +769,10 @@ describe('smart schedule route placement', () => {
 
     assert.equal(placement?.role, 'rate_limited')
     assert.equal(placement?.estimatedShare, 1)
+    assert.equal(
+      summarizeChannelMonitorSmartScheduleOverview([rateLimited]).activeCount,
+      1
+    )
     assert.equal(placement?.isActualPrimary, true)
     assert.equal(placement?.isActualTopLayer, true)
   })

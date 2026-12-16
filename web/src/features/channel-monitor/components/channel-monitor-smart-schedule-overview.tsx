@@ -35,14 +35,28 @@ import {
 } from '@/components/ui/tooltip'
 import { formatTimestampToDate } from '@/lib/format'
 
+import { isSmartScheduleRoutingAvailable } from '../lib/smart-schedule-display'
 import type { ChannelMonitorSmartScheduleOverviewSummary } from '../lib/smart-schedule-summary'
-import type { ChannelMonitorSmartScheduleRouteSnapshotStatus } from '../types'
+import type {
+  ChannelMonitorSmartScheduleRouteResult,
+  ChannelMonitorSmartScheduleRouteSnapshotStatus,
+} from '../types'
 import { ChannelMonitorSmartScheduleSnapshotStatus } from './channel-monitor-smart-schedule-snapshot-status'
 
 type ChannelMonitorSmartScheduleOverviewProps = {
   enabled: boolean
   summary: ChannelMonitorSmartScheduleOverviewSummary
   snapshot?: ChannelMonitorSmartScheduleRouteSnapshotStatus
+  realtime?: Pick<
+    ChannelMonitorSmartScheduleRouteResult,
+    | 'generated_at'
+    | 'data_cutoff_at'
+    | 'metrics_error'
+    | 'queue_depth'
+    | 'writer_queue_depth'
+    | 'consumer_lag_seconds'
+    | 'realtime_degraded'
+  >
   refreshFailed: boolean
   stale: boolean
   runDisabled: boolean
@@ -56,10 +70,19 @@ type ChannelMonitorSmartScheduleOverviewProps = {
 export function ChannelMonitorSmartScheduleOverview(
   props: ChannelMonitorSmartScheduleOverviewProps
 ) {
-  const routingAvailable =
-    props.snapshot?.available === true &&
-    !props.snapshot.stale &&
-    !props.snapshot.protection_mode
+  const routingAvailable = isSmartScheduleRoutingAvailable(props.snapshot)
+  const realtime = props.realtime
+  const hasBacklog =
+    (realtime?.queue_depth ?? 0) > 0 ||
+    (realtime?.writer_queue_depth ?? 0) > 0 ||
+    (realtime?.consumer_lag_seconds ?? 0) > 0
+  const latestSample = realtime?.data_cutoff_at
+    ? formatTimestampToDate(realtime.data_cutoff_at)
+    : '暂无样本'
+  let warning = ''
+  if (realtime?.metrics_error) warning = realtime.metrics_error
+  else if (hasBacklog) warning = '事件处理中，统计可能滞后'
+  else if (realtime?.realtime_degraded) warning = '实时统计已降级'
 
   return (
     <section
@@ -81,7 +104,9 @@ export function ChannelMonitorSmartScheduleOverview(
             <Badge variant='destructive'>刷新失败，显示上次结果</Badge>
           ) : null}
           {props.enabled && props.stale ? (
-            <Badge variant='warning'>调度数据可能已过期</Badge>
+            <Badge variant='warning' className='text-foreground'>
+              调度数据可能已过期
+            </Badge>
           ) : null}
         </div>
 
@@ -200,11 +225,37 @@ export function ChannelMonitorSmartScheduleOverview(
             </div>
           </dl>
 
-          <div className='flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs'>
-            <span className='text-muted-foreground'>路由快照</span>
-            <ChannelMonitorSmartScheduleSnapshotStatus
-              snapshot={props.snapshot}
-            />
+          <div
+            role='group'
+            aria-label='调度数据时间'
+            className='text-muted-foreground flex min-w-0 flex-wrap items-center gap-x-5 gap-y-2 text-xs tabular-nums'
+          >
+            <div className='flex flex-wrap items-center gap-2'>
+              <span>路由快照</span>
+              <ChannelMonitorSmartScheduleSnapshotStatus
+                snapshot={props.snapshot}
+              />
+            </div>
+            {realtime && (
+              <span>
+                {props.refreshFailed ? '上次查询时间' : '查询时间'}{' '}
+                {formatTimestampToDate(realtime.generated_at)}
+              </span>
+            )}
+            {realtime && !realtime.metrics_error && (
+              <span>
+                {props.refreshFailed ? '上次查询样本截至' : '最新样本'}{' '}
+                {latestSample}
+              </span>
+            )}
+            {!props.refreshFailed && warning && (
+              <Badge
+                variant={realtime?.metrics_error ? 'destructive' : 'warning'}
+                className='text-foreground'
+              >
+                {warning}
+              </Badge>
+            )}
           </div>
         </>
       ) : null}

@@ -74,6 +74,7 @@ import { formatMonitorRatio } from '../lib/format'
 import {
   channelMonitorSmartScheduleUntilIsPermanent,
   formatChannelMonitorSmartScheduleUntil,
+  isSmartScheduleRoutingAvailable,
 } from '../lib/smart-schedule-display'
 import { compareChannelMonitorSmartScheduleModels } from '../lib/smart-schedule-model-order'
 import {
@@ -139,13 +140,6 @@ type PrimaryScope = 'route' | 'group' | 'all'
 const EMPTY_ROUTES: readonly ChannelMonitorSmartScheduleRoute[] = []
 const MAX_RATE_LIMIT_COOLDOWN_MINUTES = 300
 
-function channelMonitorSmartScheduleSampleKey(
-  channelId: number,
-  model: string
-) {
-  return `${channelId}\u0000${model}`
-}
-
 function formatChannelMonitorSmartScheduleDuration(
   duration: number | null
 ): string {
@@ -184,9 +178,8 @@ export function ChannelMonitorSmartScheduleBoard(
   const [rateLimitTarget, setRateLimitTarget] =
     useState<ChannelMonitorSmartScheduleRoute | null>(null)
   const [rateLimitDuration, setRateLimitDuration] = useState('1')
-  const routingAvailable =
-    props.result?.route_snapshot?.available === true &&
-    props.result.route_snapshot.protection_mode !== true
+  const snapshot = props.isError ? undefined : props.result?.route_snapshot
+  const routingAvailable = isSmartScheduleRoutingAvailable(snapshot)
   const routes = useMemo(() => {
     const filtered = filterChannelMonitorSmartScheduleRoutes(
       props.result?.routes ?? EMPTY_ROUTES,
@@ -203,18 +196,13 @@ export function ChannelMonitorSmartScheduleBoard(
     props.result?.routes,
     routingAvailable,
   ])
-  const placements = useMemo(() => {
-    const placed = placeChannelMonitorSmartScheduleRoutes(routes)
-    if (!routingAvailable) {
-      for (const [key, placement] of placed) {
-        placed.set(key, { ...placement, estimatedShare: null })
-      }
-    }
-    return placed
-  }, [routes, routingAvailable])
+  const poolSummaries = useMemo(
+    () => summarizeChannelMonitorSmartSchedulePools(routes, props.groupRatios),
+    [props.groupRatios, routes]
+  )
   const summary = useMemo(
-    () => summarizeChannelMonitorSmartScheduleOverview(routes),
-    [routes]
+    () => summarizeChannelMonitorSmartScheduleOverview(routes, poolSummaries),
+    [routes, poolSummaries]
   )
   const groups = useMemo(
     () =>
@@ -223,10 +211,6 @@ export function ChannelMonitorSmartScheduleBoard(
         props.groupOrder
       ),
     [props.groupOrder, routes]
-  )
-  const poolSummaries = useMemo(
-    () => summarizeChannelMonitorSmartSchedulePools(routes, props.groupRatios),
-    [props.groupRatios, routes]
   )
   const policyByGroup = useMemo(
     () => new Map(props.groupPolicies.map((policy) => [policy.group, policy])),
@@ -256,16 +240,35 @@ export function ChannelMonitorSmartScheduleBoard(
       ),
     [props.result?.business_performance_items]
   )
-  const samplesByModel = useMemo(
-    () =>
-      new Map<string, ChannelMonitorSmartScheduleSampleItem>(
-        (props.result?.sample_items ?? []).map((item) => [
-          channelMonitorSmartScheduleSampleKey(item.channel_id, item.model),
-          item,
-        ])
-      ),
-    [props.result?.sample_items]
-  )
+  const samplesByRoute = useMemo(() => {
+    const samples = new Map<string, ChannelMonitorSmartScheduleSampleItem>()
+    const legacy = new Map<string, ChannelMonitorSmartScheduleSampleItem>()
+    for (const item of props.result?.sample_items ?? []) {
+      if (item.group == null) {
+        legacy.set(`${item.channel_id}\u0000${item.model}`, item)
+      } else {
+        const { channel_id, group, model } = item
+        samples.set(
+          channelMonitorSmartScheduleRouteKey({ channel_id, group, model }),
+          item
+        )
+      }
+    }
+    // Older servers omitted the group and sometimes returned a wildcard model.
+    if (legacy.size > 0) {
+      for (const route of routes) {
+        const key = channelMonitorSmartScheduleRouteKey(route)
+        if (samples.has(key)) continue
+        const item =
+          legacy.get(`${route.channel_id}\u0000${route.model}`) ??
+          legacy.get(
+            `${route.channel_id}\u0000${route.sample_model ?? route.model}`
+          )
+        if (item) samples.set(key, item)
+      }
+    }
+    return samples
+  }, [props.result?.sample_items, routes])
   const stabilityByRoute = useMemo(
     () =>
       new Map<string, ChannelMonitorSmartScheduleRouteStability>(
@@ -396,6 +399,13 @@ export function ChannelMonitorSmartScheduleBoard(
     : (visibleModels[0] ?? '')
   const visiblePool =
     visiblePools.find((pool) => pool.summary.model === visibleModel) ?? null
+  const placements = useMemo(
+    () =>
+      placeChannelMonitorSmartScheduleRoutes(
+        routingAvailable && visiblePool ? visiblePool.routes : EMPTY_ROUTES
+      ),
+    [visiblePool, routingAvailable]
+  )
 
   const updateSelection = (group: string, model: string) => {
     setSelectedGroup(group)
@@ -636,7 +646,8 @@ export function ChannelMonitorSmartScheduleBoard(
       <ChannelMonitorSmartScheduleOverview
         enabled={props.result?.enabled === true}
         summary={summary}
-        snapshot={props.result?.route_snapshot}
+        snapshot={snapshot}
+        realtime={props.result}
         refreshFailed={props.isError && !!props.result}
         stale={stale}
         runDisabled={!props.active || props.isError}
@@ -672,6 +683,7 @@ export function ChannelMonitorSmartScheduleBoard(
       ) : null}
 
       {props.result?.enabled &&
+      routingAvailable &&
       (summary.degradedCount > 0 ||
         summary.failedCount > 0 ||
         summary.probingCount > 0 ||
@@ -786,7 +798,9 @@ export function ChannelMonitorSmartScheduleBoard(
               >
                 {groups.map((group) => {
                   const selected = group === visibleGroup
-                  const warningCount = warningCountByGroup.get(group) ?? 0
+                  const warningCount = routingAvailable
+                    ? (warningCountByGroup.get(group) ?? 0)
+                    : 0
                   return (
                     <button
                       key={group}
@@ -896,11 +910,13 @@ export function ChannelMonitorSmartScheduleBoard(
                               : 'text-muted-foreground'
                           )}
                         >
-                          可调度 {pool.summary.activeCount}/
-                          {pool.summary.participatingCount}
+                          可调度{' '}
+                          {routingAvailable
+                            ? `${pool.summary.activeCount}/${pool.summary.participatingCount}`
+                            : '未知'}
                         </span>
                       </span>
-                      {needsAttention ? (
+                      {routingAvailable && needsAttention ? (
                         <span
                           className='bg-warning size-2 shrink-0 rounded-full'
                           aria-label='需要关注'
@@ -922,8 +938,13 @@ export function ChannelMonitorSmartScheduleBoard(
                 performanceByRoute={performanceByRoute}
                 businessPerformanceByRoute={businessPerformanceByRoute}
                 stabilityByRoute={stabilityByRoute}
-                samplesByModel={samplesByModel}
+                samplesByRoute={samplesByRoute}
                 routingAvailable={routingAvailable}
+                refreshFailed={props.isError}
+                metricsUnavailable={
+                  !!props.result?.metrics_error ||
+                  props.result?.metrics_included === false
+                }
                 realtimeDegraded={props.result?.realtime_degraded === true}
                 updateRouteKey={updateRouteKey}
                 groupPauseKey={groupPauseKey}

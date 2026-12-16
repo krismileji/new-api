@@ -21,6 +21,49 @@ type channelSmartScheduleMonitorReadModel struct {
 	Routes               channelSmartScheduleMonitorRoutes
 	Economics            ChannelSmartScheduleEconomicSnapshot
 	LogicalDegradedRanks []channelLogicalSmartScheduleDegradedRank `json:",omitempty"`
+	LogicalObservations  []channelLogicalScheduleObservation       `json:",omitempty"`
+}
+
+type channelLogicalScheduleObservation struct {
+	LogicalGroupID   int64
+	LogicalRevision  int64
+	GroupName        string
+	ModelName        string
+	ObservationSince int64
+}
+
+func loadChannelLogicalScheduleObservations(db *gorm.DB) ([]channelLogicalScheduleObservation, error) {
+	if !IsLogicalChannelGroupingEnabled() || !db.Migrator().HasTable(&ChannelLogicalSmartScheduleSampleState{}) {
+		return nil, nil
+	}
+	var observations []channelLogicalScheduleObservation
+	err := db.Model(&ChannelLogicalSmartScheduleSampleState{}).
+		Select("logical_group_id", "logical_revision", "group_name", "model_name", "observation_since").
+		Where("observation_since > ?", 0).Find(&observations).Error
+	return observations, err
+}
+
+// A logical candidate shares a reset boundary across its members. A previous
+// revision or a member's independent reset must not change that boundary.
+func applyChannelLogicalScheduleObservations(
+	routes []ChannelSmartScheduleRoute,
+	views map[ChannelSmartScheduleRouteKey]ChannelSmartScheduleRouteRuntimeView,
+	observations []channelLogicalScheduleObservation,
+) {
+	boundaries := make(map[channelLogicalSmartScheduleRouteKey]int64, len(observations))
+	for _, item := range observations {
+		key := channelLogicalSmartScheduleRouteKey{item.LogicalGroupID, item.LogicalRevision, item.GroupName, item.ModelName}
+		boundaries[key] = item.ObservationSince
+	}
+	for index := range routes {
+		route := &routes[index]
+		view := views[channelSmartScheduleRouteKey(route.ChannelId, route.Group, route.Model)]
+		if view.LogicalChannelId <= 0 {
+			continue
+		}
+		key := channelLogicalSmartScheduleRouteKey{view.LogicalChannelId, view.LogicalRevision, route.Group, channelSmartScheduleModelName(route.Model)}
+		route.SharedSamples.ObservationSince = boundaries[key]
+	}
 }
 
 // Internal snapshots must retain fields hidden from the public route JSON.
@@ -95,18 +138,43 @@ func buildChannelSmartScheduleMonitorReadModel(db *gorm.DB, snapshot channelCach
 		states[channelSmartScheduleRouteKey(state.ChannelId, state.GroupName, state.ModelName)] = state
 	}
 	pauses := channelSmartScheduleGroupPauseUntilByKey(snapshot.smartScheduleGroupPauses)
+	// Only the reset boundary belongs to this snapshot. Window samples are
+	// read from Redis on demand, independently of routing publication.
+	observationSince := make(map[channelSmartScheduleModelKey]int64)
+	if db.Migrator().HasTable(&ChannelSmartScheduleModelSampleState{}) {
+		var samples []struct {
+			ChannelId        int
+			ModelName        string
+			ObservationSince int64
+		}
+		if err := db.Model(&ChannelSmartScheduleModelSampleState{}).Select("channel_id", "model_name", "observation_since").
+			Where("observation_since > ?", 0).Find(&samples).Error; err != nil {
+			return nil, err
+		}
+		for _, sample := range samples {
+			key := channelSmartScheduleModelKey{channelId: sample.ChannelId, modelName: channelSmartScheduleModelName(sample.ModelName)}
+			observationSince[key] = sample.ObservationSince
+		}
+	}
+	logicalObservations, err := loadChannelLogicalScheduleObservations(db)
+	if err != nil {
+		return nil, err
+	}
+	result.LogicalObservations = logicalObservations
 	for _, ability := range snapshot.abilities {
 		channel := channels[ability.ChannelId]
 		if channel == nil {
 			continue
 		}
 		key := channelSmartScheduleRouteKey(ability.ChannelId, ability.Group, ability.Model)
+		sampleKey := channelSmartScheduleModelKey{channelId: ability.ChannelId, modelName: channelSmartScheduleModelName(ability.Model)}
 		priority, weight := channelSmartScheduleAbilityRouting(*ability)
 		result.Routes = append(result.Routes, ChannelSmartScheduleRoute{
 			ChannelId: channel.Id, ChannelName: channel.Name, ChannelStatus: channel.Status,
 			ChannelPriority: channel.GetPriority(), ChannelWeight: uint(channel.GetWeight()),
 			Group: ability.Group, Model: ability.Model, Enabled: ability.Enabled, Priority: priority, Weight: weight,
 			TrafficPausedUntil: pauses[key], State: states[key],
+			SharedSamples: ChannelSmartScheduleModelSampleState{ObservationSince: observationSince[sampleKey]},
 		})
 	}
 	result.Economics.GroupRatios = ratio_setting.GetGroupRatioCopy()

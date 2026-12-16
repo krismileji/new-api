@@ -248,10 +248,7 @@ export function channelMonitorSmartScheduleRouteRuntimeParticipates(
   route: ChannelMonitorSmartScheduleRoute
 ) {
   const runtimeState = channelMonitorSmartScheduleRouteRuntimeState(route)
-  return (
-    runtimeState.participation_set &&
-    !runtimeState.excluded
-  )
+  return runtimeState.participation_set && !runtimeState.excluded
 }
 
 export function channelMonitorSmartScheduleRouteIsAvailable(
@@ -344,7 +341,8 @@ export function summarizeChannelMonitorSmartScheduleChannel(
     const runtimePriority =
       channelMonitorSmartScheduleRouteRuntimePriority(route)
     const runtimeWeight = channelMonitorSmartScheduleRouteRuntimeWeight(route)
-    const participates = channelMonitorSmartScheduleRouteRuntimeParticipates(route)
+    const participates =
+      channelMonitorSmartScheduleRouteRuntimeParticipates(route)
     const paused =
       participates &&
       route.enabled &&
@@ -462,7 +460,16 @@ export function groupChannelMonitorSmartScheduleRoutesByChannel(
   return result
 }
 
+type SmartSchedulePoolCandidate = {
+  id: number
+  routes: ChannelMonitorSmartScheduleRoute[]
+  priority: number
+  weight: number
+}
+
 type ChannelMonitorSmartSchedulePoolRoutingSnapshot = {
+  activeCount: number
+  topLayerCandidates: SmartSchedulePoolCandidate[]
   decision: ChannelMonitorSmartScheduleScoreDetails['decision'] | undefined
   historicalDecision:
     | ChannelMonitorSmartScheduleScoreDetails['decision']
@@ -476,52 +483,28 @@ type ChannelMonitorSmartSchedulePoolRoutingSnapshot = {
 function getChannelMonitorSmartSchedulePoolRoutingSnapshot(
   routes: readonly ChannelMonitorSmartScheduleRoute[]
 ): ChannelMonitorSmartSchedulePoolRoutingSnapshot {
-  const candidatesById = new Map<
-    number,
-    {
-      routes: ChannelMonitorSmartScheduleRoute[]
-      activeRoutes: ChannelMonitorSmartScheduleRoute[]
-      priority: number
-      weight: number
+  // As in request selection, remove cooling members before merging a logical
+  // group. An excluded member may still carry the unfiltered group's P/W.
+  const active = routes.filter(channelMonitorSmartScheduleRouteIsActive)
+  const fallback = active.filter((route) => route.degraded_fallback === true)
+  const eligible = fallback.length > 0 ? fallback : active
+  const outsideCooldown = eligible.filter(
+    (route) => !channelMonitorSmartScheduleRouteIsRateLimitCoolingDown(route)
+  )
+  const members = outsideCooldown.length > 0 ? outsideCooldown : eligible
+  const candidatesById = new Map<number, SmartSchedulePoolCandidate>()
+  for (const route of members) {
+    const id = channelMonitorSmartScheduleRouteCandidateChannelId(route)
+    const priority = channelMonitorSmartScheduleRouteRuntimePriority(route)
+    const weight = channelMonitorSmartScheduleRouteRuntimeWeight(route)
+    const candidate = candidatesById.get(id)
+    if (!candidate) {
+      candidatesById.set(id, { id, routes: [route], priority, weight })
+      continue
     }
-  >()
-  for (const route of routes) {
-    const candidateId =
-      channelMonitorSmartScheduleRouteCandidateChannelId(route)
-    const active = channelMonitorSmartScheduleRouteIsActive(route)
-    const candidate = candidatesById.get(candidateId)
-    if (candidate) {
-      candidate.routes.push(route)
-      if (active) {
-        candidate.activeRoutes.push(route)
-        if (candidate.activeRoutes.length === 1) {
-          candidate.priority = channelMonitorSmartScheduleRouteRuntimePriority(
-            route
-          )
-          candidate.weight = channelMonitorSmartScheduleRouteRuntimeWeight(route)
-        } else {
-          candidate.priority = Math.max(
-            candidate.priority,
-            channelMonitorSmartScheduleRouteRuntimePriority(route)
-          )
-          candidate.weight = Math.max(
-            candidate.weight,
-            channelMonitorSmartScheduleRouteRuntimeWeight(route)
-          )
-        }
-      }
-    } else {
-      candidatesById.set(candidateId, {
-        routes: [route],
-        activeRoutes: active ? [route] : [],
-        priority: active
-          ? channelMonitorSmartScheduleRouteRuntimePriority(route)
-          : 0,
-        weight: active
-          ? channelMonitorSmartScheduleRouteRuntimeWeight(route)
-          : 0,
-      })
-    }
+    candidate.routes.push(route)
+    candidate.priority = Math.max(candidate.priority, priority)
+    candidate.weight = Math.max(candidate.weight, weight)
   }
   let historicalDecision:
     | ChannelMonitorSmartScheduleScoreDetails['decision']
@@ -544,26 +527,12 @@ function getChannelMonitorSmartSchedulePoolRoutingSnapshot(
   if (currentDecision) decisionSource = 'current_window'
   else if (historicalDecision) decisionSource = 'last_schedule'
 
-  const activeCandidates = [...candidatesById.values()].filter(
-    (candidate) => candidate.activeRoutes.length > 0
-  )
-  const fallbackCandidates = activeCandidates.filter((candidate) =>
-    candidate.activeRoutes.some((route) => route.degraded_fallback === true)
-  )
-  const candidatesOutsideRateLimitCooldown = activeCandidates.filter(
-    (candidate) =>
-      candidate.activeRoutes.some(
-        (route) => !channelMonitorSmartScheduleRouteIsRateLimitCoolingDown(route)
-      )
-  )
-  let routableCandidates =
-    candidatesOutsideRateLimitCooldown.length > 0
-      ? candidatesOutsideRateLimitCooldown
-      : activeCandidates
-  if (fallbackCandidates.length > 0) routableCandidates = fallbackCandidates
+  const routableCandidates = [...candidatesById.values()]
   const actualHighestPriority = routableCandidates.reduce<number | null>(
     (current, candidate) =>
-      current == null ? candidate.priority : Math.max(current, candidate.priority),
+      current == null
+        ? candidate.priority
+        : Math.max(current, candidate.priority),
     null
   )
   const actualTopLayerCandidates =
@@ -573,20 +542,15 @@ function getChannelMonitorSmartSchedulePoolRoutingSnapshot(
           (candidate) => candidate.priority === actualHighestPriority
         )
   const actualTopLayerChannelIds = actualTopLayerCandidates
-    .map((candidate) =>
-      candidate.routes[0]
-        ? channelMonitorSmartScheduleRouteCandidateChannelId(candidate.routes[0])
-        : 0
-    )
-    .filter((channelId) => channelId > 0)
+    .map((candidate) => candidate.id)
     .sort((first, second) => first - second)
   const recordedTopLayer = [
     ...new Set(
-      (decision?.actual_top_layer_channel_ids ?? []).filter(
-        (channelId) => channelId > 0
-      ).map((channelId) =>
-        channelMonitorSmartScheduleRecordedCandidateId(routes, channelId)
-      )
+      (decision?.actual_top_layer_channel_ids ?? [])
+        .filter((channelId) => channelId > 0)
+        .map((channelId) =>
+          channelMonitorSmartScheduleRecordedCandidateId(routes, channelId)
+        )
     ),
   ].sort((first, second) => first - second)
   const decisionMatchesCurrentRouting =
@@ -597,7 +561,9 @@ function getChannelMonitorSmartSchedulePoolRoutingSnapshot(
     )
   const largestWeight = Math.max(
     0,
-    ...actualTopLayerCandidates.map((candidate) => Math.max(0, candidate.weight))
+    ...actualTopLayerCandidates.map((candidate) =>
+      Math.max(0, candidate.weight)
+    )
   )
   const largestWeightCount = actualTopLayerCandidates.filter(
     (candidate) => Math.max(0, candidate.weight) === largestWeight
@@ -605,29 +571,24 @@ function getChannelMonitorSmartSchedulePoolRoutingSnapshot(
   const weightedPrimary = actualTopLayerCandidates.find(
     (candidate) =>
       actualTopLayerCandidates.length === 1 ||
-      (Math.max(0, candidate.weight) === largestWeight && largestWeightCount === 1)
+      (Math.max(0, candidate.weight) === largestWeight &&
+        largestWeightCount === 1)
   )
-  let actualPrimaryChannelId = weightedPrimary?.routes[0]
-    ? channelMonitorSmartScheduleRouteCandidateChannelId(weightedPrimary.routes[0])
-    : 0
+  let actualPrimaryChannelId = weightedPrimary?.id ?? 0
   if (actualPrimaryChannelId === 0 && decisionMatchesCurrentRouting) {
     const recordedPrimaryChannelId =
       channelMonitorSmartScheduleRecordedCandidateId(
         routes,
         decision?.actual_primary_channel_id ?? 0
       )
-    if (actualTopLayerCandidates.some((candidate) =>
-      candidate.routes.some(
-        (route) =>
-          channelMonitorSmartScheduleRouteCandidateChannelId(route) ===
-          recordedPrimaryChannelId
-      )
-    )) {
+    if (actualTopLayerChannelIds.includes(recordedPrimaryChannelId)) {
       actualPrimaryChannelId = recordedPrimaryChannelId
     }
   }
 
   return {
+    activeCount: members.length,
+    topLayerCandidates: actualTopLayerCandidates,
     decision,
     historicalDecision,
     decisionSource,
@@ -656,45 +617,12 @@ export function placeChannelMonitorSmartScheduleRoutes(
     const snapshot =
       getChannelMonitorSmartSchedulePoolRoutingSnapshot(poolRoutes)
     const actualTopLayerChannelIds = snapshot.actualTopLayerChannelIds
-    const actualTopLayerChannelIdSet = new Set(actualTopLayerChannelIds)
-    const degradedFallback = poolRoutes.some(
-      (route) => route.degraded_fallback === true
-    )
-    const candidatesById = new Map<number, ChannelMonitorSmartScheduleRoute[]>()
-    for (const route of poolRoutes) {
-      const candidateId =
-        channelMonitorSmartScheduleRouteCandidateChannelId(route)
-      const candidateRoutes = candidatesById.get(candidateId)
-      if (candidateRoutes) candidateRoutes.push(route)
-      else candidatesById.set(candidateId, [route])
-    }
-    const candidates = [...candidatesById.entries()]
-      .map(([candidateId, candidateRoutes]) => {
-        const activeRoutes = candidateRoutes.filter(
-          channelMonitorSmartScheduleRouteIsActive
-        )
-        const firstActiveRoute = activeRoutes[0]
-        return {
-          candidateId,
-          routes: candidateRoutes,
-          activeRoutes,
-          priority: firstActiveRoute
-            ? channelMonitorSmartScheduleRouteRuntimePriority(firstActiveRoute)
-            : 0,
-          weight: firstActiveRoute
-            ? channelMonitorSmartScheduleRouteRuntimeWeight(firstActiveRoute)
-            : 0,
-        }
-      })
-      .filter(
-        (candidate) =>
-          actualTopLayerChannelIdSet.has(candidate.candidateId) &&
-          candidate.activeRoutes.length > 0
+    const candidates = snapshot.topLayerCandidates
+    const recordedScoringWinnerChannelId =
+      channelMonitorSmartScheduleRecordedCandidateId(
+        poolRoutes,
+        snapshot.decision?.raw_winner_channel_id ?? 0
       )
-    const recordedScoringWinnerChannelId = channelMonitorSmartScheduleRecordedCandidateId(
-      poolRoutes,
-      snapshot.decision?.raw_winner_channel_id ?? 0
-    )
     const scoringWinnerChannelId = poolRoutes.some(
       (route) =>
         channelMonitorSmartScheduleRouteCandidateChannelId(route) ===
@@ -704,27 +632,16 @@ export function placeChannelMonitorSmartScheduleRoutes(
       ? recordedScoringWinnerChannelId
       : 0
     const totalWeight = candidates.reduce(
-      (total, candidate) =>
-        total + Math.max(0, candidate.weight),
+      (total, candidate) => total + Math.max(0, candidate.weight),
       0
     )
-    const candidateShares = new Map<number, number>()
+    const shares = new Map<string, number>()
     for (const candidate of candidates) {
-      const share =
+      const candidateShare =
         totalWeight > 0
           ? Math.max(0, candidate.weight) / totalWeight
           : 1 / candidates.length
-      candidateShares.set(candidate.candidateId, share)
-    }
-    const shares = new Map<string, number>()
-    for (const candidate of candidates) {
-      const candidateShare = candidateShares.get(candidate.candidateId) ?? 0
-      const membersOutsideCooldown = candidate.activeRoutes.filter(
-        (route) => !channelMonitorSmartScheduleRouteIsRateLimitCoolingDown(route)
-      )
-      const memberRoutes = membersOutsideCooldown.length > 0
-        ? membersOutsideCooldown
-        : candidate.activeRoutes
+      const memberRoutes = candidate.routes
       const totalMemberWeight = memberRoutes.reduce(
         (total, route) =>
           total +
@@ -734,11 +651,7 @@ export function placeChannelMonitorSmartScheduleRoutes(
           ),
         0
       )
-      for (const route of candidate.routes) {
-        if (!memberRoutes.includes(route)) {
-          shares.set(channelMonitorSmartScheduleRouteKey(route), 0)
-          continue
-        }
+      for (const route of memberRoutes) {
         const memberWeight = Math.max(
           0,
           channelMonitorSmartScheduleRouteCandidateMemberWeight(route)
@@ -769,9 +682,7 @@ export function placeChannelMonitorSmartScheduleRoutes(
       const candidateChannelId =
         channelMonitorSmartScheduleRouteCandidateChannelId(route)
       const routeShare = shares.get(channelMonitorSmartScheduleRouteKey(route))
-      const isActualTopLayer =
-        actualTopLayerChannelIdSet.has(candidateChannelId) &&
-        (!degradedFallback || (routeShare ?? 0) > 0)
+      const isActualTopLayer = routeShare != null
       if (!channelMonitorSmartScheduleRouteRuntimeParticipates(route)) {
         role = 'excluded'
         estimatedShare = 0
@@ -819,7 +730,9 @@ export function getChannelMonitorSmartScheduleRouteDisplayStatus(
   if (!route.enabled || route.channel_status !== CHANNEL_STATUS.ENABLED) {
     return 'unavailable'
   }
-  if (!channelMonitorSmartScheduleRouteRuntimeParticipates(route)) return 'excluded'
+  if (!channelMonitorSmartScheduleRouteRuntimeParticipates(route)) {
+    return 'excluded'
+  }
   if (channelMonitorSmartScheduleRouteIsTrafficPaused(route)) return 'paused'
   if (channelMonitorSmartScheduleRouteIsRateLimitCoolingDown(route)) {
     return 'rate_limited'
@@ -927,7 +840,8 @@ export function summarizeChannelMonitorSmartSchedulePools(
     const poolRoutes = routesByPool.get(key)
     if (poolRoutes) poolRoutes.push(route)
     else routesByPool.set(key, [route])
-    const participates = channelMonitorSmartScheduleRouteRuntimeParticipates(route)
+    const participates =
+      channelMonitorSmartScheduleRouteRuntimeParticipates(route)
     const paused =
       participates &&
       route.enabled &&
@@ -943,7 +857,7 @@ export function summarizeChannelMonitorSmartSchedulePools(
         model: route.model,
         routeCount: 1,
         participatingCount: participates ? 1 : 0,
-        activeCount: active ? 1 : 0,
+        activeCount: 0,
         pausedCount: paused ? 1 : 0,
         priorityMin: runtimePriority,
         priorityMax: runtimePriority,
@@ -983,7 +897,6 @@ export function summarizeChannelMonitorSmartSchedulePools(
     }
     existing.routeCount += 1
     if (participates) existing.participatingCount += 1
-    if (active) existing.activeCount += 1
     if (paused) existing.pausedCount += 1
     existing.priorityMin = Math.min(existing.priorityMin, runtimePriority)
     existing.priorityMax = Math.max(existing.priorityMax, runtimePriority)
@@ -1016,16 +929,14 @@ export function summarizeChannelMonitorSmartSchedulePools(
     const poolRoutes = routesByPool.get(key) ?? []
     const snapshot =
       getChannelMonitorSmartSchedulePoolRoutingSnapshot(poolRoutes)
-    const topLayerChannelIdSet = new Set(snapshot.actualTopLayerChannelIds)
-    const topLayerRoutes = poolRoutes.filter((route) =>
-      topLayerChannelIdSet.has(
-        channelMonitorSmartScheduleRouteCandidateChannelId(route)
-      ) && channelMonitorSmartScheduleRouteIsActive(route)
+    const topLayerRoutes = snapshot.topLayerCandidates.flatMap(
+      (candidate) => candidate.routes
     )
-    const scoringWinnerChannelId = channelMonitorSmartScheduleRecordedCandidateId(
-      poolRoutes,
-      snapshot.decision?.raw_winner_channel_id ?? 0
-    )
+    const scoringWinnerChannelId =
+      channelMonitorSmartScheduleRecordedCandidateId(
+        poolRoutes,
+        snapshot.decision?.raw_winner_channel_id ?? 0
+      )
     const historicalScoringWinnerChannelId =
       channelMonitorSmartScheduleRecordedCandidateId(
         poolRoutes,
@@ -1033,26 +944,25 @@ export function summarizeChannelMonitorSmartSchedulePools(
       )
     return {
       ...summary,
+      activeCount: snapshot.activeCount,
       topPriority: snapshot.actualHighestPriority,
       candidateCount: snapshot.actualTopLayerChannelIds.length,
-      scoringWinnerChannelId:
-        poolRoutes.some(
-          (route) =>
-            channelMonitorSmartScheduleRouteCandidateChannelId(route) ===
-              scoringWinnerChannelId &&
-            channelMonitorSmartScheduleRouteIsActive(route)
-        )
-          ? scoringWinnerChannelId
-          : 0,
-      historicalScoringWinnerChannelId:
-        poolRoutes.some(
-          (route) =>
-            channelMonitorSmartScheduleRouteCandidateChannelId(route) ===
-              historicalScoringWinnerChannelId &&
-            channelMonitorSmartScheduleRouteIsActive(route)
-        )
-          ? historicalScoringWinnerChannelId
-          : 0,
+      scoringWinnerChannelId: poolRoutes.some(
+        (route) =>
+          channelMonitorSmartScheduleRouteCandidateChannelId(route) ===
+            scoringWinnerChannelId &&
+          channelMonitorSmartScheduleRouteIsActive(route)
+      )
+        ? scoringWinnerChannelId
+        : 0,
+      historicalScoringWinnerChannelId: poolRoutes.some(
+        (route) =>
+          channelMonitorSmartScheduleRouteCandidateChannelId(route) ===
+            historicalScoringWinnerChannelId &&
+          channelMonitorSmartScheduleRouteIsActive(route)
+      )
+        ? historicalScoringWinnerChannelId
+        : 0,
       scoringWinnerSource: snapshot.decisionSource,
       actualPrimaryChannelId: snapshot.actualPrimaryChannelId,
       actualHighestPriority: snapshot.actualHighestPriority,
@@ -1142,10 +1052,23 @@ export function getChannelMonitorSmartSchedulePoolStatus(pool: {
 }
 
 export function summarizeChannelMonitorSmartScheduleOverview(
-  routes: readonly ChannelMonitorSmartScheduleRoute[]
+  routes: readonly ChannelMonitorSmartScheduleRoute[],
+  pools: readonly ChannelMonitorSmartSchedulePoolSummary[] = summarizeChannelMonitorSmartSchedulePools(
+    routes
+  )
 ): ChannelMonitorSmartScheduleOverviewSummary {
   const channels = new Set<number>()
   const groups = new Set<string>()
+  let lastScheduleTime = 0
+  for (const route of routes) {
+    channels.add(route.channel_id)
+    groups.add(route.group)
+    lastScheduleTime = Math.max(
+      lastScheduleTime,
+      channelMonitorSmartScheduleRouteRuntimeState(route).last_schedule_time
+    )
+  }
+
   let participatingCount = 0
   let activeCount = 0
   let pausedCount = 0
@@ -1153,49 +1076,15 @@ export function summarizeChannelMonitorSmartScheduleOverview(
   let probingCount = 0
   let insufficientSampleCount = 0
   let failedCount = 0
-  let lastScheduleTime = 0
-  for (const route of routes) {
-    channels.add(route.channel_id)
-    groups.add(route.group)
-    const runtimeState = channelMonitorSmartScheduleRouteRuntimeState(route)
-    lastScheduleTime = Math.max(
-      lastScheduleTime,
-      runtimeState.last_schedule_time
-    )
-    const participates = channelMonitorSmartScheduleRouteRuntimeParticipates(route)
-    if (participates) {
-      participatingCount += 1
-    }
-    const available =
-      participates && channelMonitorSmartScheduleRouteIsAvailable(route)
-    const active = channelMonitorSmartScheduleRouteIsActive(route)
-    if (
-      participates &&
-      route.enabled &&
-      route.channel_status === CHANNEL_STATUS.ENABLED &&
-      channelMonitorSmartScheduleRouteIsTrafficPaused(route)
-    ) {
-      pausedCount += 1
-    }
-    if (active) activeCount += 1
-    if (available && runtimeState.stability_state === 'degraded') {
-      degradedCount += 1
-    }
-    if (active && runtimeState.stability_state === 'probing') {
-      probingCount += 1
-    }
-    if (
-      active &&
-      (runtimeState.temporary_traffic_kind === 'insufficient_samples' ||
-        runtimeState.temporary_traffic_kind === 'adaptive_sampling')
-    ) {
-      insufficientSampleCount += 1
-    }
-    if (active && runtimeState.last_schedule_status === 'failed') {
-      failedCount += 1
-    }
+  for (const pool of pools) {
+    participatingCount += pool.participatingCount
+    activeCount += pool.activeCount
+    pausedCount += pool.pausedCount
+    degradedCount += pool.degradedCount
+    probingCount += pool.probingCount
+    insufficientSampleCount += pool.insufficientSampleCount
+    failedCount += pool.failedCount
   }
-  const pools = summarizeChannelMonitorSmartSchedulePools(routes)
   return {
     routeCount: routes.length,
     participatingCount,

@@ -41,6 +41,7 @@ local channel_id = ARGV[6]
 local model_name = ARGV[7]
 local retention_minutes = tonumber(ARGV[8])
 local index_member = ARGV[9]
+local version = ARGV[10]
 
 redis.call('SETNX', started_at_key, tostring(now))
 local projection_started_at = tonumber(redis.call('GET', started_at_key) or tostring(now))
@@ -62,20 +63,18 @@ if limit_cutoff_at < cutoff then
 end
 
 redis.call('ZREMRANGEBYSCORE', samples_key, '-inf', '(' .. tostring(cutoff))
-for index = 10, #ARGV, 2 do
-  redis.call('ZADD', samples_key, tonumber(ARGV[index]), ARGV[index + 1])
+for index = 11, #ARGV, 2 do
+  local occurred_at = tonumber(ARGV[index])
+  if occurred_at >= cutoff then
+    redis.call('ZADD', samples_key, occurred_at, ARGV[index + 1])
+  end
 end
 
 local sample_count = redis.call('ZCARD', samples_key)
 if sample_count > sample_limit then
   local excess = sample_count - sample_limit
-  local removed = redis.call('ZRANGE', samples_key, 0, excess - 1, 'WITHSCORES')
-  for index = 2, #removed, 2 do
-    local removed_at = tonumber(removed[index])
-    if removed_at > limit_cutoff_at then
-      limit_cutoff_at = removed_at
-    end
-  end
+  local removed = redis.call('ZRANGE', samples_key, excess - 1, excess - 1, 'WITHSCORES')
+  limit_cutoff_at = math.max(limit_cutoff_at, tonumber(removed[2]))
   redis.call('ZREMRANGEBYRANK', samples_key, 0, excess - 1)
 end
 
@@ -95,6 +94,7 @@ redis.call('HSET', meta_key,
   'coverage_floor', tostring(coverage_floor),
   'limit_cutoff_at', tostring(limit_cutoff_at),
   'projection_started_at', tostring(projection_started_at),
+  'version', version,
   'updated_at', tostring(now))
 redis.call('EXPIRE', samples_key, ttl_seconds)
 redis.call('EXPIRE', meta_key, ttl_seconds)
@@ -102,6 +102,38 @@ redis.call('ZREMRANGEBYSCORE', index_key, '-inf', tostring(now * 1000))
 redis.call('ZADD', index_key, index_expires_at, index_member)
 return {limit_cutoff_at, coverage_floor, projection_started_at}
 `)
+
+// A refresh may overlap a worker write or another reader applying a change
+// in retention. Never apply cleanup computed from an older window.
+const channelMonitorRedisRouteHealthPrune = `
+local samples, meta, index = KEYS[1], KEYS[2], KEYS[3]
+if redis.call('EXISTS', meta) == 0 or (redis.call('HGET', meta, 'version') or '') ~= ARGV[1] then
+  return 0
+end
+local previous_retention = redis.call('HGET', meta, 'retention_minutes')
+redis.call('ZREMRANGEBYSCORE', samples, '-inf', '(' .. ARGV[2])
+for i = 8, #ARGV, 1000 do
+  redis.call('ZREM', samples, unpack(ARGV, i, math.min(i + 999, #ARGV)))
+end
+if redis.call('ZCARD', samples) == 0 then
+  redis.call('DEL', meta)
+  redis.call('ZREM', index, samples)
+else
+  if previous_retention ~= ARGV[3] then
+    local last_write = tonumber(redis.call('HGET', meta, 'updated_at') or '0')
+    local expires = last_write + tonumber(ARGV[3]) * 60
+    local ttl = last_write - tonumber(ARGV[2])
+    if ttl > 0 then
+      redis.call('EXPIRE', samples, ttl)
+      redis.call('EXPIRE', meta, ttl)
+      redis.call('ZADD', index, expires * 1000, samples)
+    end
+  end
+  redis.call('HSET', meta, 'retention_minutes', ARGV[3], 'sample_limit', ARGV[4],
+    'coverage_floor', ARGV[5], 'limit_cutoff_at', ARGV[6], 'version', ARGV[7])
+end
+return 1
+`
 
 var ErrChannelMonitorRedisRouteHealthUnavailable = errors.New("渠道监控 Redis 路由健康窗口不可用")
 
@@ -180,6 +212,7 @@ type ChannelMonitorRedisRouteHealthRouteKey struct {
 
 type ChannelMonitorRedisRouteHealthWindowBatch struct {
 	Windows             map[ChannelMonitorRedisRouteHealthRouteKey]ChannelMonitorRedisRouteHealthWindow
+	RetentionStart      int64
 	CoverageStart       int64
 	ProjectionStartedAt int64
 }
@@ -332,6 +365,20 @@ func newChannelMonitorRedisRouteHealthProjection(
 	return projection, nil
 }
 
+// ChannelMonitorRouteHealthModelName keeps the projection and runtime protection
+// on the same key. Explicitly selected models and probe targets may contain
+// modifiers themselves. Only infer a base model for unattributed business events.
+func ChannelMonitorRouteHealthModelName(event *model.ChannelMonitorEvent) string {
+	if matched := event.Routing.MatchedPoolModel(); matched != "" {
+		return ratio_setting.FormatMatchingModelName(matched)
+	}
+	name := strings.TrimSpace(event.ModelName)
+	if event.Source == model.ChannelMonitorEventSourceBusiness {
+		return ratio_setting.RoutingMatchModelName(name)
+	}
+	return ratio_setting.FormatMatchingModelName(name)
+}
+
 func (projection *ChannelMonitorRedisRouteHealthProjection) HandleChannelMonitorEvents(
 	ctx context.Context,
 	events []model.ChannelMonitorEvent,
@@ -351,7 +398,7 @@ func (projection *ChannelMonitorRedisRouteHealthProjection) HandleChannelMonitor
 		if err := event.Validate(); err != nil {
 			return err
 		}
-		modelName := ratio_setting.FormatMatchingModelName(strings.TrimSpace(event.ModelName))
+		modelName := ChannelMonitorRouteHealthModelName(&event)
 		if (!event.SchedulingEligible && event.Source != model.ChannelMonitorEventSourceBusiness) || event.ChannelId <= 0 || modelName == "" {
 			continue
 		}
@@ -411,6 +458,7 @@ func (projection *ChannelMonitorRedisRouteHealthProjection) updateRoute(
 		key.modelName,
 		settings.RetentionMinutes,
 		windowKey,
+		common.GetUUID(),
 	}
 	for _, sample := range incoming {
 		payload, err := common.Marshal(sample)
@@ -459,16 +507,12 @@ func (projection *ChannelMonitorRedisRouteHealthProjection) GetRouteHealthWindow
 		return ChannelMonitorRedisRouteHealthWindowBatch{}, ErrChannelMonitorRedisRouteHealthUnavailable
 	}
 	limits := projection.batchLimitsFn()
-	if len(routes) > limits.maxRoutes {
-		return ChannelMonitorRedisRouteHealthWindowBatch{}, fmt.Errorf(
-			"Redis 路由健康批量查询路由数超过上限 %d", limits.maxRoutes,
-		)
-	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	normalizedRoutes := make([]ChannelMonitorRedisRouteHealthRouteKey, 0, len(routes))
-	seen := make(map[ChannelMonitorRedisRouteHealthRouteKey]struct{}, len(routes))
+	capacity := min(len(routes), limits.maxRoutes)
+	normalizedRoutes := make([]ChannelMonitorRedisRouteHealthRouteKey, 0, capacity)
+	seen := make(map[ChannelMonitorRedisRouteHealthRouteKey]struct{}, capacity)
 	for _, route := range routes {
 		key, valid := NewChannelMonitorRedisRouteHealthRouteKey(route.ChannelID, route.ModelName)
 		if !valid {
@@ -476,6 +520,11 @@ func (projection *ChannelMonitorRedisRouteHealthProjection) GetRouteHealthWindow
 		}
 		if _, exists := seen[key]; exists {
 			continue
+		}
+		if len(normalizedRoutes) >= limits.maxRoutes {
+			return ChannelMonitorRedisRouteHealthWindowBatch{}, fmt.Errorf(
+				"Redis 路由健康批量查询路由数超过上限 %d", limits.maxRoutes,
+			)
 		}
 		seen[key] = struct{}{}
 		normalizedRoutes = append(normalizedRoutes, key)
@@ -489,12 +538,14 @@ func (projection *ChannelMonitorRedisRouteHealthProjection) GetRouteHealthWindow
 	}
 	settings := projection.settingsFn()
 	cutoff := now.Add(-time.Duration(settings.RetentionMinutes) * time.Minute).Unix()
+	// Expired members must not consume the active-window sample budget.
+	active := &redis.ZRangeBy{Min: strconv.FormatInt(cutoff, 10), Max: "+inf", Count: int64(limits.maxSamples) + 1}
 	type routeReadCommands struct {
 		key            ChannelMonitorRedisRouteHealthRouteKey
 		windowKey      string
 		metaKey        string
 		metaCommand    *redis.StringStringMapCmd
-		samplesCommand *redis.ZSliceCmd
+		samplesCommand *redis.StringSliceCmd
 	}
 	commands := make([]routeReadCommands, len(normalizedRoutes))
 	var startedAtCommand *redis.StringCmd
@@ -510,7 +561,7 @@ func (projection *ChannelMonitorRedisRouteHealthProjection) GetRouteHealthWindow
 				// Read one sentinel sample beyond the configured budget.  Using
 				// ZRANGE ... -1 would materialize an unbounded sorted set before
 				// the length check below could reject it.
-				samplesCommand: pipe.ZRangeWithScores(ctx, windowKey, 0, int64(limits.maxSamples)),
+				samplesCommand: pipe.ZRangeByScore(ctx, windowKey, active),
 			}
 		}
 		return nil
@@ -521,6 +572,7 @@ func (projection *ChannelMonitorRedisRouteHealthProjection) GetRouteHealthWindow
 	projectionStartedAt, _ := startedAtCommand.Int64()
 	result := ChannelMonitorRedisRouteHealthWindowBatch{
 		Windows:             make(map[ChannelMonitorRedisRouteHealthRouteKey]ChannelMonitorRedisRouteHealthWindow, len(commands)),
+		RetentionStart:      cutoff,
 		CoverageStart:       max(cutoff, projectionStartedAt),
 		ProjectionStartedAt: projectionStartedAt,
 	}
@@ -555,11 +607,7 @@ func (projection *ChannelMonitorRedisRouteHealthProjection) GetRouteHealthWindow
 				"Redis 路由健康批量查询样本数超过上限 %d", limits.maxSamples,
 			)
 		}
-		for _, item := range stored {
-			member, ok := item.Member.(string)
-			if !ok {
-				return ChannelMonitorRedisRouteHealthWindowBatch{}, errors.New("Redis 路由健康样本格式无效")
-			}
+		for _, member := range stored {
 			totalPayloadBytes += len(member)
 			if totalPayloadBytes > limits.maxPayloadBytes {
 				return ChannelMonitorRedisRouteHealthWindowBatch{}, fmt.Errorf(
@@ -570,24 +618,16 @@ func (projection *ChannelMonitorRedisRouteHealthProjection) GetRouteHealthWindow
 		}
 	}
 
-	type storedSample struct {
-		member string
-		sample ChannelMonitorRedisRouteHealthSample
-	}
 	type routeCleanup struct {
-		windowKey     string
-		metaKey       string
-		removeMembers []interface{}
-		deleteWindow  bool
-		removeIndex   bool
-		updateMeta    map[string]interface{}
+		windowKey string
+		metaKey   string
+		args      []any
 	}
 	cleanups := make([]routeCleanup, 0)
 	for _, command := range commands {
 		meta, _ := command.metaCommand.Result()
 		stored, _ := command.samplesCommand.Result()
-		if len(stored) == 0 {
-			cleanups = append(cleanups, routeCleanup{windowKey: command.windowKey, removeIndex: true})
+		if len(stored) == 0 && len(meta) == 0 {
 			continue
 		}
 		if meta["channel_id"] != strconv.Itoa(command.key.ChannelID) || meta["model_name"] != command.key.ModelName {
@@ -612,69 +652,62 @@ func (projection *ChannelMonitorRedisRouteHealthProjection) GetRouteHealthWindow
 			limitCutoffAt = 0
 		}
 
-		byEventID := make(map[string]storedSample, len(stored))
-		removeMembers := make([]interface{}, 0)
-		for _, item := range stored {
-			member := item.Member.(string)
-			var sample ChannelMonitorRedisRouteHealthSample
-			if unmarshalErr := common.Unmarshal([]byte(member), &sample); unmarshalErr != nil {
+		type storedEvent struct {
+			index  int
+			member string
+		}
+		byEventID := make(map[string]storedEvent, len(stored))
+		var removeMembers []any
+		samples := make([]ChannelMonitorRedisRouteHealthSample, 0, len(stored))
+		for _, member := range stored {
+			index := len(samples)
+			samples = append(samples, ChannelMonitorRedisRouteHealthSample{})
+			sample := &samples[index]
+			if unmarshalErr := common.UnmarshalJsonStr(member, sample); unmarshalErr != nil {
 				return ChannelMonitorRedisRouteHealthWindowBatch{}, fmt.Errorf(
 					"解析 Redis 路由健康样本失败: %w", unmarshalErr,
 				)
 			}
 			if sample.OccurredAt < cutoff {
 				removeMembers = append(removeMembers, member)
+				samples = samples[:index]
 				continue
 			}
-			candidate := storedSample{member: member, sample: sample}
 			if existing, exists := byEventID[sample.EventID]; exists {
-				if channelMonitorRedisRouteHealthSampleCanonicalLess(sample, existing.sample) {
+				if channelMonitorRedisRouteHealthSampleCanonicalLess(*sample, samples[existing.index]) {
 					removeMembers = append(removeMembers, existing.member)
-					byEventID[sample.EventID] = candidate
+					samples[existing.index] = *sample
+					byEventID[sample.EventID] = storedEvent{existing.index, member}
 				} else {
 					removeMembers = append(removeMembers, member)
 				}
+				samples = samples[:index]
 				continue
 			}
-			byEventID[sample.EventID] = candidate
+			byEventID[sample.EventID] = storedEvent{index, member}
 		}
-		ordered := make([]storedSample, 0, len(byEventID))
-		for _, item := range byEventID {
-			ordered = append(ordered, item)
-		}
-		sort.SliceStable(ordered, func(i, j int) bool {
-			return channelMonitorRedisRouteHealthSampleCanonicalLess(ordered[i].sample, ordered[j].sample)
+		sort.SliceStable(samples, func(i, j int) bool {
+			return channelMonitorRedisRouteHealthSampleCanonicalLess(samples[i], samples[j])
 		})
-		if len(ordered) > settings.SampleLimit {
-			excess := len(ordered) - settings.SampleLimit
-			for _, item := range ordered[:excess] {
-				removeMembers = append(removeMembers, item.member)
-				limitCutoffAt = max(limitCutoffAt, item.sample.OccurredAt)
+		if len(samples) > settings.SampleLimit {
+			excess := len(samples) - settings.SampleLimit
+			for _, sample := range samples[:excess] {
+				removeMembers = append(removeMembers, byEventID[sample.EventID].member)
+				limitCutoffAt = max(limitCutoffAt, sample.OccurredAt)
 			}
-			ordered = ordered[excess:]
+			samples = samples[excess:]
 		}
-		if len(ordered) == 0 {
+		if len(samples) == 0 || len(removeMembers) > 0 || previousRetention != settings.RetentionMinutes {
+			args := []any{meta["version"], cutoff, settings.RetentionMinutes, settings.SampleLimit,
+				coverageFloor, limitCutoffAt, common.GetUUID()}
 			cleanups = append(cleanups, routeCleanup{
-				windowKey: command.windowKey, metaKey: command.metaKey, deleteWindow: true, removeIndex: true,
+				windowKey: command.windowKey,
+				metaKey:   command.metaKey,
+				args:      append(args, removeMembers...),
 			})
+		}
+		if len(samples) == 0 {
 			continue
-		}
-		if len(removeMembers) > 0 || previousRetention != settings.RetentionMinutes {
-			cleanups = append(cleanups, routeCleanup{
-				windowKey:     command.windowKey,
-				metaKey:       command.metaKey,
-				removeMembers: removeMembers,
-				updateMeta: map[string]interface{}{
-					"retention_minutes": settings.RetentionMinutes,
-					"sample_limit":      settings.SampleLimit,
-					"coverage_floor":    coverageFloor,
-					"limit_cutoff_at":   limitCutoffAt,
-				},
-			})
-		}
-		samples := make([]ChannelMonitorRedisRouteHealthSample, len(ordered))
-		for index, item := range ordered {
-			samples[index] = item.sample
 		}
 		coverageStart := max(cutoff, routeProjectionStartedAt)
 		coverageStart = max(coverageStart, coverageFloor)
@@ -698,18 +731,9 @@ func (projection *ChannelMonitorRedisRouteHealthProjection) GetRouteHealthWindow
 	if len(cleanups) > 0 {
 		_, err = projection.client.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
 			for _, cleanup := range cleanups {
-				if cleanup.deleteWindow {
-					pipe.Del(ctx, cleanup.windowKey, cleanup.metaKey)
-				}
-				if len(cleanup.removeMembers) > 0 {
-					pipe.ZRem(ctx, cleanup.windowKey, cleanup.removeMembers...)
-				}
-				if cleanup.updateMeta != nil {
-					pipe.HSet(ctx, cleanup.metaKey, cleanup.updateMeta)
-				}
-				if cleanup.removeIndex {
-					pipe.ZRem(ctx, channelMonitorRedisRouteHealthIndexKey, cleanup.windowKey)
-				}
+				pipe.Eval(ctx, channelMonitorRedisRouteHealthPrune, []string{
+					cleanup.windowKey, cleanup.metaKey, channelMonitorRedisRouteHealthIndexKey,
+				}, cleanup.args...)
 			}
 			return nil
 		})
@@ -769,8 +793,16 @@ func (projection *ChannelMonitorRedisRouteHealthProjection) ListRouteHealthWindo
 		channelID, parseErr := strconv.Atoi(meta["channel_id"])
 		modelName := meta["model_name"]
 		if parseErr != nil || channelID <= 0 || modelName == "" {
-			if removeErr := projection.removeCorruptRouteHealthIndexEntry(ctx, key); removeErr != nil {
-				return nil, removeErr
+			// Another projection may have restored the route since HGETALL.
+			err := projection.client.Eval(ctx, `
+local id = tonumber(redis.call('HGET', KEYS[2], 'channel_id') or '')
+local model = redis.call('HGET', KEYS[2], 'model_name')
+if id and id > 0 and math.floor(id) == id and model and model ~= '' then return 0 end
+redis.call('DEL', KEYS[1], KEYS[2])
+return redis.call('ZREM', KEYS[3], KEYS[1])
+`, []string{key, channelMonitorRedisRouteHealthMetaKeyFromWindowKey(key), channelMonitorRedisRouteHealthIndexKey}).Err()
+			if err != nil {
+				return nil, err
 			}
 			continue
 		}
@@ -789,34 +821,6 @@ func (projection *ChannelMonitorRedisRouteHealthProjection) ListRouteHealthWindo
 		return result[i].Snapshot.ChannelID < result[j].Snapshot.ChannelID
 	})
 	return result, nil
-}
-
-func (projection *ChannelMonitorRedisRouteHealthProjection) removeMissingRouteHealthIndexEntry(
-	ctx context.Context,
-	windowKey string,
-) error {
-	exists, err := projection.client.Exists(ctx, windowKey).Result()
-	if err != nil || exists > 0 {
-		return err
-	}
-	_, err = projection.client.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
-		pipe.Del(ctx, channelMonitorRedisRouteHealthMetaKeyFromWindowKey(windowKey))
-		pipe.ZRem(ctx, channelMonitorRedisRouteHealthIndexKey, windowKey)
-		return nil
-	})
-	return err
-}
-
-func (projection *ChannelMonitorRedisRouteHealthProjection) removeCorruptRouteHealthIndexEntry(
-	ctx context.Context,
-	windowKey string,
-) error {
-	_, err := projection.client.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
-		pipe.Del(ctx, windowKey, channelMonitorRedisRouteHealthMetaKeyFromWindowKey(windowKey))
-		pipe.ZRem(ctx, channelMonitorRedisRouteHealthIndexKey, windowKey)
-		return nil
-	})
-	return err
 }
 
 func channelMonitorRedisRouteHealthSampleFromEvent(event model.ChannelMonitorEvent) ChannelMonitorRedisRouteHealthSample {

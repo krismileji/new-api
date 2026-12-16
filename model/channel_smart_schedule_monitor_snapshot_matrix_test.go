@@ -65,7 +65,8 @@ func setupChannelSmartScheduleMonitorSnapshotMatrixDB(t *testing.T, engine strin
 		tables := []any{
 			&Option{}, &Channel{}, &Ability{}, &ChannelRatioMonitor{},
 			&ChannelSmartScheduleRouteState{}, &ChannelSmartScheduleGroupPause{},
-			&ChannelSmartScheduleModelSampleState{},
+			&ChannelSmartScheduleModelSampleState{}, &ChannelLogicalSmartScheduleSampleState{},
+			&ChannelLogicalGroup{}, &ChannelLogicalGroupMember{}, &ChannelLogicalSmartScheduleRouteState{},
 		}
 		for _, table := range tables {
 			require.False(t, db.Migrator().HasTable(table), "matrix database must be empty")

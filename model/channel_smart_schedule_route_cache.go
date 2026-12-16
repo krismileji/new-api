@@ -2,6 +2,7 @@ package model
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -351,12 +352,6 @@ func getRandomSatisfiedChannelByAbilityWithTrafficPolicy(
 	options ChannelSelectionOptions,
 	trafficPolicy *channelSmartScheduleTrafficPolicy,
 ) (*Channel, bool, error) {
-	if IsLogicalChannelGroupingEnabled() && trafficPolicy != nil &&
-		trafficPolicy.managesAnyPool(group, channelSmartScheduleRouteModelNames(modelName)) &&
-		logicalChannelRuntimeCache == nil &&
-		channelSmartScheduleRouteNeedsRuntime(group, channelSmartScheduleRouteModelNames(modelName)) {
-		return nil, true, ErrLogicalChannelRuntimeUnavailable
-	}
 	if channelSmartScheduleRouteCache == nil {
 		if trafficPolicy != nil && trafficPolicy.managesAnyPool(
 			group, channelSmartScheduleRouteModelNames(modelName),
@@ -364,6 +359,12 @@ func getRandomSatisfiedChannelByAbilityWithTrafficPolicy(
 			return nil, true, nil
 		}
 		return nil, false, nil
+	}
+	if logicalChannelRuntimeCache == nil && trafficPolicy != nil && IsLogicalChannelGroupingEnabled() {
+		names := channelSmartScheduleRouteModelNames(modelName)
+		if trafficPolicy.managesAnyPool(group, names) && channelSmartScheduleRouteNeedsRuntime(group, names) {
+			return nil, true, ErrLogicalChannelRuntimeUnavailable
+		}
 	}
 	selectionModelName := modelName
 	managedPool := trafficPolicy != nil && trafficPolicy.managesPool(group, selectionModelName)
@@ -373,67 +374,62 @@ func getRandomSatisfiedChannelByAbilityWithTrafficPolicy(
 	)
 	if len(routes) == 0 {
 		normalizedModel := ratio_setting.RoutingMatchModelName(modelName)
-		selectionModelName = normalizedModel
-		managedPool = trafficPolicy != nil && trafficPolicy.managesPool(group, selectionModelName)
-		routes = prepareChannelSmartScheduleCachedRoutes(
-			channelSmartScheduleRouteCache[group][selectionModelName], group, selectionModelName,
-			modelName, requestPath, options, trafficPolicy, retry > 0, managedPool,
-		)
-	}
-	if len(routes) == 0 {
-		if !options.smartScheduleDegradedFallback && trafficPolicy.managesAnyPool(group, channelSmartScheduleRouteModelNames(modelName)) {
+		exactManaged := managedPool
+		if normalizedModel != "" && normalizedModel != modelName {
+			selectionModelName = normalizedModel
+			managedPool = trafficPolicy.managesPool(group, selectionModelName)
+			routes = prepareChannelSmartScheduleCachedRoutes(
+				channelSmartScheduleRouteCache[group][selectionModelName], group, selectionModelName,
+				modelName, requestPath, options, trafficPolicy, retry > 0, managedPool,
+			)
+		}
+		if len(routes) == 0 && retry <= 0 && !options.smartScheduleDegradedFallback && (exactManaged || managedPool) {
 			options.smartScheduleDegradedFallback = true
 			return getRandomSatisfiedChannelByAbilityWithTrafficPolicy(group, modelName, retry, requestPath, options, trafficPolicy)
 		}
+	}
+	if len(routes) == 0 {
 		return nil, true, nil
 	}
 
-	priorities := make([]int64, 0)
-	seenPriorities := make(map[int64]struct{})
-	for _, route := range routes {
-		priority, _ := channelSmartScheduleCachedRouteRouting(route, managedPool)
-		if _, exists := seenPriorities[priority]; exists {
-			continue
+	// Only priority-based retries need a sorted list of distinct layers.
+	// On a first attempt track the highest effective layer as we go.
+	targetPriority, _ := channelSmartScheduleCachedRouteRouting(routes[0], managedPool)
+	if retry > 0 {
+		priorities := make([]int64, 0)
+		seen := make(map[int64]struct{})
+		for i := range routes {
+			priority, _ := channelSmartScheduleCachedRouteRouting(routes[i], managedPool)
+			if _, ok := seen[priority]; ok {
+				continue
+			}
+			seen[priority] = struct{}{}
+			priorities = append(priorities, priority)
 		}
-		seenPriorities[priority] = struct{}{}
-		priorities = append(priorities, priority)
+		slices.Sort(priorities)
+		targetPriority = priorities[max(0, len(priorities)-1-retry)]
 	}
-	sort.Slice(priorities, func(i int, j int) bool { return priorities[i] > priorities[j] })
-	if retry >= len(priorities) {
-		retry = len(priorities) - 1
-	}
-	targetPriority := priorities[retry]
-	targetRoutes := make([]channelSmartScheduleCachedRoute, 0, len(routes))
-	for _, route := range routes {
-		priority, _ := channelSmartScheduleCachedRouteRouting(route, managedPool)
-		if priority != targetPriority {
-			continue
+	// Keep only the indexes in this immutable pool; the weight picker
+	// returns the selected value without interpreting it.
+	indexes := make([]int, 0, len(routes))
+	weights := make([]uint, 0, len(routes))
+	for i := range routes {
+		priority, weight := channelSmartScheduleCachedRouteRouting(routes[i], managedPool)
+		if retry <= 0 && priority > targetPriority {
+			targetPriority = priority
+			indexes = indexes[:0]
+			weights = weights[:0]
 		}
-		targetRoutes = append(targetRoutes, route)
+		if priority == targetPriority {
+			indexes = append(indexes, i)
+			weights = append(weights, weight)
+		}
 	}
-	if len(targetRoutes) == 0 {
-		return nil, true, fmt.Errorf("no channel found, group: %s, model: %s, priority: %d", group, modelName, targetPriority)
-	}
-	channelIDs := make([]int, len(targetRoutes))
-	weights := make([]uint, len(targetRoutes))
-	for index, route := range targetRoutes {
-		channelIDs[index] = route.channelId
-		_, weights[index] = channelSmartScheduleCachedRouteRouting(route, managedPool)
-	}
-	channelId, selectionErr := chooseChannelByWeights(channelIDs, weights)
+	selected, selectionErr := chooseChannelByWeights(indexes, weights)
 	if selectionErr != nil {
 		return nil, true, selectionErr
 	}
-	var selectedRoute *channelSmartScheduleCachedRoute
-	for index := range targetRoutes {
-		if targetRoutes[index].channelId == channelId {
-			selectedRoute = &targetRoutes[index]
-			break
-		}
-	}
-	if selectedRoute == nil {
-		return nil, true, fmt.Errorf("数据库一致性错误，逻辑调度候选 # %d 不存在，请联系管理员修复", channelId)
-	}
+	selectedRoute := &routes[selected]
 	channelId, memberErr := selectLogicalSmartScheduleMemberID(*selectedRoute, logicalChannelRuntimeCache)
 	if memberErr != nil {
 		return nil, true, memberErr
@@ -507,6 +503,34 @@ func prepareChannelSmartScheduleCachedRoutes(
 	return routes
 }
 
+// Published routes are immutable. Reuse an unchanged slice (or a prefix)
+// and only copy when a retained route follows a rejected one.
+func matchingChannelSmartScheduleRoutes(
+	routes []channelSmartScheduleCachedRoute,
+	keep func(*channelSmartScheduleCachedRoute) bool,
+) []channelSmartScheduleCachedRoute {
+	prefix := 0
+	var matched []channelSmartScheduleCachedRoute
+	for i := range routes {
+		if !keep(&routes[i]) {
+			continue
+		}
+		if prefix == i {
+			prefix++
+			continue
+		}
+		if matched == nil {
+			matched = make([]channelSmartScheduleCachedRoute, prefix, prefix+len(routes)-i)
+			copy(matched, routes[:prefix])
+		}
+		matched = append(matched, routes[i])
+	}
+	if matched == nil {
+		return routes[:prefix:prefix]
+	}
+	return matched
+}
+
 func filterChannelSmartScheduleCachedRoutes(routes []channelSmartScheduleCachedRoute, requestPath string, requestModel string, options ChannelSelectionOptions) []channelSmartScheduleCachedRoute {
 	return filterChannelSmartScheduleRequestLimits(
 		filterChannelSmartScheduleCachedRouteAvailability(routes, requestPath, requestModel, options),
@@ -518,9 +542,16 @@ func filterChannelSmartScheduleCachedRouteAvailability(routes []channelSmartSche
 	if len(routes) == 0 {
 		return nil
 	}
-	channelIds := make([]int, 0, len(routes))
 	now := common.GetTimestamp()
-	for _, route := range routes {
+	if len(options.Filters) == 0 && !options.HasExcludedChannels() {
+		return matchingChannelSmartScheduleRoutes(routes, func(route *channelSmartScheduleCachedRoute) bool {
+			channel := channelsIDM[route.channelId]
+			return channel != nil && channel.Status == common.ChannelStatusEnabled && route.trafficPausedUntil <= now
+		})
+	}
+	channelIds := make([]int, 0, len(routes))
+	for i := range routes {
+		route := &routes[i]
 		channel := channelsIDM[route.channelId]
 		if channel == nil || channel.Status != common.ChannelStatusEnabled || route.trafficPausedUntil > now {
 			continue
@@ -529,14 +560,21 @@ func filterChannelSmartScheduleCachedRouteAvailability(routes []channelSmartSche
 	}
 	channelIds, _ = filterCandidateIDs(channelIds, requestModel, options.Filters)
 	channelIds = filterChannelIDsBySelectionOptions(channelIds, options)
-	allowed := make(map[int]struct{}, len(channelIds))
-	for _, channelId := range channelIds {
-		allowed[channelId] = struct{}{}
+	// Both filters only remove IDs, preserving order.
+	if len(channelIds) == len(routes) {
+		return routes
+	}
+	if len(channelIds) == 0 {
+		return nil
 	}
 	filtered := make([]channelSmartScheduleCachedRoute, 0, len(channelIds))
-	for _, route := range routes {
-		if _, exists := allowed[route.channelId]; exists {
-			filtered = append(filtered, route)
+	for i := range routes {
+		if routes[i].channelId != channelIds[len(filtered)] {
+			continue
+		}
+		filtered = append(filtered, routes[i])
+		if len(filtered) == len(channelIds) {
+			break
 		}
 	}
 	return filtered

@@ -62,6 +62,19 @@ func TestRedisAdaptiveRefreshQueuesReplayWhileFullScheduleRuns(t *testing.T) {
 	})
 }
 
+func TestSmartScheduleRuntimeSkipsExpiredReplayButRetriesMissingLiveWindow(t *testing.T) {
+	setupChannelMonitorControllerTestDB(t)
+	now := common.GetTimestamp()
+	event := model.NewChannelMonitorEvent(17, model.ChannelMonitorEventSourceBusiness, model.ChannelMonitorEventOutcomeFailure, now-2*86400)
+	event.ModelName = "model-a"
+	event.EventSequence = 1
+	event.SchedulingEligible, event.RequestDispatched = true, true
+	require.NoError(t, applyChannelSmartScheduleRedisRuntimeEffects(t.Context(), []model.ChannelMonitorEvent{event}))
+	live := event
+	live.EventSequence, live.OccurredAt = 2, now
+	require.ErrorIs(t, applyChannelSmartScheduleRedisRuntimeEffects(t.Context(), []model.ChannelMonitorEvent{event, live}), service.ErrChannelMonitorRedisRouteHealthUnavailable)
+}
+
 func TestRedisRuntimeEffectPositionUsesHighestSequenceEventTime(t *testing.T) {
 	effectAt, sequence, err := channelSmartScheduleRedisRuntimeEffectPosition([]model.ChannelMonitorEvent{
 		{EventId: "later-time", EventSequence: 10, OccurredAt: 200},
@@ -77,12 +90,17 @@ func TestRedisRuntimeFailuresUseEventSequenceAsPrimaryOrder(t *testing.T) {
 	failureStatus := http.StatusBadGateway
 	rateLimited, failures := channelSmartScheduleRedisRuntimeFailures([]model.ChannelMonitorEvent{
 		{
-			EventId: "rate-limited-later-time", EventSequence: 10, OccurredAt: 300,
+			EventId: "rate-limited-later-time", EventSequence: 10, OccurredAt: 300, ModelName: "model-a",
 			Source: model.ChannelMonitorEventSourceBusiness, Outcome: model.ChannelMonitorEventOutcomeFailure,
 			RuntimeProtectionEligible: true, RequestDispatched: true, StatusCode: &rateLimitedStatus,
 		},
 		{
-			EventId: "rate-limited-higher-sequence", EventSequence: 11, OccurredAt: 100,
+			EventId: "rate-limited-higher-sequence", EventSequence: 11, OccurredAt: 100, ModelName: "model-a",
+			Source: model.ChannelMonitorEventSourceBusiness, Outcome: model.ChannelMonitorEventOutcomeFailure,
+			RuntimeProtectionEligible: true, RequestDispatched: true, StatusCode: &rateLimitedStatus,
+		},
+		{
+			EventId: "rate-limited-modified", EventSequence: 12, OccurredAt: 101, ModelName: "model-a@thinking:on",
 			Source: model.ChannelMonitorEventSourceBusiness, Outcome: model.ChannelMonitorEventOutcomeFailure,
 			RuntimeProtectionEligible: true, RequestDispatched: true, StatusCode: &rateLimitedStatus,
 		},
@@ -97,10 +115,11 @@ func TestRedisRuntimeFailuresUseEventSequenceAsPrimaryOrder(t *testing.T) {
 			RuntimeProtectionEligible: true, RequestDispatched: true, StatusCode: &failureStatus,
 		},
 	})
-	require.NotNil(t, rateLimited)
+	require.Len(t, rateLimited, 2)
 	require.Len(t, failures, 2)
-	assert.Equal(t, uint64(11), rateLimited.EventSequence)
-	assert.Equal(t, int64(100), rateLimited.OccurredAt)
+	assert.Equal(t, uint64(11), rateLimited[0].EventSequence)
+	assert.Equal(t, int64(100), rateLimited[0].OccurredAt)
+	assert.Equal(t, "model-a@thinking:on", rateLimited[1].ModelName)
 	assert.Equal(t, uint64(20), failures[0].EventSequence)
 	assert.Equal(t, uint64(21), failures[1].EventSequence)
 	assert.Equal(t, int64(100), failures[1].OccurredAt)

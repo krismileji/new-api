@@ -439,7 +439,7 @@ assert.ok(expanded.container.textContent?.includes('当前采样'))
 assert.ok(expanded.container.textContent?.includes('当前采样渠道'))
 assert.ok(expanded.container.textContent?.includes('样本欠账 4'))
 assert.ok(expanded.container.textContent?.includes('滚动稳定性 94.0 分'))
-assert.ok(expanded.container.textContent?.includes('软健康 压力'))
+assert.equal(expanded.container.textContent?.includes('软健康 压力'), false)
 const detailButtons = expanded.container.querySelectorAll<HTMLButtonElement>(
   '[aria-label="查看 上海主渠道 的调度详情"]'
 )
@@ -471,6 +471,7 @@ assert.ok(details.textContent?.includes('94.0 分 · 20 个样本'))
 assert.ok(details.textContent?.includes('滚动慢成功 / 允许'))
 assert.ok(details.textContent?.includes('3 / 1'))
 assert.ok(details.textContent?.includes('错误 / 首字告警 / 风险 / 健康请求'))
+assert.ok(details.textContent?.includes('暂无当前窗口健康数据'))
 assert.ok(details.textContent?.includes('未切换原因'))
 assert.ok(details.querySelector('[aria-label="调度池决策结果"]'))
 const sharedWindow = details.querySelector<HTMLElement>(

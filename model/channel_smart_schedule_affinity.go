@@ -95,7 +95,7 @@ func ChannelSmartScheduleAffinityCandidateEligibilityExcluding(
 		return ChannelSmartScheduleAffinityInvalid
 	}
 	trafficPolicy := currentChannelSmartScheduleTrafficPolicy()
-	if identity.Revision == 0 || identity.LogicalChannelID == int64(preferredChannelID) ||
+	if identity.Revision == 0 ||
 		trafficPolicy == nil || !trafficPolicy.managesAnyPool(group, channelSmartScheduleRouteModelNames(modelName)) {
 		if _, excluded := excludedChannelIDs[preferredChannelID]; excluded {
 			return ChannelSmartScheduleAffinityTemporarilyUnavailable
@@ -222,7 +222,7 @@ func SelectChannelSmartScheduleAffinityMemberExcluding(
 	if err != nil {
 		return nil, err
 	}
-	if identity.Revision == 0 || identity.LogicalChannelID == int64(preferredChannelID) ||
+	if identity.Revision == 0 ||
 		trafficPolicy == nil || !trafficPolicy.managesAnyPool(group, channelSmartScheduleRouteModelNames(modelName)) {
 		if _, excluded := excludedChannelIDs[preferredChannelID]; excluded {
 			return nil, ErrLogicalChannelSelectionNoAvailableMembers

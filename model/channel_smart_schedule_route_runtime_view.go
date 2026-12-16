@@ -285,17 +285,39 @@ func GetChannelSmartScheduleMonitorRuntimeSnapshot(ctx context.Context, routes [
 ) {
 	if !common.MemoryCacheEnabled {
 		views, err := GetChannelSmartScheduleRouteRuntimeViewsWithContext(ctx, routes, cooldownOptions...)
-		return routes, views, ChannelSmartScheduleRouteSnapshotStatus{
-			Available: err == nil, GeneratedAt: common.GetTimestamp(),
+		status := ChannelSmartScheduleRouteSnapshotStatus{
+			GeneratedAt:   common.GetTimestamp(),
 			MaxAgeSeconds: int64(channelSmartScheduleRouteSnapshotMaxAgeDuration() / time.Second),
-		}, err
+		}
+		if err != nil {
+			return nil, nil, status, err
+		}
+		for _, view := range views {
+			if view.LogicalChannelId <= 0 {
+				continue
+			}
+			observations, err := loadChannelLogicalScheduleObservations(DB.WithContext(ctx))
+			if err != nil {
+				return nil, nil, status, err
+			}
+			routes = append([]ChannelSmartScheduleRoute(nil), routes...)
+			applyChannelLogicalScheduleObservations(routes, views, observations)
+			break
+		}
+		status.Available = true
+		return routes, views, status, nil
 	}
 	policy := currentChannelSmartScheduleTrafficPolicy()
 	channelSyncLock.RLock()
 	defer channelSyncLock.RUnlock()
 	var rows []ChannelSmartScheduleRoute
+	var observations []channelLogicalScheduleObservation
 	status := channelSmartScheduleRouteSnapshotStatusLocked()
-	if channelSmartScheduleUseSharedReadModel() && channelSmartScheduleMonitorReadCache != nil && channelSmartScheduleMonitorReadCache.Revision == status.Revision {
+	monitorReady := channelSmartScheduleMonitorReadCache != nil && channelSmartScheduleMonitorReadCache.Revision == status.Revision
+	if monitorReady {
+		observations = channelSmartScheduleMonitorReadCache.LogicalObservations
+	}
+	if channelSmartScheduleUseSharedReadModel() && monitorReady {
 		rows = cloneChannelSmartScheduleMonitorRoutes(channelSmartScheduleMonitorReadCache.Routes, "", "")
 		economics := cloneChannelSmartScheduleMonitorEconomics(channelSmartScheduleMonitorReadCache.Economics)
 		status.MonitorEconomics = &economics
@@ -340,6 +362,7 @@ func GetChannelSmartScheduleMonitorRuntimeSnapshot(ctx context.Context, routes [
 	}
 	applyChannelSmartScheduleCachedRuntimeViews(views, rows, channelSmartScheduleRouteCache,
 		channelsIDM, logicalChannelRuntimeCache, channelLogicalSmartScheduleRoutingCache, policy, cooldownOptions...)
+	applyChannelLogicalScheduleObservations(rows, views, observations)
 	if status.ProtectionMode {
 		for key, view := range views {
 			view.DegradedFallback = false

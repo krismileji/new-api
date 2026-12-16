@@ -69,6 +69,7 @@ func getChannelMonitorSmartScheduleRoutes(
 	c *gin.Context,
 	loadMetricViews channelSmartScheduleRouteMetricViewsLoader,
 ) {
+	c.Header("Cache-Control", "no-store")
 	includeMetrics := true
 	if rawMetrics, configured := c.GetQuery("metrics"); configured {
 		parsed, err := strconv.ParseBool(rawMetrics)
@@ -193,7 +194,7 @@ func getChannelMonitorSmartScheduleRoutes(
 		)
 		if err != nil {
 			metricsError = "实时请求统计暂不可用"
-			metricViewsByRoute = make(map[channelSmartScheduleRouteKey]channelSmartScheduleRealtimeRouteMetrics)
+			metricViewsByRoute = nil
 		}
 		for _, route := range selectedRoutes {
 			key := channelSmartScheduleRouteKey{channelId: route.ChannelId, group: route.Group, model: route.Model}
@@ -217,6 +218,11 @@ func getChannelMonitorSmartScheduleRoutes(
 		}
 	}
 	metricCoverage := channelSmartScheduleRealtimeMetricCoverage(generatedAt, settings, snapshots)
+	for index := range responseRoutes {
+		route := &responseRoutes[index]
+		key := channelSmartScheduleRouteKey{channelId: route.ChannelId, group: route.Group, model: route.Model}
+		route.RecentTraffic = metricViewsByRoute[key].recentTraffic
+	}
 	stabilityMetrics := make([]model.ChannelMonitorRouteStabilityMetric, 0, len(stabilityByRoute))
 	for _, metric := range stabilityByRoute {
 		stabilityMetrics = append(stabilityMetrics, metric)
@@ -248,10 +254,9 @@ func getChannelMonitorSmartScheduleRoutes(
 		}
 		return businessPerformanceByRoute[i].ChannelId < businessPerformanceByRoute[j].ChannelId
 	})
-	if metricsError == "" && (needsPerformance || needsStability) {
+	if len(selectedRoutes) > 0 {
 		if err := channelSmartScheduleApplyCurrentWindowScores(
 			responseRoutes,
-			selectedRoutes,
 			policyByGroup,
 			generatedAt,
 			performanceStart,

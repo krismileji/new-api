@@ -998,7 +998,7 @@ func TestChannelSmartScheduleContextCurrentWindowAndRedisPreserveFairScores(t *t
 		views[channelSmartScheduleRouteKey{channelId: route.ChannelId, group: route.Group, model: route.Model}] = view
 	}
 	responses := channelSmartScheduleRouteResponses(routes)
-	require.NoError(t, channelSmartScheduleApplyCurrentWindowScores(responses, routes,
+	require.NoError(t, channelSmartScheduleApplyCurrentWindowScores(responses,
 		map[string]channelSmartSchedulePolicy{"vip": policy}, 100, 50, views))
 	for _, response := range responses {
 		details := response.CurrentWindowScoreDetails

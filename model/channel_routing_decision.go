@@ -1,6 +1,9 @@
 package model
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // ChannelRoutingDecision contains routing metadata only, never keys or affinity values.
 type ChannelRoutingDecision struct {
@@ -16,6 +19,15 @@ type ChannelRoutingDecision struct {
 	AttemptNumber       int    `json:"attempt_number,omitempty"`
 	Retry               bool   `json:"retry,omitempty"`
 	RateLimitFallback   bool   `json:"rate_limit_fallback,omitempty"`
+}
+
+// MatchedPoolModel reports the pool selected for this attempt. Pinned and
+// unobserved attempts only carry the original request name.
+func (decision *ChannelRoutingDecision) MatchedPoolModel() string {
+	if decision == nil || decision.Source == "specific_channel" || decision.Source == "other" {
+		return ""
+	}
+	return strings.TrimSpace(decision.Model)
 }
 
 // Cached callers hold channelSyncLock so the recorded version belongs to the selection.

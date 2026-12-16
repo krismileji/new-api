@@ -21,6 +21,8 @@ import userEvent from '@testing-library/user-event'
 import type { ComponentProps } from 'react'
 import { expect, test, vi } from 'vitest'
 
+import { formatTimestampToDate } from '@/lib/format'
+
 import { ChannelMonitorSmartScheduleOverview } from '../channel-monitor-smart-schedule-overview'
 
 function createProps(): ComponentProps<
@@ -131,6 +133,55 @@ test.each(['running', 'refresh-failed'] as const)(
     }
   }
 )
+
+test('手动刷新后分别显示查询时间、最新样本和已生效的路由版本', () => {
+  const props = createProps()
+  props.realtime = {
+    generated_at: 1_752_777_900,
+    data_cutoff_at: 1_752_777_898,
+    queue_depth: 0,
+    realtime_degraded: false,
+  }
+  const view = render(<ChannelMonitorSmartScheduleOverview {...props} />)
+  const status = screen.getByRole('group', { name: '调度数据时间' })
+  expect(status).toHaveTextContent(
+    `查询时间 ${formatTimestampToDate(1_752_777_900)}`
+  )
+  expect(status).toHaveTextContent(
+    `最新样本 ${formatTimestampToDate(1_752_777_898)}`
+  )
+  expect(status).toHaveTextContent('版本 7')
+
+  props.realtime = {
+    generated_at: 1_752_777_910,
+    data_cutoff_at: 0,
+    queue_depth: 0,
+    realtime_degraded: true,
+    metrics_error: '实时请求统计暂不可用',
+  }
+  view.rerender(<ChannelMonitorSmartScheduleOverview {...props} />)
+  expect(status).toHaveTextContent(
+    `查询时间 ${formatTimestampToDate(1_752_777_910)}`
+  )
+  expect(status).toHaveTextContent('实时请求统计暂不可用')
+  expect(status).not.toHaveTextContent(formatTimestampToDate(1_752_777_898))
+  expect(status).toHaveTextContent('版本 7')
+})
+
+test('采集有积压且暂无样本时提示数据延迟', () => {
+  const props = createProps()
+  props.realtime = {
+    generated_at: 1_752_777_901,
+    data_cutoff_at: 0,
+    writer_queue_depth: 1,
+    queue_depth: 0,
+    realtime_degraded: false,
+  }
+  render(<ChannelMonitorSmartScheduleOverview {...props} />)
+  const status = screen.getByRole('group', { name: '调度数据时间' })
+  expect(status).toHaveTextContent('暂无样本')
+  expect(status).toHaveTextContent('事件处理中，统计可能滞后')
+})
 
 test('when no route has execution history, show an empty history state', () => {
   const props = createProps()

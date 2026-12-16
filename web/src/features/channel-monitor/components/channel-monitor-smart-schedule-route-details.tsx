@@ -38,6 +38,7 @@ import { formatMonitorRatio } from '../lib/format'
 import {
   formatChannelMonitorSmartScheduleEstimatedShare,
   formatChannelMonitorSmartScheduleTemporaryTraffic,
+  formatSmartScheduleWindowHealth,
 } from '../lib/smart-schedule-display'
 import { getChannelMonitorSmartScheduleSamplingOrderLabel } from '../lib/smart-schedule-options'
 import {
@@ -73,6 +74,9 @@ type ChannelMonitorSmartScheduleRouteDetailsProps = {
   businessPerformance: ChannelMonitorSmartScheduleRoutePerformance | undefined
   stability: ChannelMonitorSmartScheduleRouteStability | undefined
   samples: ChannelMonitorSmartScheduleSampleItem | undefined
+  metricsUnavailable?: boolean
+  routingAvailable?: boolean
+  refreshFailed?: boolean
   updatePending: boolean
   groupPausePending: boolean
   updateDisabled: boolean
@@ -93,8 +97,16 @@ type ChannelMonitorSmartScheduleRouteDetailsProps = {
 export function ChannelMonitorSmartScheduleRouteStatus(props: {
   route: ChannelMonitorSmartScheduleRoute
   placement: ChannelMonitorSmartScheduleRoutePlacement | undefined
+  routingAvailable?: boolean
   onClearProtection: () => void
 }) {
+  if (props.routingAvailable === false) {
+    return (
+      <Badge variant='warning' className='text-foreground'>
+        路由状态未知
+      </Badge>
+    )
+  }
   if (
     !props.route.enabled ||
     props.route.channel_status !== CHANNEL_STATUS.ENABLED
@@ -207,23 +219,13 @@ function formatPoolChannelReference(
     : `渠道 ID ${channelId}`
 }
 
-function formatAdaptiveHealthState(state: string | undefined) {
-  const labels: Record<string, string> = {
-    unknown: '未知',
-    healthy: '健康',
-    observation: '观察',
-    pressure: '压力',
-    high_risk: '高风险',
-  }
-  return labels[state ?? ''] ?? '-'
-}
-
 export function ChannelMonitorSmartScheduleRouteDetails(
   props: ChannelMonitorSmartScheduleRouteDetailsProps
 ) {
   if (!props.route) return null
 
   const route = props.route
+  const windowLabel = props.refreshFailed ? '上次查询窗口' : '当前窗口'
   const runtimeState = channelMonitorSmartScheduleRouteRuntimeState(route)
   const runtimePriority = channelMonitorSmartScheduleRouteRuntimePriority(route)
   const runtimeWeight = channelMonitorSmartScheduleRouteRuntimeWeight(route)
@@ -237,30 +239,17 @@ export function ChannelMonitorSmartScheduleRouteDetails(
       ? '-'
       : `${(runtimeState.last_schedule_score * 100).toFixed(1)} 分`
   const participates = channelMonitorSmartScheduleRouteParticipates(route)
-  const currentScoreDetails =
-    route.current_window_score_details ??
-    runtimeState.last_schedule_score_details ??
-    null
+  const currentScoreDetails = route.current_window_score_details
   const decision = currentScoreDetails?.decision
   const baseRank = runtimeState.base_rank || decision?.base_rank || 0
-  const basePriority = runtimeState.base_priority || decision?.base_priority || 0
+  const basePriority =
+    runtimeState.base_priority || decision?.base_priority || 0
   const baseWeight = runtimeState.base_weight || decision?.base_weight || 0
-  const scoringWinnerChannelId =
-    props.placement?.scoringWinnerChannelId ??
-    decision?.raw_winner_channel_id ??
-    0
-  const actualPrimaryChannelId =
-    props.placement?.actualPrimaryChannelId ??
-    decision?.actual_primary_channel_id ??
-    0
-  const actualHighestPriority =
-    props.placement?.actualHighestPriority ??
-    decision?.actual_highest_priority ??
-    null
+  const scoringWinnerChannelId = props.placement?.scoringWinnerChannelId ?? 0
+  const actualPrimaryChannelId = props.placement?.actualPrimaryChannelId ?? 0
+  const actualHighestPriority = props.placement?.actualHighestPriority ?? null
   const actualTopLayerChannelIds =
-    props.placement?.actualTopLayerChannelIds ??
-    decision?.actual_top_layer_channel_ids ??
-    []
+    props.placement?.actualTopLayerChannelIds ?? []
   const pending = props.updatePending || props.groupPausePending
   const samplingOrder = runtimeState.sampling_order
     ? getChannelMonitorSmartScheduleSamplingOrderLabel(
@@ -271,18 +260,25 @@ export function ChannelMonitorSmartScheduleRouteDetails(
     runtimeState.rolling_stability_score == null
       ? '-'
       : `${(runtimeState.rolling_stability_score * 100).toFixed(1)} 分 · ${runtimeState.rolling_stability_sample_count} 个样本`
-  const adaptiveHealthState = formatAdaptiveHealthState(
-    runtimeState.adaptive_health_state || currentScoreDetails?.health.state
-  )
-  const hasAdaptiveHealthEvidence =
-    (runtimeState.adaptive_health_sample_count ?? 0) > 0 ||
-    currentScoreDetails?.health.evidence === true
-  const adaptiveHealthPressure = hasAdaptiveHealthEvidence
-    ? `${(Number(runtimeState.adaptive_health_pressure ?? 0) * 100).toFixed(1)}%`
-    : '-'
-  const adaptiveRequestRatios = currentScoreDetails?.health.evidence
-    ? `错误 ${currentScoreDetails.health.error_request_percent.toFixed(1)}% / 首字告警 ${currentScoreDetails.health.first_token_warning_request_percent.toFixed(1)}% / 风险 ${currentScoreDetails.health.risk_request_percent.toFixed(1)}% / 健康 ${currentScoreDetails.health.healthy_request_percent.toFixed(1)}%`
-    : '-'
+  const health = props.metricsUnavailable
+    ? null
+    : formatSmartScheduleWindowHealth(currentScoreDetails?.health)
+  const healthFallback = props.metricsUnavailable
+    ? '窗口统计暂不可用'
+    : '暂无当前窗口健康数据'
+  let nonSwitchReason = '暂无当前窗口决策'
+  if (!props.placement) {
+    nonSwitchReason = '路由状态未知'
+  } else if (
+    decision &&
+    actualPrimaryChannelId > 0 &&
+    scoringWinnerChannelId > 0
+  ) {
+    nonSwitchReason =
+      scoringWinnerChannelId === actualPrimaryChannelId
+        ? '当前无需切换'
+        : decision.selection_reason || decision.reason || '未记录未切换原因'
+  }
   const rollingSlowSuccess =
     runtimeState.rolling_stability_sample_count > 0
       ? `${runtimeState.rolling_stability_slow_count} / ${runtimeState.rolling_stability_allowed_slow_count}`
@@ -351,6 +347,11 @@ export function ChannelMonitorSmartScheduleRouteDetails(
 
         <div className='min-h-0 flex-1 overflow-y-auto'>
           <section className='bg-muted/20 px-4 py-4' aria-label='渠道调度摘要'>
+            {props.refreshFailed && (
+              <p className='mb-2 text-xs' role='status'>
+                刷新失败，显示上次查询的窗口数据
+              </p>
+            )}
             <div className='flex flex-wrap items-start justify-between gap-3'>
               <div className='min-w-0'>
                 <div className='text-muted-foreground text-xs'>当前状态</div>
@@ -358,6 +359,7 @@ export function ChannelMonitorSmartScheduleRouteDetails(
                   <ChannelMonitorSmartScheduleRouteStatus
                     route={route}
                     placement={props.placement}
+                    routingAvailable={props.routingAvailable}
                     onClearProtection={() => props.onClearProtection(route)}
                   />
                   {props.updatePending || props.groupPausePending ? (
@@ -365,8 +367,17 @@ export function ChannelMonitorSmartScheduleRouteDetails(
                   ) : null}
                   {runtimeState.last_schedule_time > 0 ? (
                     <span className='text-muted-foreground text-xs'>
-                      更新于{' '}
+                      最近调度{' '}
                       {formatTimestampToDate(runtimeState.last_schedule_time)}
+                    </span>
+                  ) : null}
+                  {route.recent_traffic &&
+                  route.recent_traffic.last_request_at > 0 ? (
+                    <span className='text-muted-foreground text-xs'>
+                      最近业务请求{' '}
+                      {formatTimestampToDate(
+                        route.recent_traffic.last_request_at
+                      )}
                     </span>
                   ) : null}
                 </div>
@@ -397,21 +408,29 @@ export function ChannelMonitorSmartScheduleRouteDetails(
                 value={formatMonitorRatio(route.gross_margin)}
               />
               <DetailMetric
-                label='当前窗口预计得分'
+                label={`${windowLabel}预计得分`}
                 value={currentWindowScore}
               />
               <DetailMetric label='最近调度得分' value={lastScheduleScore} />
               <DetailMetric
                 label='当前 P / W'
-                value={`P${runtimePriority} / W${runtimeWeight}`}
+                value={
+                  props.placement
+                    ? `P${runtimePriority} / W${runtimeWeight}`
+                    : '未知'
+                }
               />
               <DetailMetric
-                label='软健康状态'
-                value={`${adaptiveHealthState} / 压力 ${adaptiveHealthPressure}`}
+                label={`${windowLabel}软健康状态`}
+                value={
+                  health
+                    ? `${health.state} / 压力 ${health.pressure}`
+                    : healthFallback
+                }
               />
               <DetailMetric
                 label='错误 / 首字告警 / 风险 / 健康请求'
-                value={adaptiveRequestRatios}
+                value={health?.ratios ?? '-'}
               />
             </div>
           </section>
@@ -434,10 +453,14 @@ export function ChannelMonitorSmartScheduleRouteDetails(
               />
               <DetailMetric
                 label='当前采样渠道与类型'
-                value={formatChannelMonitorSmartScheduleTemporaryTraffic(
-                  runtimeState.temporary_traffic_kind,
-                  runtimeState.temporary_traffic_target_percent
-                )}
+                value={
+                  props.placement
+                    ? formatChannelMonitorSmartScheduleTemporaryTraffic(
+                        runtimeState.temporary_traffic_kind,
+                        runtimeState.temporary_traffic_target_percent
+                      )
+                    : '未知'
+                }
               />
               <DetailMetric
                 label='最近调度'
@@ -517,18 +540,7 @@ export function ChannelMonitorSmartScheduleRouteDetails(
                       }`
                 }
               />
-              <DetailMetric
-                label='未切换原因'
-                value={
-                  scoringWinnerChannelId > 0 &&
-                  actualPrimaryChannelId > 0 &&
-                  scoringWinnerChannelId !== actualPrimaryChannelId
-                    ? decision?.selection_reason ||
-                      decision?.reason ||
-                      '未记录未切换原因'
-                    : '当前无需切换'
-                }
-              />
+              <DetailMetric label='未切换原因' value={nonSwitchReason} />
             </div>
           </section>
 
@@ -563,8 +575,8 @@ export function ChannelMonitorSmartScheduleRouteDetails(
 
           <ChannelMonitorSmartScheduleScoreDetails
             details={route.current_window_score_details}
-            snapshotLabel='当前窗口只读预估'
-            inputLabel='当前窗口输入'
+            snapshotLabel={`${windowLabel}只读预估`}
+            inputLabel={`${windowLabel}输入`}
             showDecision={false}
             defaultOpen={false}
             channelNameById={channelNameById}
@@ -593,13 +605,15 @@ export function ChannelMonitorSmartScheduleRouteDetails(
               </div>
             </section>
           ) : null}
-          <ChannelMonitorSmartScheduleSampleDetails
-            route={route}
-            performance={props.performance}
-            businessPerformance={props.businessPerformance}
-            stability={props.stability}
-            samples={props.samples}
-          />
+          {!props.metricsUnavailable && (
+            <ChannelMonitorSmartScheduleSampleDetails
+              route={route}
+              performance={props.performance}
+              businessPerformance={props.businessPerformance}
+              stability={props.stability}
+              samples={props.samples}
+            />
+          )}
         </div>
       </SheetContent>
     </Sheet>

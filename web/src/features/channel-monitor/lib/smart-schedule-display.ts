@@ -18,14 +18,48 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { formatTimestampToDate } from '@/lib/format'
 
+import type {
+  ChannelMonitorSmartScheduleRouteSnapshotStatus,
+  ChannelMonitorSmartScheduleScoreDetails,
+} from '../types'
 import type { ChannelMonitorSmartScheduleRoutePlacement } from './smart-schedule-summary'
+
+export function isSmartScheduleRoutingAvailable(
+  snapshot: ChannelMonitorSmartScheduleRouteSnapshotStatus | undefined
+): boolean {
+  return (
+    snapshot?.available === true && !snapshot.stale && !snapshot.protection_mode
+  )
+}
+
+const adaptiveHealthLabels = {
+  '': '未知',
+  unknown: '未知',
+  healthy: '健康',
+  observation: '观察',
+  pressure: '压力',
+  high_risk: '高风险',
+}
+
+export function formatSmartScheduleWindowHealth(
+  health: ChannelMonitorSmartScheduleScoreDetails['health'] | undefined
+): { state: string; pressure: string; ratios: string } | null {
+  if (!health?.evidence) return null
+  return {
+    state: adaptiveHealthLabels[health.state] ?? '未知',
+    pressure: `${(health.pressure * 100).toFixed(1)}%`,
+    ratios: `错误 ${health.error_request_percent.toFixed(1)}% / 首字告警 ${health.first_token_warning_request_percent.toFixed(1)}% / 风险 ${health.risk_request_percent.toFixed(1)}% / 健康 ${health.healthy_request_percent.toFixed(1)}%`,
+  }
+}
 
 export const CHANNEL_MONITOR_SMART_SCHEDULE_PERMANENT_UNTIL = 2 ** 52
 
 export function channelMonitorSmartScheduleUntilIsPermanent(
   until?: number
 ): boolean {
-  return until != null && until >= CHANNEL_MONITOR_SMART_SCHEDULE_PERMANENT_UNTIL
+  return (
+    until != null && until >= CHANNEL_MONITOR_SMART_SCHEDULE_PERMANENT_UNTIL
+  )
 }
 
 export function formatChannelMonitorSmartScheduleUntil(until?: number): string {

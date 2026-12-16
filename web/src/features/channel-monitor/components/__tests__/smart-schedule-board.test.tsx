@@ -35,6 +35,7 @@ import type {
   ChannelMonitorSmartScheduleGroupPolicy,
   ChannelMonitorSmartScheduleRoute,
   ChannelMonitorSmartScheduleRouteResult,
+  ChannelMonitorSmartScheduleScoreDetails,
 } from '../../types'
 import { ChannelMonitorSmartScheduleBoard } from '../channel-monitor-smart-schedule-board'
 
@@ -391,6 +392,32 @@ function createResult(): ChannelMonitorSmartScheduleRouteResult {
   }
 }
 
+test('同一物理渠道和模型在多个分组时，分别使用各组的探测样本窗口', () => {
+  const result = createResult()
+  const sample = result.sample_items?.[0]
+  assert.ok(sample)
+  result.sample_items = [
+    { ...sample, group: 'vip' },
+    {
+      ...sample,
+      group: 'default',
+      stability_window: { ...sample.stability_window, sample_count: 17 },
+    },
+  ]
+  const markup = renderBoard({ result })
+  expect(markup).toContain('稳定性评分窗口 25 次，其中测试/探测 2 次')
+  expect(markup).not.toContain('其中测试/探测 17 次')
+})
+
+test('窗口读取使用精确路由名，兼容旧版缺分组的响应', () => {
+  const result = createResult()
+  result.routes[0].sample_model = 'model-*'
+  result.routes[0].shared_samples = undefined
+  expect(renderBoard({ result })).toContain(
+    '稳定性评分窗口 25 次，其中测试/探测 2 次'
+  )
+})
+
 test('路由快照不可用时隐藏全部预计占比', () => {
   const result = createResult()
   result.route_snapshot = undefined
@@ -398,6 +425,134 @@ test('路由快照不可用时隐藏全部预计占比', () => {
   assert.ok(markup.includes('路由快照不可用'))
   assert.ok(markup.includes('预计占比未知'))
   assert.equal(markup.includes('100.0%'), false)
+  expect(markup).not.toContain('实际主渠道')
+  expect(markup).not.toContain('实际最高层')
+  expect(markup).toContain('路由状态未知')
+  expect(markup).not.toContain('>不可调度<')
+})
+
+test('路由过期时模型、表格、卡片与详情不再显示上一次生效的路由结论', async () => {
+  const user = userEvent.setup()
+  const result = createResult()
+  assert.ok(result.route_snapshot)
+  result.route_snapshot.stale = true
+  const route = result.routes[0]
+  route.effective_priority = 313
+  route.effective_weight = 888
+  render(createBoardElement({ result }))
+
+  expect(screen.getByRole('button', { name: /^model-fast/ })).toHaveTextContent(
+    '可调度 未知'
+  )
+  expect(screen.queryByLabelText('当前调度状态')).not.toBeInTheDocument()
+  for (const list of [
+    screen.getByRole('table'),
+    screen.getAllByRole('article')[0],
+  ]) {
+    expect(list).not.toHaveTextContent('P313')
+    expect(list).not.toHaveTextContent('W888')
+    expect(list).toHaveTextContent('路由状态未知')
+  }
+  await user.click(
+    screen.getAllByRole('button', { name: '查看 高速渠道 的调度详情' })[0]
+  )
+  const summary = await screen.findByRole('region', { name: '渠道调度摘要' })
+  expect(summary).not.toHaveTextContent('P313')
+  expect(summary).toHaveTextContent('最近调度得分90.0 分')
+  const decision = screen.getByRole('region', { name: '调度池决策结果' })
+  expect(decision).toHaveTextContent('路由状态未知')
+  expect(decision).not.toHaveTextContent('当前无需切换')
+})
+
+test('最新窗口高风险时列表和详情使用相同的健康状态、压力和错误率，统计失败时仅保留历史快照', async () => {
+  const user = userEvent.setup()
+  const result = createResult()
+  const route = result.routes[0]
+  route.state.adaptive_health_state = 'healthy'
+  route.state.adaptive_health_pressure = 0
+  route.state.adaptive_health_sample_count = 12
+  const latest = {
+    health: {
+      state: 'high_risk',
+      evidence: true,
+      pressure: 0.87,
+      error_request_percent: 100,
+      first_token_warning_request_percent: 0,
+      risk_request_percent: 100,
+      healthy_request_percent: 0,
+    },
+    decision: { raw_winner_channel_id: 1 },
+    inputs: { first_token_ms: {}, stability: { sample_count: 3 } },
+    stability: { configured_weight_percent: 0 },
+    components: { cost_ratio: {}, first_token_ms: {}, tps: {} },
+    cohort: {},
+    business_score: 0.75,
+    final_score: 0.75,
+  } as ChannelMonitorSmartScheduleScoreDetails
+  route.current_window_score_details = latest
+  route.state.last_schedule_score_details = {
+    ...latest,
+    health: {
+      ...latest.health,
+      state: 'healthy',
+      pressure: 0,
+      error_request_percent: 0,
+      healthy_request_percent: 100,
+    },
+  }
+  const view = render(createBoardElement({ result }))
+  expect(screen.getByRole('table')).toHaveTextContent('软健康 高风险')
+  expect(screen.getAllByRole('article')[0]).toHaveTextContent('软健康 高风险')
+  await user.click(
+    screen.getAllByRole('button', { name: '查看 高速渠道 的调度详情' })[0]
+  )
+  const summary = await screen.findByRole('region', { name: '渠道调度摘要' })
+  expect(summary).toHaveTextContent('高风险 / 压力 87.0%')
+  expect(summary).toHaveTextContent('错误 100.0%')
+
+  const failed = createResult()
+  failed.metrics_error = '实时请求统计暂不可用'
+  failed.performance_items = []
+  failed.stability_items = []
+  failed.routes[0].state = route.state
+  view.rerender(createBoardElement({ result: failed }))
+  expect(summary).toHaveTextContent('窗口统计暂不可用')
+  expect(summary).not.toHaveTextContent('错误 0.0%')
+  expect(screen.getByText('最近一次实际调度快照')).toBeVisible()
+  expect(view.container).toHaveTextContent('窗口统计暂不可用')
+  expect(view.container).not.toHaveTextContent('窗口内暂无样本')
+  expect(view.container).not.toHaveTextContent('软健康 健康')
+})
+
+test('调度详情打开时，新一轮查询会更新最近业务请求时间', async () => {
+  const user = userEvent.setup()
+  const result = createResult()
+  const traffic = {
+    first_count: 1,
+    retry_count: 0,
+    complete: true,
+    last_request_at: 1_752_777_810,
+  }
+  result.routes[0].recent_traffic = traffic
+  const view = render(createBoardElement({ result }))
+  const actions = screen.getAllByRole('button', {
+    name: '查看 高速渠道 的调度详情',
+  })
+  await user.click(actions[0])
+  const summary = await screen.findByRole('region', { name: '渠道调度摘要' })
+  expect(summary).toHaveTextContent(
+    `最近业务请求 ${formatTimestampToDate(traffic.last_request_at)}`
+  )
+  const refreshed = createResult()
+  refreshed.routes[0].recent_traffic = {
+    ...traffic,
+    retry_count: 1,
+    last_request_at: 1_752_777_840,
+  }
+  view.rerender(createBoardElement({ result: refreshed }))
+  expect(summary).toHaveTextContent(
+    `最近业务请求 ${formatTimestampToDate(1_752_777_840)}`
+  )
 })
 
 test('全降级托底展示真实状态、可调度数与首次请求占比，恢复后清除托底标识', () => {
@@ -800,8 +955,7 @@ describe('channel monitor smart schedule board', () => {
     assert.ok(markup.includes('探索流量 3%'))
     assert.ok(markup.includes('≤ 50K Token'))
     assert.ok(markup.includes('预计流量分布'))
-    assert.equal(markup.includes('实际请求分布'), false)
-    assert.equal(markup.includes('实际请求统计暂不可用'), false)
+    assert.ok(markup.includes('实际流量暂不可用'))
     assert.ok(markup.includes('title="当前 75.0 · 最近 90.0"'))
     assert.ok(markup.includes('100.0%'))
     assert.equal(markup.includes('25.0%'), false)
@@ -831,11 +985,28 @@ describe('channel monitor smart schedule board', () => {
   })
 
   test('keeps the last schedule result visible after a background refresh fails', () => {
-    const markup = renderBoard({ isError: true })
+    const result = createResult()
+    result.routes[0].recent_traffic = {
+      first_count: 7,
+      retry_count: 2,
+      last_request_at: result.data_cutoff_at,
+      complete: true,
+    }
+    const markup = renderBoard({ result, isError: true })
 
     assert.ok(markup.includes('刷新失败，显示上次结果'))
     assert.ok(markup.includes('高速渠道'))
     assert.equal(markup.includes('智能调度加载失败'), false)
+    expect(markup).not.toContain('路由已生效')
+    expect(markup).not.toContain('实际主渠道')
+    expect(markup).toContain('路由状态未知')
+    expect(markup).toContain('预计占比未知')
+    expect(markup).toContain(
+      `上次查询时间 ${formatTimestampToDate(result.generated_at)}`
+    )
+    expect(markup).toContain('窗口数据和实际流量来自上次查询')
+    expect(markup).toContain('首次 7 次 · 重试 2 次')
+    expect(markup).toContain('稳定 25 次')
   })
 
   test('warns when realtime samples do not fill a schedule window', () => {

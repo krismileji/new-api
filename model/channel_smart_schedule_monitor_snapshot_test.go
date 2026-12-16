@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -141,6 +142,101 @@ func TestChannelSmartScheduleMonitorPublishedRoutesApplyWithGuards(t *testing.T)
 					db = setupChannelSmartScheduleMonitorSnapshotMatrixDB(t, engine, db)
 					runChannelSmartScheduleMonitorPublishedRouteGuards(t, db, reload)
 				})
+			}
+		})
+	}
+}
+
+func TestChannelSmartScheduleMonitorObservationBoundaries(t *testing.T) {
+	for _, engine := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(engine, func(t *testing.T) {
+			db, _, _ := setupChannelSmartScheduleRedisSnapshotTest(t)
+			db = setupChannelSmartScheduleMonitorSnapshotMatrixDB(t, engine, db)
+			if engine == "sqlite" {
+				require.NoError(t, db.AutoMigrate(&ChannelLogicalGroup{}, &ChannelLogicalGroupMember{},
+					&ChannelLogicalSmartScheduleSampleState{}, &ChannelLogicalSmartScheduleRouteState{}))
+			}
+			previous := common.RedisEnabled
+			common.RedisEnabled = true
+			t.Cleanup(func() { common.RedisEnabled = previous })
+			// Group IDs and physical channel IDs are independently generated.
+			// A member whose ID equals the group ID still belongs to that group.
+			group := &ChannelLogicalGroup{Id: 9701, Name: "logical", Revision: 5}
+			require.NoError(t, db.Create(group).Error)
+			for _, id := range []int{9701, 9702, 9703} {
+				channel := Channel{Id: id, Name: "member", Status: common.ChannelStatusEnabled, Group: "vip", Models: "model-a"}
+				if id != 9703 {
+					channel.LogicalChannelID = &group.Id
+				}
+				require.NoError(t, db.Create(&channel).Error)
+				if id != 9703 {
+					weight := uint(1)
+					if id == 9701 {
+						weight = 0
+					}
+					require.NoError(t, db.Create(&ChannelLogicalGroupMember{
+						LogicalGroupID: group.Id, ChannelID: id, Weight: weight, AddressFingerprint: strings.Repeat("c", 64),
+					}).Error)
+				}
+				require.NoError(t, db.Create(&Ability{ChannelId: id, Group: "vip", Model: "model-a", Enabled: true, Weight: 100}).Error)
+				require.NoError(t, db.Create(&ChannelSmartScheduleRouteState{ChannelId: id, GroupName: "vip", ModelName: "model-a", ParticipationSet: true}).Error)
+				require.NoError(t, db.Create(&ChannelSmartScheduleModelSampleState{ChannelId: id, ModelName: "model-a", ObservationSince: int64(id)}).Error)
+			}
+			require.NoError(t, db.Create(&[]ChannelLogicalSmartScheduleSampleState{
+				{LogicalGroupID: group.Id, LogicalRevision: 5, GroupName: "vip", ModelName: "model-a", ObservationSince: 1100},
+				{LogicalGroupID: group.Id, LogicalRevision: 4, GroupName: "vip", ModelName: "model-a", ObservationSince: 1200},
+			}).Error)
+			ctx := t.Context()
+			identity := LogicalChannelIdentity{ChannelID: 9701, LogicalChannelID: group.Id, Revision: group.Revision}
+			_, err := SaveLogicalChannelSmartScheduleModelSample(identity, "vip", ChannelSmartScheduleModelSampleResult{
+				ChannelId: 9701, Model: "model-a", Time: 12000, WindowStart: 1100, Success: true, SampleId: "probe",
+			}, "")
+			require.NoError(t, err)
+			physical, err := GetChannelSmartScheduleRoutesForScheduling(ctx)
+			require.NoError(t, err)
+			candidates, err := CoalesceChannelSmartScheduleSchedulingRoutes(physical, "")
+			require.NoError(t, err)
+			require.Len(t, candidates, 2)
+			assert.Equal(t, []int{9701, 9702}, candidates[0].LogicalMemberIds)
+			assert.EqualValues(t, 1, candidates[0].SharedSamples.SampleCount)
+			assert.Zero(t, candidates[1].LogicalChannelId)
+			InitChannelCache()
+			require.NoError(t, publishChannelSmartScheduleRouteSnapshot(ctx))
+			channelSyncLock.Lock()
+			channelSmartScheduleMonitorReadCache = nil
+			channelSyncLock.Unlock()
+			require.NoError(t, loadChannelSmartScheduleRouteSnapshot(ctx))
+			for _, cached := range []bool{true, false} {
+				common.MemoryCacheEnabled = cached
+				routes, err := GetChannelSmartScheduleRoutesWithContext(ctx)
+				require.NoError(t, err)
+				rows, _, _, err := GetChannelSmartScheduleMonitorRuntimeSnapshot(ctx, routes)
+				require.NoError(t, err)
+				require.Len(t, rows, 3)
+				alternate, err := SelectChannelSmartScheduleAffinityMemberExcluding("vip", "model-a", 9701, "", map[int]struct{}{9701: {}})
+				require.NoError(t, err)
+				require.NotNil(t, alternate)
+				assert.Equal(t, 9702, alternate.Id)
+				for _, row := range rows {
+					expected := int64(1100)
+					if row.ChannelId == 9703 {
+						expected = 9703
+					}
+					assert.Equal(t, expected, row.SharedSamples.ObservationSince, "cached=%t member=%d", cached, row.ChannelId)
+				}
+			}
+			// A manual primary narrows the physical members before their
+			// weights are evaluated, including in the uncached selector.
+			require.NoError(t, db.Model(&ChannelSmartScheduleRouteState{}).Where("channel_id = ?", 9701).
+				Update("manual_primary_until", common.GetTimestamp()+3600).Error)
+			common.MemoryCacheEnabled = true
+			InitChannelCache()
+			for _, cached := range []bool{true, false} {
+				common.MemoryCacheEnabled = cached
+				selected, err := GetRandomSatisfiedChannel("vip", "model-a", 0, nil, ChannelSelectionOptions{ExcludedChannelIds: []int{9703}})
+				require.NoError(t, err)
+				require.NotNil(t, selected)
+				assert.Equal(t, 9701, selected.Id, "cached=%t", cached)
 			}
 		})
 	}

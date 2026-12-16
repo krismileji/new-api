@@ -40,16 +40,27 @@ func coalesceChannelSmartScheduleLogicalRoutesWithRouting(
 	routingByLogicalKey map[channelLogicalSmartScheduleRouteKey]channelLogicalSmartScheduleRouteOverlay,
 	allowDegradedFallback ...bool,
 ) []channelSmartScheduleCachedRoute {
-	if len(routes) == 0 || runtime == nil || !IsLogicalChannelGroupingEnabled() {
+	if len(routes) == 0 || runtime == nil || len(runtime.Groups) == 0 || !IsLogicalChannelGroupingEnabled() {
 		return routes
 	}
 
-	result := make([]channelSmartScheduleCachedRoute, 0, len(routes))
+	// The runtime covers all groups. Unrelated physical pools can keep
+	// reading their published slice without copying every route.
+	firstGrouped := 0
+	for firstGrouped < len(routes) && runtime.Channels[routes[firstGrouped].channelId].Revision <= 0 {
+		firstGrouped++
+	}
+	if firstGrouped == len(routes) {
+		return routes
+	}
+	result := make([]channelSmartScheduleCachedRoute, firstGrouped, len(routes))
+	copy(result, routes[:firstGrouped])
 	groupIndex := make(map[int64]int)
 	now := common.GetTimestamp()
-	for _, route := range routes {
+	sampleModel := channelSmartScheduleModelName(modelName)
+	for _, route := range routes[firstGrouped:] {
 		identity, ok := runtime.Channels[route.channelId]
-		if !ok || identity.Revision <= 0 || identity.LogicalChannelID == int64(route.channelId) {
+		if !ok || identity.Revision <= 0 {
 			result = append(result, route)
 			continue
 		}
@@ -60,7 +71,7 @@ func coalesceChannelSmartScheduleLogicalRoutesWithRouting(
 		}
 		_, sharedState := routingByLogicalKey[channelLogicalSmartScheduleRouteKey{
 			logicalID: identity.LogicalChannelID, revision: identity.Revision,
-			group: groupName, model: channelSmartScheduleModelName(modelName),
+			group: groupName, model: sampleModel,
 		}]
 		if !sharedState && route.stabilityState == ChannelSmartScheduleStabilityDegraded &&
 			(len(allowDegradedFallback) == 0 || !allowDegradedFallback[0]) {
@@ -155,7 +166,7 @@ func coalesceChannelSmartScheduleLogicalRoutesWithRouting(
 		})
 		if overlay, exists := routingByLogicalKey[channelLogicalSmartScheduleRouteKey{
 			logicalID: result[index].logicalChannelID, revision: result[index].logicalRevision,
-			group: groupName, model: channelSmartScheduleModelName(modelName),
+			group: groupName, model: sampleModel,
 		}]; exists {
 			if result[index].manualPrimaryUntil <= now {
 				result[index].logicalPriority = overlay.routing.priority
@@ -219,6 +230,7 @@ func channelSmartScheduleDatabaseRoutes(
 		state := statesByChannelID[ability.ChannelId]
 		routes = append(routes, channelSmartScheduleCachedRoute{
 			channelId: ability.ChannelId, priority: priority, weight: weight,
+			manualPrimaryUntil:              state.ManualPrimaryUntil,
 			participates:                    state.Participates(),
 			temporaryTrafficKind:            state.TemporaryTrafficKind,
 			temporaryTrafficSince:           state.TemporaryTrafficSince,
@@ -324,13 +336,15 @@ func loadChannelSmartScheduleLogicalRuntime(channelIDs []int) (*LogicalChannelRu
 		})
 		runtime.Groups[member.LogicalGroupID] = group
 	}
-	for channelID, identity := range runtime.Channels {
-		if identity.LogicalChannelID == int64(channelID) {
+	// Only an explicit membership links the two independently numbered ID spaces.
+	for _, row := range rows {
+		if row.LogicalChannelID == nil || *row.LogicalChannelID <= 0 {
 			continue
 		}
-		if group, exists := runtime.Groups[identity.LogicalChannelID]; exists {
+		if group, exists := runtime.Groups[*row.LogicalChannelID]; exists {
+			identity := runtime.Channels[row.ID]
 			identity.Revision = group.Revision
-			runtime.Channels[channelID] = identity
+			runtime.Channels[row.ID] = identity
 		}
 	}
 	return runtime, nil
@@ -360,7 +374,6 @@ func selectLogicalSmartScheduleMemberID(
 			return 0, ErrLogicalChannelRuntimeGroupNotFound
 		}
 		snapshot = group
-		snapshot.Members = append([]LogicalChannelMemberSnapshot(nil), group.Members...)
 	} else {
 		var err error
 		snapshot, err = GetLogicalChannelSelectionSnapshot(identity)

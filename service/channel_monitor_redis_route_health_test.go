@@ -19,6 +19,8 @@ type channelMonitorRedisRouteHealthPipelineCountingHook struct {
 	mu            sync.Mutex
 	pipelineCalls int
 	commandCount  int
+	afterRead     func()
+	afterMetadata func()
 }
 
 func (*channelMonitorRedisRouteHealthPipelineCountingHook) BeforeProcess(
@@ -28,7 +30,11 @@ func (*channelMonitorRedisRouteHealthPipelineCountingHook) BeforeProcess(
 	return ctx, nil
 }
 
-func (*channelMonitorRedisRouteHealthPipelineCountingHook) AfterProcess(context.Context, redis.Cmder) error {
+func (hook *channelMonitorRedisRouteHealthPipelineCountingHook) AfterProcess(_ context.Context, cmd redis.Cmder) error {
+	if action := hook.afterMetadata; action != nil && cmd.Name() == "hgetall" {
+		hook.afterMetadata = nil
+		action()
+	}
 	return nil
 }
 
@@ -43,10 +49,14 @@ func (hook *channelMonitorRedisRouteHealthPipelineCountingHook) BeforeProcessPip
 	return ctx, nil
 }
 
-func (*channelMonitorRedisRouteHealthPipelineCountingHook) AfterProcessPipeline(
+func (hook *channelMonitorRedisRouteHealthPipelineCountingHook) AfterProcessPipeline(
 	context.Context,
 	[]redis.Cmder,
 ) error {
+	if action := hook.afterRead; action != nil {
+		hook.afterRead = nil
+		action()
+	}
 	return nil
 }
 
@@ -128,6 +138,43 @@ func TestChannelMonitorRedisRouteHealthWindowOrdersDeduplicatesAndTrims(t *testi
 	assert.False(t, strings.Contains(strings.Join(rawSamples, ""), `raw\":\"field`))
 }
 
+func TestChannelMonitorRedisRouteHealthAttributesModifiersToSelectedPool(t *testing.T) {
+	server, projection := useChannelMonitorRedisRouteHealthTestProjection(t)
+	now := time.Unix(1_750_000_000, 0)
+	server.SetTime(now)
+	const base = "qwen3-max"
+	const requested = "qwen3-max@thinking:on@temperature:0.2"
+	ctx := context.Background()
+	events := []model.ChannelMonitorEvent{
+		newChannelMonitorRedisRouteHealthTestEvent("fallback", 7, requested, now.Unix(), 1),
+		newChannelMonitorRedisRouteHealthTestEvent("exact", 7, requested, now.Unix(), 2),
+		newChannelMonitorRedisRouteHealthTestEvent("legacy", 7, requested, now.Unix(), 3),
+		newChannelMonitorRedisRouteHealthTestEvent("probe", 7, requested, now.Unix(), 4),
+		newChannelMonitorRedisRouteHealthTestEvent("pinned", 7, requested, now.Unix(), 5),
+	}
+	events[0].Routing = &model.ChannelRoutingDecision{Source: "smart_schedule", Model: base, ChannelID: 7}
+	events[1].Routing = &model.ChannelRoutingDecision{Source: "retry", Model: requested, ChannelID: 7}
+	events[3].Source = model.ChannelMonitorEventSourceSmartProbe
+	events[4].Routing = &model.ChannelRoutingDecision{Source: "specific_channel", Model: requested, ChannelID: 7}
+	require.NoError(t, projection.HandleChannelMonitorEvents(ctx, events))
+
+	for pool, expected := range map[string][]string{
+		base:      {"fallback", "legacy", "pinned"},
+		requested: {"exact", "probe"},
+	} {
+		window, available, err := projection.GetRouteHealthWindow(ctx, 7, pool)
+		require.NoError(t, err)
+		require.True(t, available, pool)
+		ids := make([]string, 0, len(window.Samples))
+		for _, sample := range window.Samples {
+			ids = append(ids, sample.EventID)
+			assert.Equal(t, requested, sample.RequestModel)
+		}
+		assert.ElementsMatch(t, expected, ids, pool)
+	}
+	assert.Equal(t, requested, events[0].ModelName)
+}
+
 func TestChannelMonitorRedisRouteHealthWindowsReadsNormalizedRoutesInOnePipeline(t *testing.T) {
 	server, projection := useChannelMonitorRedisRouteHealthTestProjection(t)
 	now := time.Unix(1_750_000_000, 0)
@@ -154,6 +201,7 @@ func TestChannelMonitorRedisRouteHealthWindowsReadsNormalizedRoutesInOnePipeline
 	requires.Equal("route-a", batch.Windows[keyA].Samples[0].EventID)
 	requires.Equal("route-b", batch.Windows[keyB].Samples[0].EventID)
 	assert.Equal(t, now.Unix(), batch.CoverageStart)
+	assert.Equal(t, now.Add(-time.Hour).Unix(), batch.RetentionStart)
 	assert.Equal(t, now.Unix(), batch.ProjectionStartedAt)
 	hook.mu.Lock()
 	assert.Equal(t, 1, hook.pipelineCalls)
@@ -166,6 +214,65 @@ func TestChannelMonitorRedisRouteHealthWindowsEmptyInputDoesNotRequireRedis(t *t
 	batch, err := projection.GetRouteHealthWindows(context.Background(), nil)
 	require.NoError(t, err)
 	assert.Empty(t, batch.Windows)
+}
+
+func TestChannelMonitorRedisRouteHealthRefreshKeepsConcurrentSample(t *testing.T) {
+	for _, initial := range []string{"empty", "expired"} {
+		t.Run(initial, func(t *testing.T) {
+			server, projection := useChannelMonitorRedisRouteHealthTestProjection(t)
+			now := time.Unix(1_750_000_000, 0)
+			ctx := t.Context()
+			server.SetTime(now.Add(-10 * time.Minute))
+			if initial == "expired" {
+				old := newChannelMonitorRedisRouteHealthTestEvent("old", 7, "model-a", now.Add(-10*time.Minute).Unix(), 1)
+				require.NoError(t, projection.HandleChannelMonitorEvents(ctx, []model.ChannelMonitorEvent{old}))
+			}
+			server.SetTime(now)
+			projection.settingsFn = func() model.ChannelMonitorSmartScheduleRealtimeSettings {
+				return model.ChannelMonitorSmartScheduleRealtimeSettings{RetentionMinutes: 5, SampleLimit: 1000}
+			}
+			// Insert after the reader has fetched its snapshot but before it prunes stale data.
+			projection.client.AddHook(&channelMonitorRedisRouteHealthPipelineCountingHook{afterRead: func() {
+				fresh := newChannelMonitorRedisRouteHealthTestEvent("fresh", 7, "model-a", now.Unix(), 2)
+				require.NoError(t, projection.HandleChannelMonitorEvents(ctx, []model.ChannelMonitorEvent{fresh}))
+			}})
+			_, available, err := projection.GetRouteHealthWindow(ctx, 7, "model-a")
+			require.NoError(t, err)
+			assert.False(t, available)
+			windows, err := projection.ListRouteHealthWindows(ctx)
+			require.NoError(t, err)
+			require.Len(t, windows, 1)
+			require.Len(t, windows[0].Samples, 1)
+			assert.Equal(t, "fresh", windows[0].Samples[0].EventID)
+		})
+	}
+}
+
+func TestChannelMonitorRedisRouteHealthBudgetsCountDistinctActiveData(t *testing.T) {
+	server, projection := useChannelMonitorRedisRouteHealthTestProjection(t)
+	now := time.Unix(1_750_000_000, 0)
+	server.SetTime(now)
+	ctx := t.Context()
+	require.NoError(t, projection.HandleChannelMonitorEvents(ctx, []model.ChannelMonitorEvent{
+		newChannelMonitorRedisRouteHealthTestEvent("expired", 7, "model-a", now.Add(-59*time.Minute).Unix(), 1),
+		newChannelMonitorRedisRouteHealthTestEvent("active", 7, "model-a", now.Unix(), 2),
+	}))
+	limits := projection.batchLimitsFn()
+	limits.maxRoutes, limits.maxSamples = 1, 1
+	projection.batchLimitsFn = func() channelMonitorRedisRouteHealthBatchLimits { return limits }
+	server.SetTime(now.Add(2 * time.Minute))
+	key := ChannelMonitorRedisRouteHealthRouteKey{ChannelID: 7, ModelName: "model-a"}
+	for _, targets := range [][]ChannelMonitorRedisRouteHealthRouteKey{
+		{key}, {key, {ChannelID: 7, ModelName: " model-a "}},
+	} {
+		batch, err := projection.GetRouteHealthWindows(ctx, targets)
+		if assert.NoError(t, err) {
+			require.Len(t, batch.Windows[key].Samples, 1)
+			assert.Equal(t, "active", batch.Windows[key].Samples[0].EventID)
+		}
+	}
+	_, err := projection.GetRouteHealthWindows(ctx, []ChannelMonitorRedisRouteHealthRouteKey{key, {ChannelID: 8, ModelName: "model-a"}})
+	require.ErrorContains(t, err, "路由数超过上限 1")
 }
 
 func TestChannelMonitorRedisRouteHealthWindowsPreservesUnavailableError(t *testing.T) {
@@ -283,6 +390,12 @@ func TestChannelMonitorRedisRouteHealthWindowMarksRetentionIncreaseAsIncomplete(
 	require.True(t, available)
 	assert.Equal(t, now.Add(-time.Hour).Unix(), window.Snapshot.CoverageStart)
 	assert.Equal(t, 120, window.Snapshot.RetentionMinutes)
+	server.FastForward(61 * time.Minute)
+	server.SetTime(now.Add(61 * time.Minute))
+	windows, err := projection.ListRouteHealthWindows(t.Context())
+	require.NoError(t, err)
+	require.Len(t, windows, 1)
+	assert.Equal(t, "current", windows[0].Samples[0].EventID)
 }
 
 func TestChannelMonitorRedisRouteHealthProjectionHasNoGlobalRouteLimitAndReadsConsistently(t *testing.T) {
@@ -386,6 +499,48 @@ func TestChannelMonitorRedisRouteHealthProjectionRemovesCorruptRouteFromActiveIn
 	indexSize, err := projection.client.ZCard(context.Background(), ChannelMonitorRedisRouteHealthIndexKey()).Result()
 	require.NoError(t, err)
 	assert.Zero(t, indexSize)
+}
+
+func TestChannelMonitorRedisRouteHealthIndexKeepsRepairedWindow(t *testing.T) {
+	server, projection := useChannelMonitorRedisRouteHealthTestProjection(t)
+	now := time.Unix(1_750_000_000, 0)
+	ctx := t.Context()
+	server.SetTime(now)
+	key := ChannelMonitorRedisRouteHealthWindowKey(7, "model-a")
+	require.NoError(t, projection.client.ZAdd(ctx, ChannelMonitorRedisRouteHealthIndexKey(),
+		&redis.Z{Score: float64(now.Add(time.Hour).UnixMilli()), Member: key}).Err())
+	projection.client.AddHook(&channelMonitorRedisRouteHealthPipelineCountingHook{afterMetadata: func() {
+		event := newChannelMonitorRedisRouteHealthTestEvent("restored", 7, "model-a", now.Unix(), 1)
+		require.NoError(t, projection.HandleChannelMonitorEvents(ctx, []model.ChannelMonitorEvent{event}))
+	}})
+	_, err := projection.ListRouteHealthWindows(ctx)
+	require.NoError(t, err)
+	windows, err := projection.ListRouteHealthWindows(ctx)
+	require.NoError(t, err)
+	require.Len(t, windows, 1)
+	assert.Equal(t, "restored", windows[0].Samples[0].EventID)
+}
+
+func TestChannelMonitorRedisRouteHealthRefreshShrinksSampleLimit(t *testing.T) {
+	server, projection := useChannelMonitorRedisRouteHealthTestProjection(t)
+	now := time.Unix(1_750_000_000, 0)
+	server.SetTime(now)
+	ctx := t.Context()
+	require.NoError(t, projection.HandleChannelMonitorEvents(ctx, []model.ChannelMonitorEvent{
+		newChannelMonitorRedisRouteHealthTestEvent("first", 7, "model-a", now.Unix()-1, 1),
+		newChannelMonitorRedisRouteHealthTestEvent("second", 7, "model-a", now.Unix(), 2),
+	}))
+	projection.settingsFn = func() model.ChannelMonitorSmartScheduleRealtimeSettings {
+		return model.ChannelMonitorSmartScheduleRealtimeSettings{RetentionMinutes: 60, SampleLimit: 1}
+	}
+	for range 2 {
+		window, available, err := projection.GetRouteHealthWindow(ctx, 7, "model-a")
+		require.NoError(t, err)
+		require.True(t, available)
+		require.Len(t, window.Samples, 1)
+		assert.Equal(t, "second", window.Samples[0].EventID)
+		assert.Equal(t, now.Unix()-1, window.Snapshot.SampleLimitCutoffAt)
+	}
 }
 
 func TestChannelMonitorRedisRouteHealthProjectionConcurrentWritesConverge(t *testing.T) {

@@ -1,8 +1,10 @@
 package controller
 
 import (
+	"cmp"
 	"context"
 	"math"
+	"slices"
 	"sort"
 
 	"github.com/QuantumNous/new-api/model"
@@ -61,16 +63,19 @@ func channelSmartScheduleSchedulingRouteRealtimeEvents(
 		combined.DataCutoffAt = max(combined.DataCutoffAt, snapshot.DataCutoffAt)
 		combined.EventWatermark = max(combined.EventWatermark, snapshot.EventWatermark)
 	}
-	sort.SliceStable(events, func(i, j int) bool {
-		if events[i].OccurredAt != events[j].OccurredAt {
-			return events[i].OccurredAt < events[j].OccurredAt
-		}
-		return events[i].ChannelId < events[j].ChannelId
-	})
+	sortChannelSmartScheduleWindowEvents(events)
 	if maxRequests > 0 && len(events) > maxRequests {
 		events = events[len(events)-maxRequests:]
 	}
 	return events, combined, nil
+}
+
+// Keep identical ordering when the scheduler and the dashboard merge member
+// windows before selecting the most recent requests.
+func sortChannelSmartScheduleWindowEvents(events []model.ChannelMonitorEvent) {
+	slices.SortStableFunc(events, func(a, b model.ChannelMonitorEvent) int {
+		return cmp.Or(cmp.Compare(a.OccurredAt, b.OccurredAt), cmp.Compare(a.ChannelId, b.ChannelId))
+	})
 }
 
 func channelSmartScheduleEventsForWindow(

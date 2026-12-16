@@ -1111,6 +1111,13 @@ export type ChannelMonitorSmartScheduleRoute = {
   economic_role?: ChannelMonitorSmartScheduleEconomicRole
   current_window_score?: number | null
   current_window_score_details?: ChannelMonitorSmartScheduleScoreDetails | null
+  /** Dispatched business attempts recorded in the five minutes before the query. */
+  recent_traffic?: {
+    first_count: number
+    retry_count: number
+    last_request_at: number
+    complete: boolean
+  }
   /** Effective routing state used by request selection for logical groups. */
   effective_priority?: number
   effective_weight?: number
@@ -1128,6 +1135,7 @@ export type ChannelMonitorSmartScheduleRoute = {
 
 export type ChannelMonitorSmartScheduleSampleItem = {
   channel_id: number
+  group?: string
   model: string
   performance_window: ChannelMonitorSmartScheduleSharedSamples
   stability_window: ChannelMonitorSmartScheduleSharedSamples

@@ -34,11 +34,10 @@ func applyChannelSmartScheduleRedisRuntimeEffects(
 		if !event.SchedulingEligible {
 			continue
 		}
-		modelName := ratio_setting.FormatMatchingModelName(strings.TrimSpace(event.ModelName))
+		modelName := service.ChannelMonitorRouteHealthModelName(&event)
 		if event.ChannelId <= 0 || modelName == "" {
 			continue
 		}
-		event.ModelName = modelName
 		key := channelSmartScheduleRedisRuntimeRouteKey{channelId: event.ChannelId, modelName: modelName}
 		affected[key] = append(affected[key], event)
 	}
@@ -53,22 +52,35 @@ func applyChannelSmartScheduleRedisRuntimeEffects(
 		return keys[i].channelId < keys[j].channelId
 	})
 	for _, key := range keys {
-		window, available, err := service.GetChannelMonitorRedisRouteHealthWindow(ctx, key.channelId, key.modelName)
+		windowKey, valid := service.NewChannelMonitorRedisRouteHealthRouteKey(key.channelId, key.modelName)
+		if !valid {
+			continue
+		}
+		batch, err := service.GetChannelMonitorRedisRouteHealthWindows(ctx, []service.ChannelMonitorRedisRouteHealthRouteKey{windowKey})
 		if err != nil {
 			return err
 		}
+		// Replayed attempts older than the projection's retention can no
+		// longer contribute to protection. Still retry a missing live window.
+		current := slices.DeleteFunc(affected[key], func(event model.ChannelMonitorEvent) bool {
+			return event.OccurredAt < batch.RetentionStart
+		})
+		if len(current) == 0 {
+			continue
+		}
+		window, available := batch.Windows[windowKey]
 		if !available {
 			return service.ErrChannelMonitorRedisRouteHealthUnavailable
 		}
-		effectAt, eventSequence, err := channelSmartScheduleRedisRuntimeEffectPosition(affected[key])
+		effectAt, eventSequence, err := channelSmartScheduleRedisRuntimeEffectPosition(current)
 		if err != nil {
 			return err
 		}
-		rateLimited, failures := channelSmartScheduleRedisRuntimeFailures(affected[key])
-		if rateLimited != nil {
+		rateLimits, failures := channelSmartScheduleRedisRuntimeFailures(current)
+		for _, rateLimited := range rateLimits {
 			if err := applyChannelSmartScheduleRuntimeFailureWithSource(
 				key.channelId,
-				key.modelName,
+				rateLimited.ModelName,
 				channelSmartScheduleRedisEventError(*rateLimited),
 				false,
 				false,
@@ -134,7 +146,7 @@ func channelSmartScheduleRedisRuntimeEffectPosition(
 
 func channelSmartScheduleRedisRuntimeFailures(
 	events []model.ChannelMonitorEvent,
-) (*model.ChannelMonitorEvent, []*model.ChannelMonitorEvent) {
+) ([]*model.ChannelMonitorEvent, []*model.ChannelMonitorEvent) {
 	sort.SliceStable(events, func(i int, j int) bool {
 		if events[i].EventSequence != events[j].EventSequence {
 			return events[i].EventSequence < events[j].EventSequence
@@ -144,7 +156,8 @@ func channelSmartScheduleRedisRuntimeFailures(
 		}
 		return events[i].EventId < events[j].EventId
 	})
-	var rateLimited *model.ChannelMonitorEvent
+	var rateLimits []*model.ChannelMonitorEvent
+	cooldownIndex := make(map[string]int)
 	var failures []*model.ChannelMonitorEvent
 	for index := range events {
 		event := &events[index]
@@ -154,12 +167,20 @@ func channelSmartScheduleRedisRuntimeFailures(
 			continue
 		}
 		if event.StatusCode != nil && *event.StatusCode == http.StatusTooManyRequests {
-			rateLimited = event
+			// Several requested names can share one health window. Keep the
+			// latest 429 per cooldown key without re-reading that window.
+			event.ModelName = ratio_setting.FormatMatchingModelName(strings.TrimSpace(event.ModelName))
+			if index, ok := cooldownIndex[event.ModelName]; ok {
+				rateLimits[index] = event
+			} else {
+				cooldownIndex[event.ModelName] = len(rateLimits)
+				rateLimits = append(rateLimits, event)
+			}
 			continue
 		}
 		failures = append(failures, event)
 	}
-	return rateLimited, failures
+	return rateLimits, failures
 }
 
 func channelSmartScheduleRedisEventError(event model.ChannelMonitorEvent) *types.NewAPIError {
@@ -188,12 +209,13 @@ func channelSmartScheduleRedisWindowEvents(
 	maxEventSequence int64,
 ) []model.ChannelMonitorEvent {
 	windowStart = max(windowStart, observationSince)
-	events := make([]model.ChannelMonitorEvent, 0, len(window.Samples))
-	for _, sample := range window.Samples {
+	first := sort.Search(len(window.Samples), func(i int) bool { return window.Samples[i].OccurredAt >= windowStart })
+	events := make([]model.ChannelMonitorEvent, 0, len(window.Samples)-first)
+	for _, sample := range window.Samples[first:] {
 		if maxEventSequence > 0 && sample.EventSequence > uint64(maxEventSequence) {
 			continue
 		}
-		if sample.OccurredAt < windowStart || !sample.SchedulingEligible ||
+		if !sample.SchedulingEligible ||
 			!sample.RequestDispatched || sample.FinalRetrySummary ||
 			sample.Outcome == model.ChannelMonitorEventOutcomeCanceled ||
 			sample.Outcome == model.ChannelMonitorEventOutcomeUnresolved {
@@ -214,8 +236,9 @@ func channelSmartScheduleRedisWindowEvents(
 			RuntimeProtectionEligible: sample.RuntimeProtectionEligible,
 			StatusCode:                sample.StatusCode, ErrorCode: sample.ErrorCode, ErrorMessage: sample.ErrorMessage,
 			FirstTokenMs: sample.FirstTokenMs, TPS: sample.TPS, AttemptDurationMs: sample.AttemptDurationMs,
-			TextGeneration: sample.TextGeneration,
-			IsStream:       sample.IsStream, ReliableInputTokens: sample.ReliableInputTokens,
+			CompletionTokens: sample.TPSOutputTokens,
+			TextGeneration:   sample.TextGeneration,
+			IsStream:         sample.IsStream, ReliableInputTokens: sample.ReliableInputTokens,
 		})
 	}
 	if maxRequests > 0 && len(events) > maxRequests {

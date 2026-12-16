@@ -228,6 +228,54 @@ func TestChannelSmartScheduleTrafficPolicyCacheSelectionFailsClosedAndFallsBackT
 	assert.Equal(t, 5213, channel.Id)
 }
 
+func TestChannelSmartScheduleCachedSelectionKeepsPriorityLayersAcrossRequests(t *testing.T) {
+	setupChannelSmartScheduleRedisSnapshotTest(t)
+	// Effective priority can differ from physical order after grouping.
+	routes := []channelSmartScheduleCachedRoute{
+		{channelId: 1, priority: 50, weight: 10, participates: true},
+		{channelId: 2, priority: 100, weight: 0, participates: true},
+		{channelId: 3, priority: 100, weight: 10, participates: true,
+			temporaryTrafficKind: ChannelSmartScheduleTemporaryTrafficExploration, explorationMaxPromptTokens: 100},
+		{channelId: 4, priority: 10, weight: 10, participates: true},
+		{channelId: 5, priority: 110, weight: 10},
+	}
+	channelSyncLock.Lock()
+	logicalChannelRuntimeCache = &LogicalChannelRuntimeSnapshot{}
+	logicalChannelRuntimeDirty = false
+	channelSmartScheduleRouteCacheDirty = nil
+	channelsIDM = make(map[int]*Channel)
+	for _, route := range routes {
+		channelsIDM[route.channelId] = &Channel{Id: route.channelId, Status: common.ChannelStatusEnabled}
+	}
+	channelSmartScheduleRouteCache = map[string]map[string][]channelSmartScheduleCachedRoute{"vip": {"model-a": routes}}
+	channelSyncLock.Unlock()
+
+	for _, tc := range []struct {
+		name    string
+		retry   int
+		options ChannelSelectionOptions
+		want    int
+	}{
+		{"negative retry uses first layer", -1, ChannelSelectionOptions{}, 3},
+		{"next distinct layer", 1, ChannelSelectionOptions{}, 1},
+		{"last layer", 99, ChannelSelectionOptions{}, 4},
+		{"large request skips exploration", 0, ChannelSelectionOptions{EstimatedPromptTokens: 101}, 2},
+		{"exclude first layer", 1, ChannelSelectionOptions{ExcludedChannelIds: []int{2, 3}}, 1},
+		{"normal request can still use exploration", 0, ChannelSelectionOptions{}, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var decision ChannelRoutingDecision
+			tc.options.ObserveRouting = func(selected ChannelRoutingDecision) { decision = selected }
+			channel, err := GetRandomSatisfiedChannel("vip", "model-a", tc.retry, nil, tc.options)
+			require.NoError(t, err)
+			require.NotNil(t, channel)
+			assert.Equal(t, tc.want, channel.Id)
+			assert.Equal(t, tc.want, decision.CandidateChannelID)
+			assert.Equal(t, tc.want, decision.ChannelID)
+		})
+	}
+}
+
 func TestChannelSmartScheduleTrafficPolicyDisabledRestoresOfficialCandidates(t *testing.T) {
 	db := setupChannelSmartScheduleRouteTestDB(t)
 	useDatabaseChannelSelection(t)

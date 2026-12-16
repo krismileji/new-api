@@ -27,6 +27,7 @@ type channelSmartScheduleRouteResponse struct {
 	GrossMargin               *float64                                `json:"gross_margin,omitempty"`
 	EconomicRole              string                                  `json:"economic_role,omitempty"`
 	CurrentWindowScore        *float64                                `json:"current_window_score"`
+	RecentTraffic             *channelSmartScheduleRecentTraffic      `json:"recent_traffic,omitempty"`
 	CurrentWindowScoreDetails *model.ChannelSmartScheduleScoreDetails `json:"current_window_score_details,omitempty"`
 	State                     model.ChannelSmartScheduleRouteState    `json:"state"`
 	EffectivePriority         int64                                   `json:"effective_priority"`
@@ -42,6 +43,7 @@ type channelSmartScheduleRouteResponse struct {
 
 type channelSmartScheduleSampleItem struct {
 	ChannelId         int                                        `json:"channel_id"`
+	Group             string                                     `json:"group"`
 	Model             string                                     `json:"model"`
 	PerformanceWindow model.ChannelSmartScheduleModelSampleState `json:"performance_window"`
 	StabilityWindow   model.ChannelSmartScheduleModelSampleState `json:"stability_window"`
