@@ -1761,6 +1761,11 @@ func refreshChannelSmartScheduleAdaptivePoolWithMetricReader(
 	}
 	if !hasChanges || expectedDatabase != model.DB {
 		if redisEventSequence > 0 && expectedDatabase == model.DB {
+			// Physical rows alone cannot verify a logical group's overlays.
+			if !slices.ContainsFunc(routes, func(route model.ChannelSmartScheduleRoute) bool { return route.LogicalChannelId > 0 }) &&
+				model.ChannelSmartSchedulePoolPublished(ctx, poolKey.group, poolKey.model, physicalRouteByChannel) {
+				return false, nil
+			}
 			if err := model.RefreshChannelSmartScheduleRoutePoolCache(poolKey.group, poolKey.model); err != nil {
 				model.InitChannelCache()
 				return false, fmt.Errorf("刷新 Redis 自适应备援路由缓存失败: %w", err)

@@ -163,6 +163,12 @@ func runChannelSmartScheduleRefreshWorker(
 }
 
 func refreshChannelSmartScheduleKey(ctx context.Context, _ channelSmartScheduleRefreshKey) error {
+	// A queued wakeup can outlive its change: another pool's full rebuild
+	// or a remote publication may already have covered it.
+	if !channelSmartScheduleRouteSnapshotIsDirty() && !channelSmartScheduleRouteSnapshotNeedsRenewal(time.Now()) &&
+		loadChannelSmartScheduleRouteSnapshot(ctx) == nil && !channelSmartScheduleRouteSnapshotIsDirty() {
+		return nil
+	}
 	return publishChannelSmartScheduleRouteSnapshot(ctx)
 }
 

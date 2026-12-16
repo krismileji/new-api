@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +21,7 @@ const (
 	channelSmartScheduleRouteSnapshotSchemaVersion = 1
 	channelSmartScheduleRouteSnapshotKeyPrefix     = "channel_smart_schedule:v1:route_snapshot"
 	channelSmartScheduleRouteSnapshotPointerKey    = channelSmartScheduleRouteSnapshotKeyPrefix + ":current"
+	channelSmartScheduleRouteSnapshotPreviousKey   = channelSmartScheduleRouteSnapshotKeyPrefix + ":previous"
 	channelSmartScheduleRouteSnapshotRevisionKey   = channelSmartScheduleRouteSnapshotKeyPrefix + ":revision"
 	channelSmartScheduleRouteSnapshotWatermarkKey  = channelSmartScheduleRouteSnapshotKeyPrefix + ":source_watermark"
 	channelSmartScheduleRouteSnapshotGeneratedKey  = channelSmartScheduleRouteSnapshotKeyPrefix + ":generated_at"
@@ -185,6 +187,50 @@ func channelSmartScheduleRouteSnapshotNeedsRenewal(now time.Time) bool {
 	}
 	age := now.Sub(time.UnixMilli(metadata.GeneratedAt))
 	return age < -5*time.Minute || age >= channelSmartScheduleRouteSnapshotMaxAgeDuration()/2
+}
+
+// ChannelSmartSchedulePoolPublished checks a no-change event against the
+// physical rows read by the scheduler. A replay after SQL commit but before
+// publication must still request a rebuild, even when the calculation is a no-op.
+func ChannelSmartSchedulePoolPublished(ctx context.Context, group, modelName string, physical map[int]ChannelSmartScheduleRoute) bool {
+	client := common.RedisMonitorReadClient()
+	if client == nil || len(physical) == 0 {
+		return false
+	}
+	channelSyncLock.RLock()
+	status := channelSmartScheduleRouteSnapshotStatusLocked()
+	monitor := channelSmartScheduleMonitorReadCache
+	channelSyncLock.RUnlock()
+	if !status.Available || status.Degraded || monitor == nil || monitor.Revision != status.Revision ||
+		monitor.SourceWatermark != status.SourceWatermark {
+		return false
+	}
+	matched := 0
+	for i := range monitor.Routes {
+		row := &monitor.Routes[i]
+		if row.Group != group || row.Model != modelName {
+			continue
+		}
+		expected, ok := physical[row.ChannelId]
+		// Shared samples belong to the live measurement window, not the
+		// published route. Keep all state, including internal write guards.
+		expected.SharedSamples = ChannelSmartScheduleModelSampleState{}
+		if !ok || !reflect.DeepEqual(row, &expected) {
+			return false
+		}
+		matched++
+	}
+	if matched != len(physical) {
+		return false
+	}
+	key := channelSmartScheduleRouteSnapshotVersionKey(status.Revision)
+	pipe := client.TxPipeline()
+	counters := pipe.MGet(ctx, channelSmartScheduleRouteSnapshotPointerKey, channelSmartScheduleRouteSnapshotWatermarkKey)
+	parts := pipe.Exists(ctx, key, key+":monitor")
+	_, err := pipe.Exec(ctx)
+	return err == nil && parts.Val() == 2 &&
+		counters.Val()[0] == strconv.FormatInt(status.Revision, 10) &&
+		counters.Val()[1] == strconv.FormatInt(status.SourceWatermark, 10)
 }
 
 func GetChannelSmartScheduleRouteSnapshotStatus() ChannelSmartScheduleRouteSnapshotStatus {
@@ -571,6 +617,12 @@ func commitChannelSmartScheduleRouteSnapshot(
 		if pointer >= snapshot.Revision {
 			return ErrChannelSmartScheduleRouteSnapshotInvalid
 		}
+		// Failed publications can leave gaps in the revision counter. Retire
+		// the actual previous pair, never a version inferred by subtraction.
+		previous, err := readChannelSmartScheduleRouteCounter(ctx, tx, channelSmartScheduleRouteSnapshotPreviousKey)
+		if err != nil {
+			return err
+		}
 		watermark, err := readChannelSmartScheduleRouteCounter(ctx, tx, channelSmartScheduleRouteSnapshotWatermarkKey)
 		if err != nil {
 			return err
@@ -599,7 +651,12 @@ func commitChannelSmartScheduleRouteSnapshot(
 			}
 			pipe.Rename(ctx, temporaryKey, versionKey)
 			pipe.Expire(ctx, versionKey, channelSmartScheduleRouteSnapshotTTL)
+			if previous > 0 && previous < pointer {
+				retired := channelSmartScheduleRouteSnapshotVersionKey(previous)
+				pipe.Del(ctx, retired, retired+":monitor")
+			}
 			if pointer > 0 {
+				pipe.Set(ctx, channelSmartScheduleRouteSnapshotPreviousKey, pointer, channelSmartScheduleRouteSnapshotTTL)
 				pipe.Expire(ctx, channelSmartScheduleRouteSnapshotVersionKey(pointer)+":monitor", channelSmartScheduleRouteSnapshotPreviousTTL)
 				pipe.Expire(ctx, channelSmartScheduleRouteSnapshotVersionKey(pointer), channelSmartScheduleRouteSnapshotPreviousTTL)
 			}
@@ -609,7 +666,7 @@ func commitChannelSmartScheduleRouteSnapshot(
 			return nil
 		})
 		return err
-	}, channelSmartScheduleRouteSnapshotLeaseKey, channelSmartScheduleRouteSnapshotPointerKey,
+	}, channelSmartScheduleRouteSnapshotLeaseKey, channelSmartScheduleRouteSnapshotPointerKey, channelSmartScheduleRouteSnapshotPreviousKey,
 		channelSmartScheduleRouteSnapshotWatermarkKey, channelSmartScheduleRouteSnapshotGeneratedKey, temporaryKey)
 }
 
@@ -629,6 +686,10 @@ func loadChannelSmartScheduleRouteSnapshot(ctx context.Context) (err error) {
 	if client == nil {
 		return ErrChannelSmartScheduleRouteSnapshotUnavailable
 	}
+	return loadChannelSmartSchedulePublishedVersion(ctx, client, 0)
+}
+
+func loadChannelSmartSchedulePublishedVersion(ctx context.Context, client *redis.Client, missingRevision int64) error {
 	values, err := client.MGet(
 		ctx,
 		channelSmartScheduleRouteSnapshotPointerKey,
@@ -644,6 +705,9 @@ func loadChannelSmartScheduleRouteSnapshot(ctx context.Context) (err error) {
 	revision, err := strconv.ParseInt(pointer, 10, 64)
 	if err != nil || revision <= 0 {
 		return ErrChannelSmartScheduleRouteSnapshotInvalid
+	}
+	if revision == missingRevision {
+		return ErrChannelSmartScheduleRouteSnapshotUnavailable
 	}
 	if values[1] == nil {
 		return ErrChannelSmartScheduleRouteSnapshotUnavailable
@@ -672,14 +736,23 @@ func loadChannelSmartScheduleRouteSnapshot(ctx context.Context) (err error) {
 			}
 		}
 	}
-	payload, err := client.Get(ctx, channelSmartScheduleRouteSnapshotVersionKey(revision)).Bytes()
-	if errors.Is(err, redis.Nil) {
-		return ErrChannelSmartScheduleRouteSnapshotUnavailable
-	}
+	// Read both parts in one command so retiring a version cannot split
+	// a reader's route and monitor snapshots across two publications.
+	key := channelSmartScheduleRouteSnapshotVersionKey(revision)
+	pair, err := client.MGet(ctx, key, key+":monitor").Result()
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrChannelSmartScheduleRouteSnapshotUnavailable, err)
 	}
-	snapshot, err := unmarshalChannelSmartScheduleRouteSnapshot(payload)
+	payload, ok := pair[0].(string)
+	if !ok {
+		// Two publications can retire our version between the pointer and
+		// pair reads. Retry once with a fresh pointer and watermark.
+		if missingRevision == 0 {
+			return loadChannelSmartSchedulePublishedVersion(ctx, client, revision)
+		}
+		return ErrChannelSmartScheduleRouteSnapshotUnavailable
+	}
+	snapshot, err := unmarshalChannelSmartScheduleRouteSnapshot([]byte(payload))
 	if err != nil {
 		return err
 	}
@@ -690,7 +763,9 @@ func loadChannelSmartScheduleRouteSnapshot(ctx context.Context) (err error) {
 		markChannelSmartScheduleRouteSnapshotDirtyFromRemote(sourceWatermark)
 		return ErrChannelSmartScheduleRouteSnapshotInvalid
 	}
-	loadChannelSmartScheduleMonitorReadModel(ctx, client, snapshot)
+	if monitor, ok := pair[1].(string); ok {
+		loadChannelSmartScheduleMonitorReadModel(monitor, snapshot)
+	}
 	if snapshot.Monitor == nil {
 		// Older publishers do not have a companion payload. Ask the background
 		// publisher for a new generation instead of issuing page-time SQL.

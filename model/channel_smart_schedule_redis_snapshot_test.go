@@ -160,6 +160,109 @@ func TestChannelSmartScheduleRedisSnapshotPublishesVersionedCompletePayload(t *t
 	require.NoError(t, redisClient.Get(context.Background(), currentVersionKey+":monitor").Err())
 }
 
+func TestChannelSmartScheduleRedisSnapshotRetiresSupersededPairsAcrossRevisionGaps(t *testing.T) {
+	db, _, client := setupChannelSmartScheduleRedisSnapshotTest(t)
+	seedChannelSmartScheduleRedisSnapshotTest(t, db)
+	ctx := t.Context()
+	require.NoError(t, publishChannelSmartScheduleRouteSnapshot(ctx))
+	// Failed publishers may reserve revisions without committing them.
+	require.NoError(t, client.Set(ctx, channelSmartScheduleRouteSnapshotRevisionKey, 5, 0).Err())
+	require.NoError(t, publishChannelSmartScheduleRouteSnapshot(ctx))
+	require.NoError(t, client.Set(ctx, channelSmartScheduleRouteSnapshotRevisionKey, 9, 0).Err())
+	require.NoError(t, publishChannelSmartScheduleRouteSnapshot(ctx))
+
+	for _, suffix := range []string{"", ":monitor"} {
+		assert.ErrorIs(t, client.Get(ctx, channelSmartScheduleRouteSnapshotVersionKey(1)+suffix).Err(), redis.Nil)
+		for _, revision := range []int64{6, 10} {
+			key := channelSmartScheduleRouteSnapshotVersionKey(revision) + suffix
+			assert.Positive(t, client.PTTL(ctx, key).Val())
+		}
+	}
+	assert.Equal(t, "10", client.Get(ctx, channelSmartScheduleRouteSnapshotPointerKey).Val())
+}
+
+type advanceSnapshotOnRead struct {
+	client *redis.Client
+	done   bool
+}
+
+func (h *advanceSnapshotOnRead) BeforeProcess(ctx context.Context, cmd redis.Cmder) (context.Context, error) {
+	if !h.done && cmd.Name() == "mget" && cmd.Args()[1] == channelSmartScheduleRouteSnapshotVersionKey(1) {
+		h.done = true
+		return ctx, h.client.Set(ctx, channelSmartScheduleRouteSnapshotPointerKey, 3, time.Hour).Err()
+	}
+	return ctx, nil
+}
+
+func (*advanceSnapshotOnRead) AfterProcess(context.Context, redis.Cmder) error { return nil }
+func (*advanceSnapshotOnRead) BeforeProcessPipeline(ctx context.Context, _ []redis.Cmder) (context.Context, error) {
+	return ctx, nil
+}
+func (*advanceSnapshotOnRead) AfterProcessPipeline(context.Context, []redis.Cmder) error { return nil }
+
+func TestChannelSmartScheduleRedisSnapshotReaderOvertakenByTwoPublications(t *testing.T) {
+	db, _, client := setupChannelSmartScheduleRedisSnapshotTest(t)
+	seedChannelSmartScheduleRedisSnapshotTest(t, db)
+	ctx := t.Context()
+	for range 3 {
+		require.NoError(t, publishChannelSmartScheduleRouteSnapshot(ctx))
+	}
+	// Simulate a second instance which observed the pointer before the
+	// other writer advanced it twice and retired both parts of version 1.
+	channelSyncLock.Lock()
+	channelSmartScheduleLocalSnapshotMetadataCache = nil
+	channelSmartScheduleMonitorReadCache = nil
+	channelSyncLock.Unlock()
+	require.NoError(t, client.Set(ctx, channelSmartScheduleRouteSnapshotPointerKey, 1, time.Hour).Err())
+	client.AddHook(&advanceSnapshotOnRead{client: client})
+	require.NoError(t, loadChannelSmartScheduleRouteSnapshot(ctx))
+	assert.EqualValues(t, 3, GetChannelSmartScheduleRouteSnapshotStatus().Revision)
+	require.NotNil(t, channelSmartScheduleMonitorReadCache)
+	assert.EqualValues(t, 3, channelSmartScheduleMonitorReadCache.Revision)
+}
+
+func TestChannelSmartScheduleRefreshCoalescesCoveredRequests(t *testing.T) {
+	db, _, client := setupChannelSmartScheduleRedisSnapshotTest(t)
+	seedChannelSmartScheduleRedisSnapshotTest(t, db)
+	ctx := t.Context()
+	require.NoError(t, publishChannelSmartScheduleRouteSnapshot(ctx))
+
+	// Both wakeups were already covered by a complete publication.
+	require.NoError(t, refreshChannelSmartScheduleKey(ctx, channelSmartScheduleRefreshKey{runtime: true}))
+	require.NoError(t, refreshChannelSmartScheduleKey(ctx, channelSmartScheduleRefreshKey{group: "vip", model: "model-a"}))
+	assert.Equal(t, "1", client.Get(ctx, channelSmartScheduleRouteSnapshotPointerKey).Val())
+
+	markChannelSmartScheduleRoutePoolDirty("vip", "model-a")
+	require.NoError(t, refreshChannelSmartScheduleKey(ctx, channelSmartScheduleRefreshKey{group: "vip", model: "model-a"}))
+	assert.Equal(t, "2", client.Get(ctx, channelSmartScheduleRouteSnapshotPointerKey).Val())
+	assert.False(t, GetChannelSmartScheduleRouteSnapshotStatus().Dirty)
+}
+
+func TestChannelSmartScheduleRedisSnapshotCoversOnlyPublishedPoolState(t *testing.T) {
+	db, _, client := setupChannelSmartScheduleRedisSnapshotTest(t)
+	seedChannelSmartScheduleRedisSnapshotTest(t, db)
+	ctx := t.Context()
+	require.NoError(t, publishChannelSmartScheduleRouteSnapshot(ctx))
+	routes, err := GetChannelSmartScheduleRoutePoolForRefresh(ctx, "vip", "model-a")
+	require.NoError(t, err)
+	require.Len(t, routes, 1)
+	physical := map[int]ChannelSmartScheduleRoute{9701: routes[0]}
+	assert.True(t, ChannelSmartSchedulePoolPublished(ctx, "vip", "model-a", physical))
+
+	// A replay may see an already committed change that never reached Redis.
+	changed := routes[0]
+	changed.State.Revision++
+	physical[9701] = changed
+	assert.False(t, ChannelSmartSchedulePoolPublished(ctx, "vip", "model-a", physical))
+	physical[9701] = routes[0]
+	require.NoError(t, client.Incr(ctx, channelSmartScheduleRouteSnapshotWatermarkKey).Err())
+	assert.False(t, ChannelSmartSchedulePoolPublished(ctx, "vip", "model-a", physical))
+	require.NoError(t, publishChannelSmartScheduleRouteSnapshot(ctx))
+	assert.True(t, ChannelSmartSchedulePoolPublished(ctx, "vip", "model-a", physical))
+	require.NoError(t, client.Del(ctx, channelSmartScheduleRouteSnapshotVersionKey(2)+":monitor").Err())
+	assert.False(t, ChannelSmartSchedulePoolPublished(ctx, "vip", "model-a", physical))
+}
+
 func TestChannelSmartScheduleRedisSnapshotLoadsAcrossInstancesAndRejectsCorruption(t *testing.T) {
 	db, _, redisClient := setupChannelSmartScheduleRedisSnapshotTest(t)
 	seedChannelSmartScheduleRedisSnapshotTest(t, db)

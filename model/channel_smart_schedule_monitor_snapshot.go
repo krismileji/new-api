@@ -1,14 +1,12 @@
 package model
 
 import (
-	"context"
 	"errors"
 	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
-	"github.com/go-redis/redis/v8"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -142,13 +140,9 @@ func channelSmartScheduleUseSharedReadModel() bool {
 	return common.RedisEnabled && common.MemoryCacheEnabled
 }
 
-func loadChannelSmartScheduleMonitorReadModel(ctx context.Context, client *redis.Client, snapshot *channelSmartScheduleRouteSnapshot) {
-	data, err := client.Get(ctx, channelSmartScheduleRouteSnapshotVersionKey(snapshot.Revision)+":monitor").Bytes()
-	if err != nil {
-		return
-	}
+func loadChannelSmartScheduleMonitorReadModel(data string, snapshot *channelSmartScheduleRouteSnapshot) {
 	var readModel channelSmartScheduleMonitorReadModel
-	if common.Unmarshal(data, &readModel) != nil {
+	if common.UnmarshalJsonStr(data, &readModel) != nil {
 		return
 	}
 	if readModel.Revision != snapshot.Revision || readModel.SourceWatermark != snapshot.SourceWatermark || readModel.GeneratedAt != snapshot.GeneratedAt {
