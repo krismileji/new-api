@@ -29,7 +29,7 @@ func GetChannelMonitorRedisRealtimeStatus(ctx context.Context) ChannelMonitorRed
 		defer cancel()
 		status := getChannelMonitorRedisRealtimeStatus(queryCtx, client, time.Now())
 		applyChannelDailyCostReliableStatus(&status, client, queryCtx)
-		status.RedisPoolStats = common.GetRedisClientPoolStats()
+		// Keep pool counters, degraded roles and reasons from the same sample.
 		return status, nil
 	})
 

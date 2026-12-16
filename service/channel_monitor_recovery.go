@@ -68,12 +68,17 @@ func deriveChannelMonitorRecovery(input channelMonitorRecoveryInput, previous ch
 	reasons := append([]string{}, input.ExtraReasons...)
 	gaps := append([]string{}, previous.Snapshot.DataGapReasons...)
 	gaps = append(gaps, input.DataGapReasons...)
+	transientDeadline := diagnostics.transientConsumerDeadline()
 	for _, reason := range raw.DegradedReasons {
 		switch reason {
 		case ChannelMonitorRedisDegradedReasonWriterQueueFull, ChannelMonitorRedisDegradedReasonCostPublishFailure, ChannelMonitorRedisDegradedReasonCostDeadLetter, "samples_dropped", "daily_replay_incomplete":
 			gaps = append(gaps, reason)
 		case ChannelMonitorRedisDegradedReasonEventBacklog, ChannelMonitorRedisDegradedReasonCostStreamBacklog:
 			// Small in-flight batches are normal. Persistent backlog is assessed below.
+		case ChannelMonitorRedisDegradedReasonContextDeadline:
+			if !transientDeadline {
+				reasons = append(reasons, reason)
+			}
 		case ChannelMonitorRedisDegradedReasonPoolCongested:
 			// Repeated short peaks must not accumulate into a five-minute
 			// incident while no individual pool stays congested for a minute.
@@ -203,12 +208,16 @@ func deriveChannelMonitorRecovery(input channelMonitorRecoveryInput, previous ch
 		}
 		return state
 	}
-	if state.HealthySince == 0 || input.Now-previous.Snapshot.CheckedAt > channelMonitorRecoveryStaleSeconds {
+	// A single consumer timeout need not start an incident, but it is not
+	// evidence of stable recovery from an existing one.
+	if transientDeadline {
+		state.HealthySince = 0
+	} else if state.HealthySince == 0 || input.Now-previous.Snapshot.CheckedAt > channelMonitorRecoveryStaleSeconds {
 		state.HealthySince = input.Now
 	}
-	state.Snapshot.RecoveryConfirmed = input.Now-state.HealthySince >= channelMonitorRecoveryStableSeconds
+	state.Snapshot.RecoveryConfirmed = state.HealthySince > 0 && input.Now-state.HealthySince >= channelMonitorRecoveryStableSeconds
 	if wasAbnormal {
-		if state.HealthySince == 0 || input.Now-state.HealthySince < channelMonitorRecoveryStableSeconds {
+		if !state.Snapshot.RecoveryConfirmed {
 			state.Health = previous.Health
 			state.Snapshot.Status = ChannelMonitorHealthDegraded
 			state.Snapshot.FirstDegradedAt = previous.Snapshot.FirstDegradedAt

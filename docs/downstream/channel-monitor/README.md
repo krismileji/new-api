@@ -22,7 +22,7 @@ Root 管理入口为 `/channel-monitor`，API 前缀为 `/api/channel_monitor`�
 - [分析与下钻](analytics.md)：成本与请求指标合为同一张明细表、自用 API Key 仅计成本且不计收入、总成本右侧独立展示自用成本、默认按缓存利用率降序排列、统一排序分页、渠道、用户、API Key、智能调度探测与模型测试合并、模型、按查询范围判断待处理成本、指标分母与历史回填。
 - [刷新与数据状态](realtime-monitoring.md)：刷新方式、失败时的旧数据时间提示、API Key 并发统计延迟、日统计共享初始化、数据库临时基线、统计时间和覆盖提示。
 - [统计口径与完整性](data-consistency.md)：跨日、数据缺口、清理与不同共享关系的边界。
-- [运行状态与诊断](recovery-troubleshooting.md)：健康状态、今日诊断、系统任务历史筛选与清理、异常处理和告警。
+- [运行状态与诊断](recovery-troubleshooting.md)：健康状态、今日诊断、系统任务历史筛选与清理、Redis 消费超时日志和邮件告警条件。
 
 ## 路由与限流
 

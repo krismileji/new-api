@@ -72,6 +72,8 @@ type RedisClientPoolStats struct {
 	Misses                    uint32          `json:"misses"`
 	Timeouts                  uint32          `json:"timeouts"`
 	ContextDeadlineCount      uint64          `json:"context_deadline_count"`
+	ContextDeadlineSeconds    int64           `json:"context_deadline_seconds,omitempty"`
+	ContextDeadlineBurst      bool            `json:"context_deadline_burst,omitempty"`
 	PoolTimeoutCount          uint64          `json:"pool_timeout_count"`
 	CommandCount              uint64          `json:"command_count"`
 	CommandErrorCount         uint64          `json:"command_error_count"`
@@ -94,6 +96,7 @@ var redisClientPoolSizes struct {
 }
 
 type redisClientCommandMetrics struct {
+	role                      RedisClientRole
 	health                    redisCommandHealth
 	commandCount              atomic.Uint64
 	commandErrorCount         atomic.Uint64
@@ -132,11 +135,7 @@ func (hook *redisClientCommandMetricsHook) AfterProcess(ctx context.Context, cmd
 	if hook == nil || hook.metrics == nil {
 		return nil
 	}
-	var cmdErr error
-	if cmd != nil {
-		cmdErr = cmd.Err()
-	}
-	hook.metrics.record(ctx, cmdErr)
+	hook.metrics.record(ctx, cmd)
 	return nil
 }
 
@@ -163,11 +162,25 @@ func (hook *redisClientCommandMetricsHook) AfterProcessPipeline(ctx context.Cont
 	hook.metrics.commandCount.Add(uint64(len(cmds)))
 	hook.metrics.commandLatencyTotalMicros.Add(micros)
 	hook.metrics.updateMax(micros)
+	var firstTimeout redis.Cmder
 	for _, cmd := range cmds {
 		if cmd == nil {
 			continue
 		}
-		hook.metrics.recordError(cmd.Err())
+		err := cmd.Err()
+		if errors.Is(err, context.DeadlineExceeded) {
+			// One pipeline deadline can be copied to many commands. Keep
+			// per-command metrics but only one timeout in the alert window.
+			if firstTimeout != nil {
+				hook.metrics.countError(err)
+				continue
+			}
+			firstTimeout = cmd
+		}
+		hook.metrics.recordError(err)
+	}
+	if firstTimeout != nil && hook.metrics.role == RedisClientRoleMonitorConsumer {
+		logRedisConsumerTimeout(firstTimeout, elapsed, len(cmds))
 	}
 	return nil
 }
@@ -180,7 +193,7 @@ func redisClientCommandStart(ctx context.Context) (time.Time, bool) {
 	return start, ok
 }
 
-func (metrics *redisClientCommandMetrics) record(ctx context.Context, err error) {
+func (metrics *redisClientCommandMetrics) record(ctx context.Context, cmd redis.Cmder) {
 	if metrics == nil {
 		return
 	}
@@ -196,7 +209,14 @@ func (metrics *redisClientCommandMetrics) record(ctx context.Context, err error)
 	metrics.commandCount.Add(1)
 	metrics.commandLatencyTotalMicros.Add(micros)
 	metrics.updateMax(micros)
+	var err error
+	if cmd != nil {
+		err = cmd.Err()
+	}
 	metrics.recordError(err)
+	if err != nil && metrics.role == RedisClientRoleMonitorConsumer && errors.Is(err, context.DeadlineExceeded) {
+		logRedisConsumerTimeout(cmd, elapsed, 1)
+	}
 }
 
 func (metrics *redisClientCommandMetrics) recordError(err error) {
@@ -204,6 +224,10 @@ func (metrics *redisClientCommandMetrics) recordError(err error) {
 		return
 	}
 	metrics.health.observe(err, time.Now())
+	metrics.countError(err)
+}
+
+func (metrics *redisClientCommandMetrics) countError(err error) {
 	if err == nil {
 		return
 	}
@@ -253,16 +277,16 @@ func InitRedisClient() (err error) {
 		opt.PoolSize = 10
 	}
 	redisClientPoolSizes.user = opt.PoolSize
-	redisClientCommandMetricsState.user = &redisClientCommandMetrics{}
+	redisClientCommandMetricsState.user = &redisClientCommandMetrics{role: RedisClientRoleUser}
 	RDB = newRedisClientWithMetrics(opt, redisClientCommandMetricsState.user)
 
 	// Monitor traffic is intentionally isolated by default. Set the flag to
 	// false only as an emergency rollback; role getters then use RDB exactly as
 	// older releases did. Pool sizes are independently tunable for load tests.
 	if GetEnvOrDefaultBool("REDIS_CLIENT_POOL_ISOLATION", true) {
-		redisClientCommandMetricsState.monitorWrite = &redisClientCommandMetrics{}
-		redisClientCommandMetricsState.monitorRead = &redisClientCommandMetrics{}
-		redisClientCommandMetricsState.monitorConsumer = &redisClientCommandMetrics{}
+		redisClientCommandMetricsState.monitorWrite = &redisClientCommandMetrics{role: RedisClientRoleMonitorWrite}
+		redisClientCommandMetricsState.monitorRead = &redisClientCommandMetrics{role: RedisClientRoleMonitorRead}
+		redisClientCommandMetricsState.monitorConsumer = &redisClientCommandMetrics{role: RedisClientRoleMonitorConsumer}
 		RDBMonitorWrite = newRedisRoleClient(opt, "REDIS_MONITOR_WRITE_POOL_SIZE", defaultRedisMonitorWritePoolSize, redisClientCommandMetricsState.monitorWrite)
 		RDBMonitorRead = newRedisRoleClient(opt, "REDIS_MONITOR_READ_POOL_SIZE", defaultRedisMonitorReadPoolSize, redisClientCommandMetricsState.monitorRead)
 		RDBMonitorConsumer = newRedisRoleClient(opt, "REDIS_MONITOR_CONSUMER_POOL_SIZE", defaultRedisMonitorConsumerPoolSize, redisClientCommandMetricsState.monitorConsumer)
@@ -530,9 +554,7 @@ func redisClientPoolStats(role RedisClientRole, client *redis.Client, poolSize i
 		stats.CommandErrorCount = metrics.commandErrorCount.Load()
 		stats.CommandLatencyTotalMicros = metrics.commandLatencyTotalMicros.Load()
 		stats.CommandLatencyMaxMicros = metrics.commandLatencyMaxMicros.Load()
-	}
-	if metrics != nil {
-		stats.DegradedReason = metrics.health.degradedReason()
+		metrics.health.applyToPoolStats(&stats, time.Now())
 	}
 	// A busy pool must not hide an actual timeout behind a capacity warning.
 	if stats.DegradedReason == "" && stats.PoolCongested {

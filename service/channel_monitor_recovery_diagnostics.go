@@ -9,7 +9,10 @@ import (
 	"github.com/QuantumNous/new-api/common"
 )
 
-const channelMonitorPoolCongestionAlertSeconds = 60
+const (
+	channelMonitorPoolCongestionAlertSeconds   = 60
+	channelMonitorConsumerDeadlineAlertSeconds = 120
+)
 
 // Diagnostics use the health worker's samples, not page refreshes. Counters
 // stay cumulative; a delta is reported only across comparable fresh samples.
@@ -34,6 +37,26 @@ type ChannelMonitorRecoveryRedisPool struct {
 	ComparedAt           int64  `json:"compared_at"`
 	PoolTimeoutDelta     uint64 `json:"pool_timeout_delta"`
 	ContextDeadlineDelta uint64 `json:"context_deadline_delta"`
+}
+
+// The aggregate deadline reason has no role. Only suppress it when the
+// affected client is unambiguously the dedicated background consumer.
+func (diagnostics *ChannelMonitorRecoveryDiagnostics) transientConsumerDeadline() bool {
+	if !diagnostics.ObservationComplete || diagnostics.PoolCongestionConfirmed {
+		return false
+	}
+	found := false
+	for _, pool := range diagnostics.RedisPools {
+		if pool.DegradedReason != common.RedisClientPoolDegradedReasonContextDeadline {
+			continue
+		}
+		if pool.Role != common.RedisClientRoleMonitorConsumer || pool.Shared || pool.Unavailable ||
+			pool.ContextDeadlineBurst || pool.ContextDeadlineSeconds >= channelMonitorConsumerDeadlineAlertSeconds {
+			return false
+		}
+		found = true
+	}
+	return found
 }
 
 func deriveChannelMonitorRecoveryDiagnostics(input channelMonitorRecoveryInput, previous ChannelMonitorRecovery) *ChannelMonitorRecoveryDiagnostics {
@@ -164,6 +187,12 @@ func writeChannelMonitorRecoveryDiagnostics(content *strings.Builder, snapshot C
 		}
 		if pool.CongestedSince > 0 {
 			fmt.Fprintf(content, "连续采样满池 %d 秒。", max(0, snapshot.CheckedAt-pool.CongestedSince))
+		}
+		if pool.ContextDeadlineBurst {
+			content.WriteString("已触发频率告警条件（60 秒内至少 3 次操作超时，同一批次计 1 次）。")
+		}
+		if pool.ContextDeadlineSeconds > 0 {
+			fmt.Fprintf(content, "操作超时状态持续 %d 秒。", pool.ContextDeadlineSeconds)
 		}
 		if pool.ComparedAt > 0 && snapshot.CheckedAt > pool.ComparedAt {
 			fmt.Fprintf(content, "近 %d 秒新增：等待连接超时 %d 次，操作超时 %d 次。",

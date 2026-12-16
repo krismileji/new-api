@@ -137,6 +137,114 @@ func TestChannelMonitorRecoveryPoolWarmupDoesNotDelayActualFailures(t *testing.T
 	}
 }
 
+func TestChannelMonitorRecoveryIsolatedConsumerDeadline(t *testing.T) {
+	input := monitoringRecoveryFixture(100)
+	role := common.RedisClientRoleMonitorConsumer
+	pool := common.RedisClientPoolStats{PoolSize: 4, ContextDeadlineCount: 8}
+	input.Realtime.RedisPoolStats = map[common.RedisClientRole]common.RedisClientPoolStats{role: pool}
+	state := deriveChannelMonitorRecovery(input, channelMonitorRecoveryState{})
+
+	// One new timeout while the normal minute batch is still making progress.
+	input.Now = 120
+	input.Realtime.LastProcessedAt = 120
+	input.Realtime.PendingCount, input.Realtime.ConsumerLagSeconds = 1, 11
+	input.Realtime.CostOutboxPendingCount, input.Realtime.CostOutboxOldestPendingAt = 76, 70
+	input.Realtime.CostStreamPendingCount = 1
+	input.Realtime.DegradedReasons = []string{ChannelMonitorRedisDegradedReasonContextDeadline}
+	pool.ContextDeadlineCount++
+	pool.DegradedReason = common.RedisClientPoolDegradedReasonContextDeadline
+	input.Realtime.RedisPoolStats[role] = pool
+	state = deriveChannelMonitorRecovery(input, state)
+	require.Equal(t, int64(78), state.Snapshot.PendingCount)
+	require.Equal(t, uint64(1), state.Snapshot.Diagnostics.RedisPools[0].ContextDeadlineDelta)
+	require.Empty(t, channelMonitorRecoveryNoticeKind(state.Snapshot, channelMonitorRecoveryNotice{}, input.Now))
+
+	for _, now := range []int64{130, 140, 150, 170, 190, 210} {
+		input.Now = now
+		if now >= 150 {
+			input = monitoringRecoveryFixture(now)
+		}
+		state = deriveChannelMonitorRecovery(input, state)
+		assert.Empty(t, channelMonitorRecoveryNoticeKind(state.Snapshot, channelMonitorRecoveryNotice{}, now))
+	}
+	assert.Equal(t, ChannelMonitorHealthHealthy, state.Snapshot.Status)
+}
+
+func TestChannelMonitorRecoveryConsumerDeadlineEscalation(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		burst   bool
+		seconds int64
+		detail  string
+	}{
+		{"three in a minute", true, 15, "60 秒内至少 3 次操作超时"},
+		{"two minutes", false, 120, "操作超时状态持续 120 秒"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := monitoringRecoveryFixture(220)
+			input.Realtime.DegradedReasons = []string{ChannelMonitorRedisDegradedReasonContextDeadline}
+			role := common.RedisClientRoleMonitorConsumer
+			pool := common.RedisClientPoolStats{
+				PoolSize: 4, DegradedReason: common.RedisClientPoolDegradedReasonContextDeadline,
+				ContextDeadlineCount: 3, ContextDeadlineBurst: tc.burst, ContextDeadlineSeconds: tc.seconds,
+			}
+			input.Realtime.RedisPoolStats = map[common.RedisClientRole]common.RedisClientPoolStats{role: pool}
+			state := deriveChannelMonitorRecovery(input, channelMonitorRecoveryState{})
+			var notice channelMonitorRecoveryNotice
+			require.Equal(t, "alert", channelMonitorRecoveryNoticeKind(state.Snapshot, notice, 220))
+			_, body := BuildChannelMonitorRecoveryEmail(state.Snapshot, "alert", time.Unix(220, 0))
+			assert.Contains(t, body, tc.detail)
+			notice = finishChannelMonitorRecoveryNotice(notice, state.Snapshot, "alert", 220, nil)
+			// A new isolated timeout at the recovery boundary must restart
+			// the healthy interval, without a second alert.
+			for _, now := range []int64{230, 250, 270, 290, 310, 330, 350, 370} {
+				next := monitoringRecoveryFixture(now)
+				if now == 290 {
+					next.Realtime.DegradedReasons = input.Realtime.DegradedReasons
+					pool.ContextDeadlineCount++
+					pool.ContextDeadlineBurst, pool.ContextDeadlineSeconds = false, 15
+					next.Realtime.RedisPoolStats = map[common.RedisClientRole]common.RedisClientPoolStats{role: pool}
+				}
+				state = deriveChannelMonitorRecovery(next, state)
+				if now < 370 {
+					assert.Empty(t, channelMonitorRecoveryNoticeKind(state.Snapshot, notice, now))
+				}
+			}
+			assert.Equal(t, "recovery", channelMonitorRecoveryNoticeKind(state.Snapshot, notice, 370))
+		})
+	}
+}
+
+func TestChannelMonitorRecoveryConsumerDeadlineDoesNotHideOtherFailures(t *testing.T) {
+	for _, failure := range []string{"shared", "other pool", "pool timeout", "stopped", "dropped", "incomplete", "unavailable"} {
+		t.Run(failure, func(t *testing.T) {
+			input := monitoringRecoveryFixture(100)
+			input.Realtime.DegradedReasons = []string{ChannelMonitorRedisDegradedReasonContextDeadline}
+			pool := common.RedisClientPoolStats{PoolSize: 4, DegradedReason: common.RedisClientPoolDegradedReasonContextDeadline}
+			input.Realtime.RedisPoolStats = make(map[common.RedisClientRole]common.RedisClientPoolStats)
+			switch failure {
+			case "shared":
+				pool.Shared, pool.SharedWith = true, common.RedisClientRoleUser
+			case "other pool":
+				input.Realtime.RedisPoolStats[common.RedisClientRoleMonitorRead] = pool
+			case "pool timeout":
+				input.Realtime.DegradedReasons = append(input.Realtime.DegradedReasons, ChannelMonitorRedisDegradedReasonPoolTimeout)
+			case "stopped":
+				input.Realtime.RedisConsumerRunning = false
+			case "dropped":
+				input.Realtime.WriterDroppedEvents = 1
+			case "incomplete":
+				input.ObservationComplete = false
+			case "unavailable":
+				input.Realtime.RedisAvailable = false
+			}
+			input.Realtime.RedisPoolStats[common.RedisClientRoleMonitorConsumer] = pool
+			state := deriveChannelMonitorRecovery(input, channelMonitorRecoveryState{})
+			assert.Equal(t, "alert", channelMonitorRecoveryNoticeKind(state.Snapshot, channelMonitorRecoveryNotice{}, input.Now))
+		})
+	}
+}
+
 func TestChannelMonitorRecoveryPoolTimeoutDeltasHandleMissingAndResetBaselines(t *testing.T) {
 	input := monitoringCongestedPoolFixture(100)
 	pool := input.Realtime.RedisPoolStats[common.RedisClientRoleMonitorConsumer]

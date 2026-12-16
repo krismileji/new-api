@@ -1,18 +1,71 @@
 package common
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/gin-gonic/gin"
 	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestRedisConsumerTimeoutLog(t *testing.T) {
+	var output bytes.Buffer
+	LogWriterMu.Lock()
+	previous := gin.DefaultErrorWriter
+	gin.DefaultErrorWriter = &output
+	LogWriterMu.Unlock()
+	t.Cleanup(func() {
+		LogWriterMu.Lock()
+		gin.DefaultErrorWriter = previous
+		LogWriterMu.Unlock()
+	})
+
+	consumer := &redisClientCommandMetricsHook{metrics: &redisClientCommandMetrics{role: RedisClientRoleMonitorConsumer}}
+	user := &redisClientCommandMetricsHook{metrics: &redisClientCommandMetrics{role: RedisClientRoleUser}}
+	ctx, err := consumer.BeforeProcess(t.Context(), nil)
+	require.NoError(t, err)
+	cmd := redis.NewCmd(ctx, "xreadgroup", "private-key", "private-value")
+	require.NoError(t, consumer.AfterProcess(ctx, cmd))
+	cmd.SetErr(fmt.Errorf("private-error: %w", context.DeadlineExceeded))
+	require.NoError(t, user.AfterProcess(ctx, cmd))
+	assert.Empty(t, output.String())
+
+	require.NoError(t, consumer.AfterProcess(ctx, cmd))
+	assert.Contains(t, output.String(), "命令=XREADGROUP")
+	assert.Contains(t, output.String(), "任务=")
+	assert.Contains(t, output.String(), "耗时=")
+	assert.NotContains(t, output.String(), "private-")
+
+	output.Reset()
+	ack := redis.NewCmd(ctx, "xack", "private-key")
+	ack.SetErr(context.DeadlineExceeded)
+	require.NoError(t, consumer.AfterProcessPipeline(ctx, []redis.Cmder{redis.NewCmd(ctx, "ping"), ack, cmd}))
+	assert.Equal(t, 1, strings.Count(output.String(), "监控消费 Redis 操作超时"))
+	assert.Contains(t, output.String(), "命令=XACK")
+	assert.NotContains(t, output.String(), "private-")
+	assert.Equal(t, uint64(3), consumer.metrics.contextDeadlineCount.Load())
+	var stats RedisClientPoolStats
+	consumer.metrics.health.applyToPoolStats(&stats, time.Now())
+	assert.False(t, stats.ContextDeadlineBurst, "two failed commands in one pipeline count as one timeout for alerting")
+	require.NoError(t, consumer.AfterProcess(ctx, cmd))
+	consumer.metrics.health.applyToPoolStats(&stats, time.Now())
+	assert.True(t, stats.ContextDeadlineBurst, "three separate operations timed out")
+}
+
+func (health *redisCommandHealth) degradedReason() string {
+	var stats RedisClientPoolStats
+	health.applyToPoolStats(&stats, time.Now())
+	return stats.DegradedReason
+}
 
 func TestRedisCommandHealthRequiresSameClientSuccessAfterQuietWindow(t *testing.T) {
 	for _, tt := range []struct {
@@ -134,4 +187,34 @@ func TestRedisPoolRecoveryWithExistingConsumerGroup(t *testing.T) {
 	assert.Zero(t, after.PoolTimeoutCount)
 	assert.Equal(t, before.CommandErrorCount, after.CommandErrorCount)
 	assert.False(t, after.PoolCongested)
+}
+
+func TestRedisConsumerDeadlineWindow(t *testing.T) {
+	var health redisCommandHealth
+	start := time.Unix(100, 0)
+	for _, step := range []struct {
+		seconds int
+		err     error
+		active  int64
+		burst   bool
+	}{
+		{0, context.DeadlineExceeded, 0, false},
+		{20, context.DeadlineExceeded, 20, false},
+		{50, redis.Nil, 0, false},
+		{61, context.DeadlineExceeded, 0, false}, // The first timeout has expired.
+		{80, context.DeadlineExceeded, 19, true}, // Three in 60s, across a quiet interval.
+		{105, nil, 44, true},
+		{110, nil, 0, false},
+		{200, context.DeadlineExceeded, 0, false},
+		{319, errors.New("connection refused"), 119, false},
+		{320, context.DeadlineExceeded, 120, false},
+		{350, nil, 0, false},
+	} {
+		now := start.Add(time.Duration(step.seconds) * time.Second)
+		health.observe(step.err, now)
+		var stats RedisClientPoolStats
+		health.applyToPoolStats(&stats, now)
+		assert.Equal(t, step.active, stats.ContextDeadlineSeconds, "at %ds", step.seconds)
+		assert.Equal(t, step.burst, stats.ContextDeadlineBurst, "at %ds", step.seconds)
+	}
 }
