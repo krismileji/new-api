@@ -67,6 +67,11 @@ func RunUpstreamAutomation(ctx context.Context, id string, force bool, now func(
 				// task due for the next scheduler round without recording failure.
 				state.LastCheck, state.NextCheck = previousState.LastCheck, previousState.NextCheck
 				state.Status, state.Message = previousState.Status, previousState.Message
+				if force {
+					state.NextCheck = 0
+					state.Status = "waiting"
+					state.Message = "上游账户正在执行其他操作，立即检查将在下一轮调度时自动重试"
+				}
 				return nil
 			}
 			state.Status, state.Message = status, message
@@ -94,10 +99,26 @@ func RunUpstreamAutomation(ctx context.Context, id string, force bool, now func(
 	}()
 
 	if config.AccountID > 0 {
+		// Manual checks can wait briefly. Read the account configuration after
+		// the wait so a refresh that just completed is visible to this check.
+		if force {
+			var release func()
+			config.AccountLeaseID, release, err = lockUpstreamAccountRequest(runContext,
+				ChannelMonitorUpstreamConfig{AccountID: config.AccountID}, time.Now().Add(5*time.Minute), manualUpstreamAccountWait)
+			if errors.Is(err, ErrUpstreamAccountBusy) {
+				return view, ErrUpstreamAutomationNotDue
+			}
+			if err != nil {
+				return view, err
+			}
+			defer release()
+		}
 		config, err = ResolveUpstreamAccountAutomation(runContext, config)
 		if err != nil {
 			return view, err
 		}
+	}
+	if config.AccountID > 0 && !force {
 		locked, lockErr := model.AcquireUpstreamAccountLease(runContext, config.AccountID, config.AccountRevision, leaseID, time.Now().Add(5*time.Minute).Unix())
 		if lockErr != nil {
 			return view, lockErr

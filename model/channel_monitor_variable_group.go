@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"gorm.io/gorm"
@@ -23,6 +24,34 @@ type ChannelMonitorVariableGroup struct {
 }
 
 var ErrChannelMonitorVariableGroupChanged = errors.New("共享请求与变量已变更，请重新打开配置后重试")
+
+type variableGroupLeaseConflict struct {
+	accountID int
+	taskID    string
+}
+
+func (conflict *variableGroupLeaseConflict) Error() string {
+	if conflict.accountID > 0 {
+		return "引用此共享配置的上游账户正在执行，请稍后重试"
+	}
+	return "引用此共享配置的上游自动任务正在执行，请稍后重试"
+}
+
+func (conflict *variableGroupLeaseConflict) leaseUntil(ctx context.Context) (int64, error) {
+	if conflict.accountID > 0 {
+		account, err := GetChannelMonitorUpstreamAccount(ctx, conflict.accountID)
+		return account.LeaseUntil, err
+	}
+	task, err := GetUpstreamAutomation(ctx, conflict.taskID)
+	if err != nil {
+		return 0, err
+	}
+	var state UpstreamAutomationState
+	if err := common.UnmarshalJsonStr(task.State, &state); err != nil {
+		return 0, err
+	}
+	return state.LeaseUntil, nil
+}
 
 func GetChannelMonitorVariableGroup(ctx context.Context, id int) (ChannelMonitorVariableGroup, error) {
 	var group ChannelMonitorVariableGroup
@@ -74,6 +103,44 @@ func lockChannelMonitorVariableGroupReference(tx *gorm.DB, upstreamType, raw str
 // refreshed values, so an editor cannot overwrite credentials refreshed since
 // it read them. validate protects all referencing channels and automations.
 func SaveChannelMonitorVariableGroup(ctx context.Context, group *ChannelMonitorVariableGroup, expected *ChannelMonitorVariableGroup, validate func([]ChannelRatioMonitor, []SystemTask) error) error {
+	err := commitChannelMonitorVariableGroup(ctx, group, expected, validate)
+	var conflict *variableGroupLeaseConflict
+	if !errors.As(err, &conflict) {
+		return err
+	}
+	// Wait outside the transaction and channelStatusLock. Poll only the busy
+	// reference, then revalidate the original group and all references on commit.
+	waitCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-waitCtx.Done():
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return conflict
+		case <-ticker.C:
+		}
+		until, err := conflict.leaseUntil(waitCtx)
+		if waitCtx.Err() != nil {
+			continue
+		}
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		if until > common.GetTimestamp() {
+			continue
+		}
+		err = commitChannelMonitorVariableGroup(ctx, group, expected, validate)
+		if !errors.As(err, &conflict) {
+			return err
+		}
+	}
+}
+
+func commitChannelMonitorVariableGroup(ctx context.Context, group *ChannelMonitorVariableGroup, expected *ChannelMonitorVariableGroup, validate func([]ChannelRatioMonitor, []SystemTask) error) error {
 	channelStatusLock.Lock()
 	defer channelStatusLock.Unlock()
 	return DB.WithContext(ctx).Session(&gorm.Session{Logger: DB.Logger.LogMode(logger.Silent)}).Transaction(func(tx *gorm.DB) error {
@@ -104,8 +171,11 @@ func SaveChannelMonitorVariableGroup(ctx context.Context, group *ChannelMonitorV
 			if err := common.UnmarshalJsonStr(task.State, &state); err != nil {
 				return err
 			}
-			if state.LeaseUntil > common.GetTimestamp() || state.Revision == math.MaxInt64 {
-				return errors.New("引用此共享配置的上游自动任务正在执行，请稍后重试")
+			if state.Revision == math.MaxInt64 {
+				return errors.New("引用此共享配置的上游自动任务修订号已达上限")
+			}
+			if state.LeaseUntil > common.GetTimestamp() {
+				return &variableGroupLeaseConflict{taskID: task.TaskID}
 			}
 			state.Revision++
 			state.NextCheck, state.Status, state.Message = 0, "waiting", "共享凭据配置已更新，等待检查"
@@ -169,7 +239,7 @@ func channelMonitorVariableGroupReferences(tx *gorm.DB, id int) ([]ChannelRatioM
 				continue
 			}
 			if account.LeaseUntil > common.GetTimestamp() {
-				return nil, errors.New("引用此共享配置的上游账户正在执行，请稍后重试")
+				return nil, &variableGroupLeaseConflict{accountID: account.ID}
 			}
 			var monitor ChannelRatioMonitor
 			if err := settings.Apply(&monitor); err != nil {

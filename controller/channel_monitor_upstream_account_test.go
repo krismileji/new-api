@@ -13,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -156,31 +157,57 @@ func TestUpstreamAccountDatabaseMatrix(t *testing.T) {
 }
 
 func TestChannelMonitorSharedAccountPollsBalanceOnceWhileRatiosRun(t *testing.T) {
-	db := setupChannelMonitorBalanceSafetyDB(t, "sqlite")
+	for _, engine := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(engine, func(t *testing.T) {
+			t.Run("new_balance", func(t *testing.T) { verifySharedAccountPolling(t, engine, true) })
+			t.Run("new_ratio", func(t *testing.T) { verifySharedAccountPolling(t, engine, false) })
+		})
+	}
+}
+
+func verifySharedAccountPolling(t *testing.T, engine string, refreshBalance bool) {
+	db := setupChannelMonitorBalanceSafetyDB(t, engine)
+	require.False(t, db.Migrator().HasTable(&model.ChannelMonitorUpstreamAccount{}))
 	require.NoError(t, db.AutoMigrate(&model.ChannelMonitorUpstreamAccount{}))
+	t.Cleanup(func() { assert.NoError(t, db.Migrator().DropTable(&model.ChannelMonitorUpstreamAccount{})) })
 	disableChannelMonitorSSRFProtection(t)
-	useChannelMonitorOptionMap(t, map[string]string{channelMonitorAutoUpdateRetryCountOption: "2"})
+	useChannelMonitorOptionMap(t, map[string]string{
+		channelMonitorAutoUpdateRetryCountOption:          "2",
+		channelMonitorAutoEnableOnBalanceRecoveryOption:   "true",
+		channelMonitorAutoEnableOnCostRatioRecoveryOption: "true",
+	})
+	previousRatios := ratio_setting.GroupRatio2JSONString()
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":2}`))
+	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(previousRatios)) })
 	ratioRequests := make(chan struct{}, 2)
 	balanceRequests := make(chan struct{}, 2)
-	releaseRequests := make(chan struct{})
+	releaseRatio := make(chan struct{}, 1)
+	releaseBalance := make(chan struct{})
+	releaseUnrelated := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/user/self/groups":
 			ratioRequests <- struct{}{}
 			select {
-			case <-releaseRequests:
+			case <-releaseRatio:
 				_, _ = w.Write([]byte(`{"success":true,"data":{"cheap":{"ratio":1.2},"vip":{"ratio":1.8}}}`))
 			case <-r.Context().Done():
 			}
 		case "/api/user/self":
 			balanceRequests <- struct{}{}
 			select {
-			case <-releaseRequests:
+			case <-releaseBalance:
 				_, _ = w.Write([]byte(`{"success":true,"data":{"quota":900}}`))
 			case <-r.Context().Done():
 			}
 		case "/api/status":
 			_, _ = w.Write([]byte(`{"success":true,"data":{"quota_per_unit":100}}`))
+		case "/api/pricing":
+			select {
+			case <-releaseUnrelated:
+				_, _ = w.Write([]byte(`{"success":true,"group_ratio":{"vip":1.25}}`))
+			case <-r.Context().Done():
+			}
 		default:
 			http.NotFound(w, r)
 		}
@@ -194,24 +221,36 @@ func TestChannelMonitorSharedAccountPollsBalanceOnceWhileRatiosRun(t *testing.T)
 	require.NoError(t, err)
 	account := model.ChannelMonitorUpstreamAccount{Name: "共用余额", Revision: 1, Settings: string(raw)}
 	require.NoError(t, db.Create(&account).Error)
+	threshold := 4.0
 	for i, group := range []string{"cheap", "vip"} {
 		id := i + 1
-		require.NoError(t, db.Create(&model.Channel{Id: id, Name: group, Status: common.ChannelStatusEnabled}).Error)
+		channel := model.Channel{Id: id, Name: group, Group: "default", Status: common.ChannelStatusAutoDisabled}
+		reason := []string{model.ChannelMonitorReasonLowBalance, model.ChannelMonitorReasonCostRatio}[i]
+		channel.SetOtherInfo(map[string]any{model.ChannelMonitorStatusReasonCodeKey: reason})
+		require.NoError(t, db.Create(&channel).Error)
 		require.NoError(t, db.Create(&model.ChannelRatioMonitor{
 			ChannelId: id, UpstreamRevision: 1, UpstreamAccountID: account.ID, UpstreamAccountRevision: account.Revision,
 			UpstreamType: service.NewAPIUpstreamType, UpstreamAuthType: service.NewAPIUpstreamAuthUser, UpstreamGroup: group,
+			BalanceAutoDisableThreshold: &threshold,
 		}).Error)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	require.NoError(t, db.Create(&model.Channel{Id: 3, Name: "无关慢渠道", Status: common.ChannelStatusEnabled}).Error)
+	require.NoError(t, db.Create(&model.ChannelRatioMonitor{
+		ChannelId: 3, UpstreamType: service.NewAPIUpstreamType, UpstreamAuthType: service.NewAPIUpstreamAuthPublic,
+		UpstreamBaseURL: server.URL, UpstreamGroup: "vip", UpstreamBalanceSyncDisabled: true,
+	}).Error)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	type outcome struct {
 		summary channelRatioMonitorTaskResult
 		err     error
 	}
 	results := make(chan outcome, 1)
+	progress := make(chan int, 3)
 	go func() {
-		summary, runErr := collectChannelRatioMonitorRound(ctx, nil, 0)
+		summary, runErr := collectChannelRatioMonitorRound(ctx, func(processed, total int) { progress <- processed }, 0)
 		results <- outcome{summary: summary, err: runErr}
+		close(progress)
 	}()
 	for _, started := range []<-chan struct{}{balanceRequests, ratioRequests, ratioRequests} {
 		select {
@@ -222,18 +261,58 @@ func TestChannelMonitorSharedAccountPollsBalanceOnceWhileRatiosRun(t *testing.T)
 			t.Fatal("余额和两个渠道的倍率应当可以同时查询")
 		}
 	}
-	close(releaseRequests)
+	close(releaseBalance)
+	releaseRatio <- struct{}{}
+	assert.Equal(t, 1, <-progress)
+	stored, err := model.GetChannelMonitorUpstreamAccount(ctx, account.ID)
+	assert.NoError(t, err)
+	assert.NotEmpty(t, stored.LeaseID, "同账户还有渠道在同步，不能提前释放")
+	close(releaseRatio)
+	assert.Equal(t, 2, <-progress)
+	groups, err := service.FetchChannelMonitorUpstreamGroups(ctx, service.ChannelMonitorUpstreamConfig{
+		AccountID: account.ID, AccountRevision: account.Revision,
+	}, nil)
+	assert.NoError(t, err, "获取分组不应等待其他账户的慢渠道")
+	assert.Len(t, groups.Groups, 2)
+	// A newer poll can finish before the slow channel and invalidate pending recoveries.
+	wantRatios := []float64{1.2, 1.8}
+	wantBalance := 9.0
+	wantStatuses := []int{common.ChannelStatusAutoDisabled, common.ChannelStatusAutoDisabled}
+	for i, ratio := range wantRatios {
+		monitor, err := model.GetChannelRatioMonitor(i + 1)
+		assert.NoError(t, err)
+		assert.Equal(t, ratio, monitor.Ratio)
+		assert.Equal(t, new(9.0), monitor.UpstreamBalance)
+	}
+	locked, err := model.AcquireUpstreamAccountLease(ctx, account.ID, account.Revision, "new-poll", common.GetTimestamp()+60)
+	assert.NoError(t, err)
+	assert.True(t, locked)
+	if refreshBalance {
+		wantBalance = 1
+		assert.NoError(t, model.RecordUpstreamAccountBalance(ctx, account.ID, account.Revision, "new-poll", &wantBalance, ""))
+	} else {
+		wantRatios[1] = 3
+		wantStatuses[0] = common.ChannelStatusEnabled
+		_, _, _, applied, err := model.UpdateChannelRatioMonitorFromUpstreamIfRevision(2, 1, wantRatios[1], "手动刷新", 0, "")
+		assert.NoError(t, err)
+		assert.True(t, applied)
+	}
+	assert.NoError(t, model.ReleaseUpstreamAccountLease(ctx, account.ID, "new-poll"))
+	close(releaseUnrelated)
 	result := <-results
 	require.NoError(t, result.err)
 	assert.Zero(t, result.summary.Failed)
 	assert.Equal(t, 2, result.summary.BalanceUpdated)
 	assert.Empty(t, balanceRequests, "每个账户每轮只查询一次余额")
-	for i, wantRatio := range []float64{1.2, 1.8} {
+	for i, wantRatio := range wantRatios {
 		monitor, err := model.GetChannelRatioMonitor(i + 1)
 		require.NoError(t, err)
 		assert.Equal(t, wantRatio, monitor.Ratio)
 		require.NotNil(t, monitor.UpstreamBalance)
-		assert.Equal(t, 9.0, *monitor.UpstreamBalance)
+		assert.Equal(t, wantBalance, *monitor.UpstreamBalance)
+		channel, err := model.GetChannelById(i+1, true)
+		require.NoError(t, err)
+		assert.Equal(t, wantStatuses[i], channel.Status, "渠道 %d 应按最新的倍率和余额决定是否恢复", channel.Id)
 	}
 }
 

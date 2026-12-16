@@ -9,6 +9,8 @@ import (
 	"github.com/QuantumNous/new-api/model"
 )
 
+const manualUpstreamAccountWait = 2 * time.Second
+
 var ErrUpstreamAccountBusy = errors.New("上游账户正在执行其他操作，请稍后重试")
 
 // Account-owned queries serialize rotating credentials across nodes. A task
@@ -20,19 +22,28 @@ func LockUpstreamAccountRequest(ctx context.Context, config ChannelMonitorUpstre
 // LockUpstreamAccountRequestUntil allows several reads under the same account
 // lease while a bounded monitor round is active.
 func LockUpstreamAccountRequestUntil(ctx context.Context, config ChannelMonitorUpstreamConfig, until time.Time) (string, func(), error) {
-	return lockUpstreamAccountRequest(ctx, config, until, true)
+	return lockUpstreamAccountRequest(ctx, config, until, 0)
 }
 
-func lockUpstreamAccountRequest(ctx context.Context, config ChannelMonitorUpstreamConfig, until time.Time, wait bool) (string, func(), error) {
+func lockUpstreamAccountRequest(ctx context.Context, config ChannelMonitorUpstreamConfig, until time.Time, maxWait time.Duration) (string, func(), error) {
 	if config.AccountID == 0 || (config.Type == CustomUpstreamType && config.CustomConfig.Balance.Source == ChannelMonitorCustomSourceAccount) {
 		return config.AccountLeaseID, func() {}, nil
 	}
-	requestCtx, cancel := context.WithTimeout(ctx, channelMonitorUpstreamRequestTimeout(config.RequestTimeout))
+	timeout := channelMonitorUpstreamRequestTimeout(config.RequestTimeout)
+	if maxWait > 0 {
+		timeout = min(timeout, maxWait)
+	}
+	requestCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	token := common.GetUUID()
+	leaseDuration := max(channelMonitorUpstreamRequestTimeout(config.RequestTimeout), upstreamGroupApplyTimeout) + 15*time.Second
+	waiting := false
 	for {
 		account, err := model.GetChannelMonitorUpstreamAccount(requestCtx, config.AccountID)
 		if err != nil {
+			if waiting && maxWait > 0 && errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+				return "", nil, ErrUpstreamAccountBusy
+			}
 			return "", nil, err
 		}
 		if config.AccountRevision > 0 && account.Revision != config.AccountRevision {
@@ -44,26 +55,29 @@ func lockUpstreamAccountRequest(ctx context.Context, config ChannelMonitorUpstre
 			}
 			return config.AccountLeaseID, func() {}, nil
 		}
-		leaseDuration := max(channelMonitorUpstreamRequestTimeout(config.RequestTimeout), upstreamGroupApplyTimeout) + 15*time.Second
-		locked, err := model.AcquireUpstreamAccountLease(requestCtx, account.ID, account.Revision, token,
-			max(time.Now().Add(leaseDuration).Unix(), until.Unix()))
-		if err != nil {
-			return "", nil, err
+		// Avoid polling with writes while another owner still has a valid lease.
+		if account.LeaseUntil <= common.GetTimestamp() {
+			locked, err := model.AcquireUpstreamAccountLease(requestCtx, account.ID, account.Revision, token,
+				max(time.Now().Add(leaseDuration).Unix(), until.Unix()))
+			if err != nil {
+				return "", nil, err
+			}
+			if locked {
+				return token, func() {
+					finish, done := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+					defer done()
+					_ = model.ReleaseUpstreamAccountLease(finish, account.ID, token)
+				}, nil
+			}
 		}
-		if locked {
-			return token, func() {
-				finish, done := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-				defer done()
-				_ = model.ReleaseUpstreamAccountLease(finish, account.ID, token)
-			}, nil
-		}
-		if !wait {
-			return "", nil, ErrUpstreamAccountBusy
-		}
+		waiting = true
 		timer := time.NewTimer(50 * time.Millisecond)
 		select {
 		case <-requestCtx.Done():
 			timer.Stop()
+			if maxWait > 0 && ctx.Err() == nil {
+				return "", nil, ErrUpstreamAccountBusy
+			}
 			return "", nil, requestCtx.Err()
 		case <-timer.C:
 		}

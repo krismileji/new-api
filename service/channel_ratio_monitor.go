@@ -542,9 +542,8 @@ func fetchNewAPIUpstreamBalance(ctx context.Context, client *http.Client, config
 }
 
 func FetchChannelMonitorUpstreamGroups(ctx context.Context, config ChannelMonitorUpstreamConfig, channelKeys []string) (ChannelMonitorUpstreamGroupsResult, error) {
-	// Group discovery is interactive: report a busy account instead of waiting
-	// behind background polling or automation for the full request timeout.
-	_, release, err := lockUpstreamAccountRequest(ctx, config, time.Time{}, false)
+	// Only bound the wait for the account. Group discovery keeps its own timeout.
+	_, release, err := lockUpstreamAccountRequest(ctx, config, time.Time{}, manualUpstreamAccountWait)
 	if err != nil {
 		return ChannelMonitorUpstreamGroupsResult{}, err
 	}

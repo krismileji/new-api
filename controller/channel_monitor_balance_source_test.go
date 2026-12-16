@@ -28,6 +28,7 @@ func saveBalanceSourceChannel(t *testing.T, channelID int, request channelMonito
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
 	c.Set("id", 1)
+	c.Set("role", common.RoleRootUser)
 	c.Set("username", "余额来源测试")
 	c.Params = gin.Params{{Key: "id", Value: fmt.Sprint(channelID)}}
 	c.Request = httptest.NewRequest(http.MethodPut, "/upstream", bytes.NewReader(raw))
@@ -45,8 +46,12 @@ func TestChannelMonitorBalanceSourceDatabaseMatrix(t *testing.T) {
 		t.Run(engine, func(t *testing.T) {
 			db := setupChannelMonitorCustomActionRefreshDB(t, engine)
 			disableChannelMonitorSSRFProtection(t)
-			require.NoError(t, db.AutoMigrate(&model.ChannelMonitorUpstreamAccount{}))
-			t.Cleanup(func() { assert.NoError(t, db.Migrator().DropTable(&model.ChannelMonitorUpstreamAccount{})) })
+			tables := []any{&model.ChannelMonitorUpstreamAccount{}, &model.AuditLog{}}
+			for _, table := range tables {
+				require.False(t, db.Migrator().HasTable(table))
+			}
+			require.NoError(t, db.AutoMigrate(tables...))
+			t.Cleanup(func() { assert.NoError(t, db.Migrator().DropTable(tables...)) })
 			var balanceCalls, ratioCalls atomic.Int32
 			wallet := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
@@ -95,6 +100,46 @@ func TestChannelMonitorBalanceSourceDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, 5.0, *outcome.Result.Balance.Amount)
 			assert.EqualValues(t, 1, balanceCalls.Load())
 			assert.EqualValues(t, 1, ratioCalls.Load())
+
+			// A balance poll and this channel's independent ratio edit can coexist.
+			revision := monitor.UpstreamAccountRevision
+			locked, err := model.AcquireUpstreamAccountLease(t.Context(), account.ID, revision, "balance-poll", common.GetTimestamp()+60)
+			require.NoError(t, err)
+			require.True(t, locked)
+			custom.Ratio.Result.Multiplier = 2
+			saveBalanceSourceChannel(t, channel.Id, request)
+			monitor, err = model.GetChannelRatioMonitor(channel.Id)
+			require.NoError(t, err)
+			edited, err := service.ParseChannelMonitorCustomUpstreamConfig(monitor.CustomUpstreamConfig)
+			require.NoError(t, err)
+			require.NotNil(t, edited.Ratio.Result)
+			assert.Equal(t, 2.0, edited.Ratio.Result.Multiplier)
+			assert.Equal(t, revision, monitor.UpstreamAccountRevision)
+			assert.Equal(t, new(5.0), monitor.UpstreamBalance)
+
+			options := model.ChannelRatioUpstreamOptions{
+				CustomUpstreamConfig: monitor.CustomUpstreamConfig, BalanceAccountRevision: revision,
+				BalanceSyncEnabled: true, RatioSyncEnabled: true,
+			}
+			policy := options
+			policy.BalanceAutoDisableThreshold = new(1.0)
+			_, err = model.SaveChannelRatioUpstreamConfig(channel.Id, "custom", customServer.URL, "", "custom", 0, "", policy)
+			require.EqualError(t, err, "上游账户正在执行，请稍后重试")
+			stale := options
+			stale.BalanceAccountRevision--
+			_, err = model.SaveChannelRatioUpstreamConfig(channel.Id, "custom", customServer.URL, "", "custom", 0, "", stale)
+			require.ErrorIs(t, err, model.ErrUpstreamAccountChanged)
+			detach := options
+			detach.CustomUpstreamConfig = `{"balance":{"source":"fixed","fixed_value":17}}`
+			_, err = model.SaveChannelRatioUpstreamConfig(channel.Id, "custom", customServer.URL, "", "custom", 0, "", detach)
+			require.EqualError(t, err, "上游账户正在执行，请稍后重试")
+			require.NoError(t, model.RecordUpstreamAccountBalance(t.Context(), account.ID, revision, "balance-poll", new(6.0), ""))
+			require.NoError(t, model.ReleaseUpstreamAccountLease(t.Context(), account.ID, "balance-poll"))
+			monitor, err = model.GetChannelRatioMonitor(channel.Id)
+			require.NoError(t, err)
+			assert.Equal(t, account.ID, monitor.UpstreamAccountID)
+			assert.Nil(t, monitor.BalanceAutoDisableThreshold)
+			assert.Equal(t, new(6.0), monitor.UpstreamBalance)
 
 			// Updating the wallet conversion must not replace a member's local
 			// request, credentials, or threshold policy, even across provider types.

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -60,10 +61,27 @@ type upstreamAccountBalanceRoundKey struct{}
 type upstreamAccountBalanceRound struct {
 	results      sync.Map
 	leases       sync.Map
+	remaining    map[[2]int64]*atomic.Int32
 	forceRefresh bool
 	start        int64
 	bulkUpdate   bool
 	leaseUntil   time.Time
+}
+
+func upstreamAccountRoundKey(monitor model.ChannelRatioMonitor) [2]int64 {
+	return [2]int64{int64(monitor.UpstreamAccountID), monitor.UpstreamAccountRevision}
+}
+
+// Keep the lease across retries and shared balance reads, but never wait for
+// unrelated accounts to finish their requests.
+func (round *upstreamAccountBalanceRound) finishChannel(key [2]int64) {
+	if round.remaining[key].Add(-1) != 0 {
+		return
+	}
+	if value, ok := round.leases.Load(key); ok {
+		round.leases.Delete(key)
+		value.(*upstreamAccountRoundLease).release()
+	}
 }
 
 type upstreamAccountRoundLease struct {
@@ -79,7 +97,10 @@ func lockChannelMonitorRoundAccount(ctx context.Context, monitor model.ChannelRa
 	if round == nil || !round.bulkUpdate {
 		return service.LockUpstreamAccountRequest(ctx, config)
 	}
-	key := [2]int64{int64(monitor.UpstreamAccountID), monitor.UpstreamAccountRevision}
+	key := upstreamAccountRoundKey(monitor)
+	if round.remaining[key] == nil {
+		return "", nil, model.ErrUpstreamAccountChanged
+	}
 	entry := &upstreamAccountRoundLease{done: make(chan struct{})}
 	value, loaded := round.leases.LoadOrStore(key, entry)
 	if loaded {
@@ -137,7 +158,7 @@ func withUpstreamAccountBalanceRound(ctx context.Context) context.Context {
 func fetchAndRecordUpstreamAccountBalance(ctx context.Context, monitor model.ChannelRatioMonitor, timeout time.Duration) (channelMonitorFetchOutcome, error) {
 	if round, ok := ctx.Value(upstreamAccountBalanceRoundKey{}).(*upstreamAccountBalanceRound); ok {
 		entry := &upstreamAccountBalanceResult{done: make(chan struct{})}
-		key := [2]int64{int64(monitor.UpstreamAccountID), monitor.UpstreamAccountRevision}
+		key := upstreamAccountRoundKey(monitor)
 		value, loaded := round.results.LoadOrStore(key, entry)
 		if loaded {
 			entry = value.(*upstreamAccountBalanceResult)

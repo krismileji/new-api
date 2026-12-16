@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -696,9 +697,17 @@ func collectChannelRatioMonitorRound(ctx context.Context, reportProgress func(pr
 		round.leaseUntil = deadline.Add(10 * time.Second)
 	}
 	configured := make([]model.ChannelRatioMonitor, 0, len(monitors))
+	round.remaining = make(map[[2]int64]*atomic.Int32)
 	for _, monitor := range monitors {
 		if monitor.UpstreamType == service.NewAPIUpstreamType || monitor.UpstreamType == service.Sub2APIUpstreamType || monitor.UpstreamType == service.CustomUpstreamType {
 			configured = append(configured, monitor)
+			if monitor.UpstreamAccountID > 0 {
+				key := upstreamAccountRoundKey(monitor)
+				if round.remaining[key] == nil {
+					round.remaining[key] = new(atomic.Int32)
+				}
+				round.remaining[key].Add(1)
+			}
 		}
 	}
 	summary = channelRatioMonitorTaskResult{Total: len(configured)}
@@ -726,6 +735,9 @@ func collectChannelRatioMonitorRound(ctx context.Context, reportProgress func(pr
 	var monitorWorkers sync.WaitGroup
 	for _, monitor := range configured {
 		monitorWorkers.Go(func() {
+			if monitor.UpstreamAccountID > 0 {
+				defer round.finishChannel(upstreamAccountRoundKey(monitor))
+			}
 			if taskID > 0 && monitor.LastSyncRoundTaskID >= taskID {
 				reportChannelProgress()
 				return
@@ -1235,12 +1247,20 @@ func collectChannelRatioMonitorRound(ctx context.Context, reportProgress func(pr
 						}
 					}
 				}
+				var recoveryMetrics *model.ChannelMonitorRecoveryMetrics
+				if monitor.UpstreamAccountID > 0 {
+					recoveryMetrics = &model.ChannelMonitorRecoveryMetrics{Ratio: monitor.Ratio, Balance: recordedBalance}
+					if ratioUpdated {
+						recoveryMetrics.Ratio = outcome.Result.Ratio
+					}
+				}
 				if ratioUpdated {
 					stateMu.Lock()
 					economicInputsChanged = true
 					policyInputs[monitor.ChannelId] = channelMonitorPolicyInput{
 						UpstreamRevision:                 monitor.UpstreamRevision,
 						CostRatio:                        outcome.Result.CostRatio,
+						RecoveryMetrics:                  recoveryMetrics,
 						BalanceBelowAutoDisableThreshold: balanceBelowAutoDisableThreshold,
 						BalanceUnavailable: !monitor.UpstreamBalanceSyncDisabled &&
 							monitor.BalanceAutoDisableThreshold != nil && (recordedBalance == nil || balanceFetchFailure != nil || balanceEstimateIncomplete),
@@ -1298,6 +1318,7 @@ func collectChannelRatioMonitorRound(ctx context.Context, reportProgress func(pr
 						balanceRecoveryInputs[monitor.ChannelId] = channelMonitorPolicyInput{
 							UpstreamRevision:                 monitor.UpstreamRevision,
 							CostRatio:                        costRatio,
+							RecoveryMetrics:                  recoveryMetrics,
 							BalanceBelowAutoDisableThreshold: balanceBelowAutoDisableThreshold,
 							BalanceUnavailable:               balanceEstimateIncomplete,
 						}
@@ -1337,15 +1358,6 @@ func collectChannelRatioMonitorRound(ctx context.Context, reportProgress func(pr
 		})
 	}
 	monitorWorkers.Wait()
-	var releases sync.WaitGroup
-	round.leases.Range(func(_, value any) bool {
-		lease := value.(*upstreamAccountRoundLease)
-		if lease.release != nil {
-			releases.Go(lease.release)
-		}
-		return true
-	})
-	releases.Wait()
 	roundTimedOut := errors.Is(context.Cause(ctx), context.DeadlineExceeded)
 	if taskErr != nil && !roundTimedOut {
 		return summary, taskErr

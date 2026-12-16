@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -196,6 +197,77 @@ func TestChannelMonitorVariableGroupDatabaseMatrix(t *testing.T) {
 				assert.Equal(t, "Bearer shared-token", request.Headers[0].Value)
 				assert.Equal(t, "action-channel-key", request.Headers[1].Value)
 				assert.Empty(t, request.Headers[0].ValueTemplate)
+			})
+
+			t.Run("保存等待引用者释放且支持取消", func(t *testing.T) {
+				require.NoError(t, db.AutoMigrate(&model.ChannelMonitorUpstreamAccount{}, &model.SystemTask{}))
+				t.Cleanup(func() {
+					require.NoError(t, db.Migrator().DropTable(&model.ChannelMonitorUpstreamAccount{}, &model.SystemTask{}))
+				})
+				custom, err := MarshalChannelMonitorCustomUpstreamConfig(config.CustomConfig)
+				require.NoError(t, err)
+				settings, err := common.Marshal(model.ChannelMonitorAccountSettings{UpstreamType: CustomUpstreamType, CustomUpstreamConfig: custom})
+				require.NoError(t, err)
+				account := model.ChannelMonitorUpstreamAccount{Name: "余额账户", Settings: string(settings), Revision: 1, LeaseID: "poll", LeaseUntil: common.GetTimestamp() + 60}
+				require.NoError(t, db.Create(&account).Error)
+				edit := view
+				edit.Name = "等待后保存"
+				ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+				defer cancel()
+				_, err = SaveChannelMonitorVariableGroup(ctx, edit)
+				assert.ErrorIs(t, err, context.DeadlineExceeded)
+				stored, err := model.GetChannelMonitorVariableGroup(t.Context(), view.ID)
+				require.NoError(t, err)
+				assert.Equal(t, view.Revision, stored.Revision)
+				assert.Equal(t, view.Name, stored.Name)
+				require.NoError(t, model.ReleaseUpstreamAccountLease(t.Context(), account.ID, account.LeaseID))
+
+				payload, err := common.Marshal(UpstreamAutomationConfig{Name: "自动任务", CustomConfig: config.CustomConfig})
+				require.NoError(t, err)
+				state, err := common.Marshal(model.UpstreamAutomationState{Revision: 1, LeaseID: "run", LeaseUntil: common.GetTimestamp() + 60})
+				require.NoError(t, err)
+				task := model.SystemTask{TaskID: "group-test", Type: model.UpstreamAutomationConfigType, Payload: string(payload), State: string(state)}
+				require.NoError(t, db.Create(&task).Error)
+				// Complete the task only after the save has observed its active lease.
+				observed := make(chan struct{}, 1)
+				const callback = "test:variable_group_task_observed"
+				require.NoError(t, db.Callback().Query().After("gorm:query").Register(callback, func(tx *gorm.DB) {
+					if _, ok := tx.Statement.Dest.(*[]model.SystemTask); ok {
+						select {
+						case observed <- struct{}{}:
+						default:
+						}
+					}
+				}))
+				t.Cleanup(func() { assert.NoError(t, db.Callback().Query().Remove(callback)) })
+				var saved ChannelMonitorVariableGroupConfig
+				var saveErr error
+				done := make(chan struct{})
+				go func() {
+					saved, saveErr = SaveChannelMonitorVariableGroup(t.Context(), edit)
+					close(done)
+				}()
+				select {
+				case <-observed:
+					_, err := model.MutateUpstreamAutomation(t.Context(), task.TaskID, false, 0, 0, func(row *model.SystemTask) error {
+						row.State = `{"revision":1,"last_check":123}`
+						return nil
+					})
+					assert.NoError(t, err)
+					<-done
+				case <-done:
+					t.Fatalf("自动任务仍在执行时保存已返回：%v", saveErr)
+				}
+				require.NoError(t, saveErr)
+				assert.Equal(t, view.Revision+1, saved.Revision)
+				assert.Equal(t, edit.Name, saved.Name)
+				current, err := model.GetUpstreamAutomation(t.Context(), task.TaskID)
+				require.NoError(t, err)
+				_, updated, err := decodeUpstreamAutomation(current)
+				require.NoError(t, err)
+				assert.EqualValues(t, 2, updated.Revision)
+				assert.EqualValues(t, 123, updated.LastCheck)
+				view = saved
 			})
 
 			reopened, err := gorm.Open(dialector, dbConfig)

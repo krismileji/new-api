@@ -3535,8 +3535,8 @@ func TestListChannelMonitorUpstreamGroupsBusyAccount(t *testing.T) {
 			request := map[string]any{"type": service.Sub2APIUpstreamType, "base_url": server.URL, "auth_type": service.Sub2APIAuthToken}
 			ctx, recorder := newChannelMonitorControllerContext(t, http.MethodPost, "/api/channel_monitor/channel/20/upstream/groups", request)
 			ctx.Params = gin.Params{{Key: "id", Value: "20"}}
-			// Bound the old lock-wait path so a regression fails without waiting 30 seconds.
-			requestCtx, cancel := context.WithTimeout(ctx.Request.Context(), time.Second)
+			// A persistent conflict must still report the account as busy well before the upstream timeout.
+			requestCtx, cancel := context.WithTimeout(ctx.Request.Context(), 5*time.Second)
 			defer cancel()
 			ctx.Request = ctx.Request.WithContext(requestCtx)
 			ListChannelMonitorUpstreamGroups(ctx)
@@ -3552,7 +3552,19 @@ func TestListChannelMonitorUpstreamGroupsBusyAccount(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, account.LeaseID, stored.LeaseID)
 			assert.Equal(t, account.LeaseUntil, stored.LeaseUntil)
-			require.NoError(t, model.ReleaseUpstreamAccountLease(t.Context(), account.ID, "background-task"))
+			// Finish the background task while this same request is waiting for the account.
+			busyReads := 0
+			const callback = "test:finish_background_poll"
+			require.NoError(t, db.Callback().Query().After("gorm:query").Register(callback, func(tx *gorm.DB) {
+				current, ok := tx.Statement.Dest.(*model.ChannelMonitorUpstreamAccount)
+				if ok && current.ID == account.ID && current.LeaseID == "background-task" {
+					busyReads++
+					if busyReads == 2 {
+						require.NoError(t, model.ReleaseUpstreamAccountLease(t.Context(), account.ID, "background-task"))
+					}
+				}
+			}))
+			t.Cleanup(func() { assert.NoError(t, db.Callback().Query().Remove(callback)) })
 			ctx, recorder = newChannelMonitorControllerContext(t, http.MethodPost, "/api/channel_monitor/channel/20/upstream/groups", request)
 			ctx.Params = gin.Params{{Key: "id", Value: "20"}}
 			ListChannelMonitorUpstreamGroups(ctx)

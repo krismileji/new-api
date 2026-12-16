@@ -29,6 +29,7 @@ type channelMonitorPolicyPlan struct {
 type channelMonitorPolicyInput struct {
 	UpstreamRevision                 int64
 	CostRatio                        float64
+	RecoveryMetrics                  *model.ChannelMonitorRecoveryMetrics
 	BalanceBelowAutoDisableThreshold bool
 	BalanceUnavailable               bool
 	SingleChannelAction              string

@@ -60,9 +60,6 @@ func lockChannelMonitorBalanceSource(tx *gorm.DB, monitor ChannelRatioMonitor, u
 		if err := lockForUpdate(tx).First(&account, accountID).Error; err != nil {
 			return nil, err
 		}
-		if account.LeaseUntil > common.GetTimestamp() {
-			return nil, errors.New("上游账户正在执行，请稍后重试")
-		}
 		if accountID == id {
 			if options.BalanceAccountRevision != account.Revision {
 				return nil, ErrUpstreamAccountChanged
@@ -113,6 +110,11 @@ func reviseChannelMonitorBalanceSources(tx *gorm.DB, previousID, nextID int) err
 		var account ChannelMonitorUpstreamAccount
 		if err := lockForUpdate(tx).First(&account, id).Error; err != nil {
 			return err
+		}
+		// Only membership or balance policy changes invalidate an in-flight
+		// account poll. Independent ratio edits leave this revision untouched.
+		if account.LeaseUntil > common.GetTimestamp() {
+			return errors.New("上游账户正在执行，请稍后重试")
 		}
 		if account.Revision == math.MaxInt64 {
 			return ErrUpstreamAccountChanged

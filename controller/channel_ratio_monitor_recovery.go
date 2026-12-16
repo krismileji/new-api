@@ -110,6 +110,13 @@ func channelMonitorCostRatioMeetsEveryGroup(
 	return hasGroup
 }
 
+// A shared account may have been refreshed again since its channels finished.
+func (input channelMonitorPolicyInput) recoverySnapshot(channel *model.Channel) model.ChannelMonitorStatusSnapshot {
+	snapshot := model.CaptureChannelMonitorStatus(channel)
+	snapshot.RecoveryMetrics = input.RecoveryMetrics
+	return snapshot
+}
+
 func autoEnableChannelsAfterCostRatioRecovery(
 	ctx context.Context,
 	channels []*model.Channel,
@@ -154,7 +161,7 @@ func autoEnableChannelsAfterCostRatioRecovery(
 		changed, revisionCurrent, _, updateErr := model.UpdateChannelMonitorStatusIfSnapshotRevision(
 			channel.Id,
 			input.UpstreamRevision,
-			model.CaptureChannelMonitorStatus(currentChannel),
+			input.recoverySnapshot(currentChannel),
 			common.ChannelStatusEnabled,
 			"",
 		)
@@ -213,7 +220,7 @@ func autoEnableChannelsAfterBalanceRecovery(
 		changed, revisionCurrent, _, updateErr := model.UpdateChannelMonitorStatusIfSnapshotRevision(
 			channel.Id,
 			input.UpstreamRevision,
-			model.CaptureChannelMonitorStatus(currentChannel),
+			input.recoverySnapshot(currentChannel),
 			common.ChannelStatusEnabled,
 			"",
 		)

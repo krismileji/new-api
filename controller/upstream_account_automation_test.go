@@ -13,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func createAutomationTestAccount(t *testing.T, baseURL string) model.ChannelMonitorUpstreamAccount {
@@ -96,21 +97,27 @@ func TestUpstreamAccountIndependentAutomationsDatabaseMatrix(t *testing.T) {
 func TestUpstreamAccountBusyDoesNotConsumeAutomationSchedule(t *testing.T) {
 	for _, engine := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(engine, func(t *testing.T) {
-			setupChannelMonitorCustomActionRefreshDB(t, engine)
+			db := setupChannelMonitorCustomActionRefreshDB(t, engine)
 			disableChannelMonitorSSRFProtection(t)
+			var calls atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/reset" {
+					calls.Add(1)
+				}
 				_, _ = fmt.Fprint(w, `{"balance":0,"success":true}`)
 			}))
 			defer server.Close()
 			account := createAutomationTestAccount(t, server.URL)
 			input := automationTestConfig(server.URL)
 			input.AccountID = account.ID
+			input.IntervalMinutes = 60
 			task, err := service.SaveUpstreamAutomation(t.Context(), input)
 			require.NoError(t, err)
 			locked, err := model.AcquireUpstreamAccountLease(t.Context(), account.ID, account.Revision, "other-task", common.GetTimestamp()+300)
 			require.NoError(t, err)
 			require.True(t, locked)
-			clock := func() time.Time { return time.Date(2026, 9, 18, 4, 0, 0, 0, time.UTC) }
+			now := time.Date(2026, 9, 18, 4, 0, 0, 0, time.UTC)
+			clock := func() time.Time { return now }
 			deferred, err := service.RunUpstreamAutomation(t.Context(), task.ID, false, clock, nil)
 			require.ErrorIs(t, err, service.ErrUpstreamAutomationNotDue)
 			assert.Equal(t, task.State, deferred.State, "账户占用不消耗检查间隔、不累计失败或调用次数")
@@ -118,6 +125,47 @@ func TestUpstreamAccountBusyDoesNotConsumeAutomationSchedule(t *testing.T) {
 			finished, err := service.RunUpstreamAutomation(t.Context(), task.ID, false, clock, nil)
 			require.NoError(t, err, "账户空闲后下轮调度仍可立即执行")
 			assert.Equal(t, 1, finished.State.Actions["reset"].Attempts)
+
+			// A manual check during the interval must survive a busy account.
+			now = now.Add(2 * time.Minute)
+			locked, err = model.AcquireUpstreamAccountLease(t.Context(), account.ID, account.Revision, "other-task", common.GetTimestamp()+300)
+			require.NoError(t, err)
+			require.True(t, locked)
+			queued, err := service.RunUpstreamAutomation(t.Context(), task.ID, true, clock, nil)
+			require.ErrorIs(t, err, service.ErrUpstreamAutomationNotDue)
+			assert.Equal(t, finished.State.LastCheck, queued.State.LastCheck)
+			assert.Equal(t, finished.State.Failures, queued.State.Failures)
+			assert.Equal(t, finished.State.History, queued.State.History)
+			assert.Equal(t, finished.State.Actions, queued.State.Actions)
+			assert.Equal(t, "waiting", queued.State.Status)
+			assert.Contains(t, queued.State.Message, "自动重试")
+			assert.EqualValues(t, 1, calls.Load())
+			require.NoError(t, model.ReleaseUpstreamAccountLease(t.Context(), account.ID, "other-task"))
+			now = now.Add(30 * time.Second)
+			retried, err := service.RunUpstreamAutomation(t.Context(), task.ID, false, clock, nil)
+			require.NoError(t, err)
+			assert.Equal(t, now.Unix(), retried.State.LastCheck)
+			assert.EqualValues(t, 2, calls.Load())
+			_, err = service.RunUpstreamAutomation(t.Context(), task.ID, false, clock, nil)
+			require.ErrorIs(t, err, service.ErrUpstreamAutomationNotDue)
+
+			// When contention clears promptly, the manual check itself should finish.
+			now = now.Add(2 * time.Minute)
+			locked, err = model.AcquireUpstreamAccountLease(t.Context(), account.ID, account.Revision, "brief-poll", common.GetTimestamp()+300)
+			require.NoError(t, err)
+			require.True(t, locked)
+			const callback = "test:finish_brief_account_poll"
+			require.NoError(t, db.Callback().Query().After("gorm:query").Register(callback, func(tx *gorm.DB) {
+				current, ok := tx.Statement.Dest.(*model.ChannelMonitorUpstreamAccount)
+				if ok && current.ID == account.ID && current.LeaseID == "brief-poll" {
+					require.NoError(t, model.ReleaseUpstreamAccountLease(t.Context(), account.ID, "brief-poll"))
+				}
+			}))
+			t.Cleanup(func() { assert.NoError(t, db.Callback().Query().Remove(callback)) })
+			immediate, err := service.RunUpstreamAutomation(t.Context(), task.ID, true, clock, nil)
+			require.NoError(t, err)
+			assert.Equal(t, now.Unix(), immediate.State.LastCheck)
+			assert.EqualValues(t, 3, calls.Load())
 		})
 	}
 }

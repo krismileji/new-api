@@ -16,10 +16,16 @@ const ChannelMonitorReasonLowBalance = "low_balance"
 const ChannelMonitorReasonCostRatio = "cost_ratio"
 
 type ChannelMonitorStatusSnapshot struct {
-	Status    int
-	Reason    string
-	ChangedAt int64
-	Revision  string
+	Status          int
+	Reason          string
+	ChangedAt       int64
+	Revision        string
+	RecoveryMetrics *ChannelMonitorRecoveryMetrics
+}
+
+type ChannelMonitorRecoveryMetrics struct {
+	Ratio   float64
+	Balance *float64
 }
 
 func CaptureChannelMonitorStatus(channel *Channel) ChannelMonitorStatusSnapshot {
@@ -187,7 +193,7 @@ func updateChannelMonitorStatusIfCurrent(
 		if expectedRevision != nil {
 			var monitor ChannelRatioMonitor
 			findErr = lockForUpdate(tx).
-				Select("channel_id", "upstream_revision").
+				Select("channel_id", "upstream_revision", "ratio", "upstream_balance").
 				Where("channel_id = ?", channelId).
 				First(&monitor).Error
 			if errors.Is(findErr, gorm.ErrRecordNotFound) {
@@ -200,6 +206,14 @@ func updateChannelMonitorStatusIfCurrent(
 			if monitor.UpstreamRevision != *expectedRevision {
 				revisionCurrent = false
 				return nil
+			}
+			if metrics := expected.RecoveryMetrics; metrics != nil {
+				if monitor.Ratio != metrics.Ratio {
+					return nil
+				}
+				if metrics.Balance != nil && (monitor.UpstreamBalance == nil || *monitor.UpstreamBalance != *metrics.Balance) {
+					return nil
+				}
 			}
 		}
 		if current.Status != expected.Status || current.Reason != expected.Reason {
