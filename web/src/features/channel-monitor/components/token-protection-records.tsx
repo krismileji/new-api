@@ -37,12 +37,15 @@ import {
   getTokenProtectionRecords,
   releaseTokenProtection,
   tokenProtectionQueryKey,
+  tokenReviewLabels,
   type TokenProtectionRecord,
 } from '../lib/token-protection'
+import { TokenProtectionReviewDialog } from './token-protection-review-dialog'
 
 export function TokenProtectionRecords() {
   const [page, setPage] = useState(1)
   const [releasing, setReleasing] = useState<TokenProtectionRecord | null>(null)
+  const [reviewing, setReviewing] = useState<TokenProtectionRecord | null>(null)
   const queryClient = useQueryClient()
   const query = useQuery({
     queryKey: [...tokenProtectionQueryKey, 'records', page],
@@ -126,21 +129,29 @@ export function TokenProtectionRecords() {
                   >
                     {record.released_at ? '已解除' : '已禁用'}
                   </Badge>
+                  <Badge variant='outline'>
+                    {tokenReviewLabels[record.review_status || 'pending']}
+                  </Badge>
                 </div>
                 <p className='text-muted-foreground text-xs'>
                   触发时间 {formatTimestamp(record.created_at)}
                 </p>
               </div>
-              {!record.released_at && (
-                <Button
-                  variant='outline'
-                  size='sm'
-                  disabled={pendingIds.has(record.id) || release.isPending}
-                  onClick={() => setReleasing(record)}
-                >
-                  解除禁用
+              <div className='flex flex-wrap items-center gap-2'>
+                <Button size='sm' onClick={() => setReviewing(record)}>
+                  查看触发请求
                 </Button>
-              )}
+                {!record.released_at && (
+                  <Button
+                    variant='outline'
+                    size='sm'
+                    disabled={pendingIds.has(record.id) || release.isPending}
+                    onClick={() => setReleasing(record)}
+                  >
+                    解除禁用
+                  </Button>
+                )}
+              </div>
             </div>
             {pendingIds.has(record.id) && (
               <Alert variant='destructive'>
@@ -259,6 +270,13 @@ export function TokenProtectionRecords() {
           下一页
         </Button>
       </div>
+      {reviewing && (
+        <TokenProtectionReviewDialog
+          record={reviewing}
+          pending={pendingIds.has(reviewing.id)}
+          onClose={() => setReviewing(null)}
+        />
+      )}
       <ConfirmDialog
         open={releasing !== null}
         onOpenChange={(open) => {

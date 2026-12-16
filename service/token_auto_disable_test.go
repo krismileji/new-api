@@ -331,6 +331,12 @@ func TestTokenProtectionUsesRawUpstreamErrorsWithoutMatchingModelOutput(t *testi
 
 func TestTokenProtectionRuleValidationAndPriority(t *testing.T) {
 	settings := tokenProtectionTestSettings()
+	settings.CaptureRetentionDays = 31
+	require.ErrorContains(t, settings.Validate(), "保留天数")
+	settings.CaptureRetentionDays = 7
+	settings.CaptureMaxBodyKB = 257
+	require.ErrorContains(t, settings.Validate(), "保存上限")
+	settings.CaptureMaxBodyKB = 64
 	settings.Rules[0].Keywords = []string{" "}
 	require.Error(t, settings.Validate())
 	settings = tokenProtectionTestSettings()
@@ -429,4 +435,36 @@ func TestTokenProtectionConcurrentAdmissionCannotMissRevocation(t *testing.T) {
 	_, unregister, denied = RegisterTokenProtection(t.Context(), token, "after")
 	unregister()
 	require.NotNil(t, denied)
+}
+
+func TestMaskTokenProtectionText(t *testing.T) {
+	for _, tc := range []struct{ input, want string }{
+		{"policy violation sk-proj-demo_123 Bearer demo.c+d==", "policy violation *** ***"},
+		{"AIza" + strings.Repeat("a", 35), "***"},
+		{"nap_example_123", "***"},
+		{"PEM -----BEGIN RSA PRIVATE KEY-----\nexample\n-----END RSA PRIVATE KEY----- end", "PEM *** end"},
+		{`OPENAI_API_KEY=demo {"password":"cut\`, `OPENAI_API_KEY=*** {"password":"***"`},
+		{"Authorization: Basic dGVzdA==\nCookie: a=one; b=two\n原因", "Authorization: ***\nCookie: ***\n原因"},
+		{`error {"password":"a \"quoted\" value","access_token":"abc","code":403} here`, `error {"password":"***","access_token":"***","code":403} here`},
+		{`API key = 'abc def' token=xyz X-API-Key: xyz`, `API key = '***' token=*** X-API-Key: ***`},
+		{"https://user:pass@host.invalid/test?key=value via 192.0.2.1", "https://***@host.invalid/test?key=*** via ***.***.***.***"},
+		{"该用户在问 API key 和 max_tokens=128 的区别", "该用户在问 API key 和 max_tokens=128 的区别"},
+	} {
+		assert.Equal(t, tc.want, MaskTokenProtectionText(tc.input))
+	}
+}
+
+func TestMaskTokenProtectionJSON(t *testing.T) {
+	input := []byte(`{
+		"messages":[{"content":"please check sk-test_123"}],
+		"metadata":{"X-API-Key":"one","accessToken":"two","client_secret":"three","headers":{"X-Custom":"four"}},
+		"max_tokens":128,"token_count":0,"stream":false
+	}`)
+	assert.JSONEq(t, `{
+		"messages":[{"content":"please check ***"}],
+		"metadata":{"X-API-Key":"***","accessToken":"***","client_secret":"***","headers":"***"},
+		"max_tokens":128,"token_count":0,"stream":false
+	}`, MaskTokenProtectionJSON(input))
+	assert.Empty(t, MaskTokenProtectionJSON([]byte(`{"token":"incomplete`)))
+	assert.Empty(t, MaskTokenProtectionJSON([]byte(`{"ok":1} {"token":"tail"}`)))
 }

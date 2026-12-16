@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -33,12 +34,32 @@ type TokenAutoDisableRule struct {
 }
 
 type TokenAutoDisableSettings struct {
-	Enabled  bool                   `json:"enabled"`
-	Revision int64                  `json:"revision"`
-	Rules    []TokenAutoDisableRule `json:"rules"`
+	Enabled              bool                   `json:"enabled"`
+	Revision             int64                  `json:"revision"`
+	Rules                []TokenAutoDisableRule `json:"rules"`
+	CaptureRetentionDays int                    `json:"capture_retention_days"`
+	CaptureMaxBodyKB     int                    `json:"capture_max_body_kb"`
+	CaptureRaw           bool                   `json:"capture_raw"`
+	RedisAvailable       bool                   `json:"redis_available"`
+}
+
+func (settings *TokenAutoDisableSettings) applyCaptureDefaults() {
+	// Older clients and configurations omit both limits.
+	if settings.CaptureRetentionDays == 0 {
+		settings.CaptureRetentionDays = 7
+	}
+	if settings.CaptureMaxBodyKB == 0 {
+		settings.CaptureMaxBodyKB = 64
+	}
 }
 
 func (settings TokenAutoDisableSettings) Validate() error {
+	if settings.CaptureRetentionDays < 0 || settings.CaptureRetentionDays > 30 {
+		return errors.New("触发请求保留天数须为 1 到 30 天")
+	}
+	if settings.CaptureMaxBodyKB < 0 || settings.CaptureMaxBodyKB > ContentCaptureMaxBodyKB {
+		return errors.New("触发请求每项保存上限须为 1 到 256 KB")
+	}
 	if settings.Revision < 0 || len(settings.Rules) > 64 {
 		return errors.New("修订号无效或规则超过 64 条")
 	}
@@ -88,19 +109,13 @@ func (settings TokenAutoDisableSettings) Validate() error {
 	return nil
 }
 
+func (rule TokenAutoDisableRule) appliesTo(channelId, status int) bool {
+	return rule.Enabled && slices.Contains(rule.StatusCodes, status) &&
+		(len(rule.ChannelIds) == 0 || slices.Contains(rule.ChannelIds, channelId))
+}
+
 func (rule TokenAutoDisableRule) matches(channelId, status int, message string) bool {
-	if !rule.Enabled {
-		return false
-	}
-	channelMatches := len(rule.ChannelIds) == 0
-	for _, id := range rule.ChannelIds {
-		channelMatches = channelMatches || id == channelId
-	}
-	statusMatches := false
-	for _, code := range rule.StatusCodes {
-		statusMatches = statusMatches || code == status
-	}
-	if !channelMatches || !statusMatches {
+	if !rule.appliesTo(channelId, status) {
 		return false
 	}
 	if !rule.CaseSensitive {
@@ -127,6 +142,9 @@ func (cause *TokenAutoDisableCause) Error() string { return cause.Record.Respons
 
 type tokenProtectionContextKey struct{}
 type tokenProtectionRequest struct {
+	trigger              atomic.Pointer[TokenProtectionTrigger]
+	socket               *tokenProtectionSocket
+	streamReserved       int
 	terminationLogged    atomic.Bool
 	monitorRecorded      atomic.Bool
 	channelId            atomic.Int64
@@ -159,12 +177,13 @@ type tokenProtectionBlock struct {
 	err       string
 }
 type tokenProtectionManager struct {
-	journalDir string
-	mu         sync.Mutex
-	mutationMu sync.Mutex
-	settings   TokenAutoDisableSettings
-	epochs     map[int]*tokenProtectionEpoch
-	blocks     map[int]*tokenProtectionBlock
+	journalDir     string
+	mu             sync.Mutex
+	mutationMu     sync.Mutex
+	settings       TokenAutoDisableSettings
+	streamReserved int
+	epochs         map[int]*tokenProtectionEpoch
+	blocks         map[int]*tokenProtectionBlock
 }
 
 var tokenProtection atomic.Pointer[tokenProtectionManager]
@@ -176,7 +195,9 @@ func InitTokenAutoDisable(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	settings := TokenAutoDisableSettings{Enabled: config.Enabled, Revision: config.Revision, Rules: []TokenAutoDisableRule{}}
+	settings := TokenAutoDisableSettings{Enabled: config.Enabled, Revision: config.Revision, Rules: []TokenAutoDisableRule{},
+		CaptureRetentionDays: config.CaptureRetentionDays, CaptureMaxBodyKB: config.CaptureMaxBodyKB, CaptureRaw: config.CaptureRaw}
+	settings.applyCaptureDefaults()
 	if err := common.UnmarshalJsonStr(config.Rules, &settings.Rules); err != nil {
 		return err
 	}
@@ -206,10 +227,15 @@ func TokenAutoDisableSettingsSnapshot() (TokenAutoDisableSettings, error) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.settings, nil // immutable after publication
+	// Redis is initialized after the protection manager at startup.
+	settings := m.settings
+	settings.RedisAvailable = common.RedisEnabled && common.RedisMonitorWriteClient() != nil
+	return settings, nil
 }
 
 func SaveTokenAutoDisableSettings(ctx context.Context, settings TokenAutoDisableSettings) (TokenAutoDisableSettings, error) {
+	settings.applyCaptureDefaults()
+	settings.RedisAvailable = common.RedisEnabled && common.RedisMonitorWriteClient() != nil
 	if err := settings.Validate(); err != nil {
 		return settings, err
 	}
@@ -223,7 +249,8 @@ func SaveTokenAutoDisableSettings(ctx context.Context, settings TokenAutoDisable
 	if err != nil {
 		return settings, err
 	}
-	if err := model.SaveTokenAutoDisableConfig(ctx, model.TokenAutoDisableConfig{Id: 1, Enabled: settings.Enabled, Revision: settings.Revision, Rules: string(data)}); err != nil {
+	if err := model.SaveTokenAutoDisableConfig(ctx, model.TokenAutoDisableConfig{Id: 1, Enabled: settings.Enabled, Revision: settings.Revision, Rules: string(data),
+		CaptureRetentionDays: settings.CaptureRetentionDays, CaptureMaxBodyKB: settings.CaptureMaxBodyKB, CaptureRaw: settings.CaptureRaw}); err != nil {
 		return settings, err
 	}
 	settings.Revision++
@@ -257,6 +284,8 @@ func RegisterTokenProtection(ctx context.Context, token *model.Token, requestId 
 	return context.WithValue(workCtx, tokenProtectionContextKey{}, request), func() {
 		m.mu.Lock()
 		delete(epoch.requests, request)
+		m.streamReserved -= request.streamReserved
+		request.streamReserved = 0
 		if len(epoch.requests) == 0 && m.epochs[token.Id] == epoch {
 			delete(m.epochs, token.Id)
 		}
@@ -284,6 +313,10 @@ func TokenAutoDisableError(ctx context.Context) *types.NewAPIError {
 // ObserveTokenAutoDisableError accepts only an actual upstream error, before
 // status/message mappings. Normal model output and local errors never call it.
 func ObserveTokenAutoDisableError(ctx context.Context, channelId, status int, message string) {
+	observeTokenAutoDisableError(ctx, channelId, status, message, TokenProtectionOutput{})
+}
+
+func observeTokenAutoDisableError(ctx context.Context, channelId, status int, message string, output TokenProtectionOutput) {
 	request, _ := ctx.Value(tokenProtectionContextKey{}).(*tokenProtectionRequest)
 	if request == nil || ctx.Err() != nil {
 		return
@@ -315,14 +348,24 @@ func ObserveTokenAutoDisableError(ctx context.Context, channelId, status int, me
 		common.SysError("自动禁用规则序列化失败: " + marshalErr.Error())
 		return
 	}
-	summary := []rune(common.MaskSensitiveInfo(message))
+	// The permanent summary is small. Avoid scanning a large error with
+	// multiple redactors under the shared registration lock.
+	summary := []rune(MaskTokenProtectionText(message[:min(len(message), 16<<10)]))
 	if len(summary) > 2048 {
 		summary = summary[:2048]
 	}
 	record := model.TokenAutoDisableRecord{Id: uuid.NewString(), TokenId: request.tokenId, UserId: request.userId, TokenName: request.tokenName,
 		RuleId: match.Id, RuleName: match.Name, RuleSnapshot: string(ruleSnapshot), ChannelId: channelId, RequestId: request.requestId, UpstreamStatus: status,
 		ErrorSummary: string(summary), ResponseStatus: match.ResponseStatus, ResponseMessage: match.ResponseMessage,
-		CanceledRequests: len(request.epoch.requests), CreatedAt: time.Now().Unix()}
+		CanceledRequests: len(request.epoch.requests), CreatedAt: time.Now().Unix(), ReviewStatus: "pending"}
+	if common.RedisEnabled && common.RedisMonitorWriteClient() != nil {
+		// Only the winning registration owns the evidence. The shared cancellation
+		// cause, recovery journal and database must never contain the conversation.
+		request.trigger.Store(&TokenProtectionTrigger{Record: record, Rule: *match,
+			Limit: m.settings.CaptureMaxBodyKB << 10, CaptureRaw: m.settings.CaptureRaw,
+			ExpiresAt: record.CreatedAt + int64(m.settings.CaptureRetentionDays)*86400,
+			Message:   message, TokenProtectionOutput: output})
+	}
 	cause := &TokenAutoDisableCause{Record: record}
 	m.blocks[request.tokenId] = &tokenProtectionBlock{cause: cause}
 	cancels := make([]context.CancelCauseFunc, 0, len(request.epoch.requests))

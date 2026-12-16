@@ -154,6 +154,17 @@ func TestResponsesWSTokenProtectionUpstreamErrors(t *testing.T) {
 			})
 			require.NoError(t, fixture.client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","event_id":"create-protected","stream_id":"protected","model":"ws-billing","input":"hello"}`)))
 			assertResponsesWSTokenDisabled(t, fixture, "protected", tc.quotas)
+			records, _, err := model.ListTokenAutoDisables(t.Context(), 0, 1)
+			require.NoError(t, err)
+			require.Len(t, records, 1)
+			require.EventuallyWithT(t, func(collect *assert.CollectT) {
+				capture, err := service.GetTokenProtectionCapture(t.Context(), records[0].Id)
+				require.NoError(collect, err)
+				require.NotNil(collect, capture)
+				assert.Equal(collect, "hello", capture.RequestText)
+				assert.Equal(collect, "policy violation", capture.UpstreamError)
+				assert.Empty(collect, capture.ResponseText)
+			}, 3*time.Second, 10*time.Millisecond)
 		})
 	}
 }

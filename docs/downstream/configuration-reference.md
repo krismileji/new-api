@@ -189,6 +189,6 @@
 | 渠道探测策略 | `/channel/:id/probe-policy` | `auto_probe_disabled`、`small_input_response_enabled`、阈值/文本、独立 `probe_policy_revision` |
 | 状态探测 | `/status/channel/:id/config` | 模型、周期、展示窗口、记录样本；周期 30..86400 秒，记录样本至少 60 秒 |
 | 分组监控 | `/group_monitor/settings` | 分类与分组、全局和各组 `enabled`、周期与展示窗口、`show_cache_rate`（默认 false）、`cache_min_context_k`（默认 0，整数 0..1000 K tokens） |
-| API Key 自动禁用 | `/token_protection/settings` | 默认关闭，最多 64 条规则；单实例，关闭不解除已有禁用 |
+| [API Key 自动禁用](channel-monitor/token-auto-disable.md) | `/token_protection/settings` | 默认关闭，最多 64 条规则。单实例，关闭不解除已有禁用。启用时自动将触发正文保存到 Redis，默认 7 天、每项 64 KB，默认不额外保存原始报文 |
 
 上表路径均相对 `/api/channel_monitor`。具体请求方法、字段和恢复条件见[功能索引](channel-monitor/README.md)。分组缓存率使用配置的展示周期；渠道小输入响应与全局 `ChannelMonitorProbeResponse*` 配置是两套独立功能。

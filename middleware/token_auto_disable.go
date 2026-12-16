@@ -32,6 +32,7 @@ func protectTokenRequest(c *gin.Context, token *model.Token) (func(), bool) {
 	}
 	writer := c.Writer
 	c.Request = c.Request.WithContext(workCtx)
+	input := observeTokenProtectionInput(c)
 	protectedWriter := &tokenProtectionWriter{ResponseWriter: writer, ctx: workCtx}
 	c.Writer = protectedWriter
 	response := http.NewResponseController(writer)
@@ -66,6 +67,11 @@ func protectTokenRequest(c *gin.Context, token *model.Token) (func(), bool) {
 			writeTokenProtectionResponse(c, writer, cause)
 			_ = response.SetReadDeadline(time.Time{})
 			_ = response.SetWriteDeadline(time.Time{})
+		}
+		if trigger := service.TakeTokenProtectionTrigger(workCtx); trigger != nil {
+			saveTokenProtectionTrigger(c, input, trigger, token.Key)
+		} else {
+			input.close()
 		}
 		service.FinalizeTokenProtectionRequest(c)
 	}, false

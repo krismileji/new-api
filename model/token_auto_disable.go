@@ -3,6 +3,7 @@ package model
 import (
 	"context"
 	"errors"
+	"math"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -12,10 +13,13 @@ import (
 
 // TokenAutoDisableConfig is a versioned singleton. Rules use TEXT on all dialects.
 type TokenAutoDisableConfig struct {
-	Id       int    `json:"-" gorm:"primaryKey;autoIncrement:false"`
-	Revision int64  `json:"revision"`
-	Enabled  bool   `json:"enabled"`
-	Rules    string `json:"-" gorm:"type:text"`
+	Id                   int    `json:"-" gorm:"primaryKey;autoIncrement:false"`
+	Revision             int64  `json:"revision"`
+	Enabled              bool   `json:"enabled"`
+	Rules                string `json:"-" gorm:"type:text"`
+	CaptureRetentionDays int    `json:"capture_retention_days"`
+	CaptureMaxBodyKB     int    `json:"capture_max_body_kb"`
+	CaptureRaw           bool   `json:"capture_raw"`
 }
 
 // Each incident is retained after release. The single-instance service serializes
@@ -38,6 +42,11 @@ type TokenAutoDisableRecord struct {
 	CreatedAt        int64  `json:"created_at" gorm:"index"`
 	ReleasedAt       int64  `json:"released_at" gorm:"index:idx_token_auto_disable_active,priority:2"`
 	ReleasedBy       int    `json:"released_by"`
+	ReviewStatus     string `json:"review_status" gorm:"type:varchar(16)"`
+	ReviewNote       string `json:"review_note" gorm:"type:text"`
+	ReviewedAt       int64  `json:"reviewed_at"`
+	ReviewedBy       int    `json:"reviewed_by"`
+	ReviewRevision   int64  `json:"review_revision"`
 }
 
 var ErrTokenAutoDisableConflict = errors.New("配置或禁用记录已变更，请刷新后重试")
@@ -57,7 +66,12 @@ func SaveTokenAutoDisableConfig(ctx context.Context, config TokenAutoDisableConf
 			return err
 		}
 		result := tx.Model(&TokenAutoDisableConfig{}).Where("id = ? AND revision = ?", 1, config.Revision).
-			Updates(map[string]any{"enabled": config.Enabled, "rules": config.Rules, "revision": config.Revision + 1})
+			Updates(map[string]any{
+				"enabled": config.Enabled, "rules": config.Rules, "revision": config.Revision + 1,
+				"capture_retention_days": config.CaptureRetentionDays,
+				"capture_max_body_kb":    config.CaptureMaxBodyKB,
+				"capture_raw":            config.CaptureRaw,
+			})
 		if result.Error != nil {
 			return result.Error
 		}
@@ -132,6 +146,30 @@ func ReleaseTokenAutoDisable(ctx context.Context, id string, actor int) error {
 	})
 }
 
+// Reviewing an incident is independent of releasing it. Older records have a
+// NULL revision until their first review.
+func ReviewTokenAutoDisable(ctx context.Context, id, status, note string, actor int, revision int64) error {
+	if status != "pending" && status != "false_positive" && status != "confirmed" {
+		return errors.New("判定状态无效")
+	}
+	if revision < 0 || revision == math.MaxInt64 {
+		return ErrTokenAutoDisableConflict
+	}
+	result := DB.WithContext(ctx).Model(&TokenAutoDisableRecord{}).
+		Where("id = ? AND COALESCE(review_revision, 0) = ?", id, revision).
+		Updates(map[string]any{
+			"review_status": status, "review_note": note, "review_revision": revision + 1,
+			"reviewed_by": actor, "reviewed_at": time.Now().Unix(),
+		})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return ErrTokenAutoDisableConflict
+	}
+	return nil
+}
+
 func ListTokenAutoDisables(ctx context.Context, offset, limit int) ([]TokenAutoDisableRecord, int64, error) {
 	var records []TokenAutoDisableRecord
 	var total int64
@@ -140,5 +178,10 @@ func ListTokenAutoDisables(ctx context.Context, offset, limit int) ([]TokenAutoD
 		return nil, 0, err
 	}
 	err := query.Order("created_at DESC, id DESC").Offset(offset).Limit(limit).Find(&records).Error
+	for i := range records {
+		if records[i].ReviewStatus == "" {
+			records[i].ReviewStatus = "pending"
+		}
+	}
 	return records, total, err
 }

@@ -22,9 +22,20 @@ import { Controller, useFieldArray, useForm } from 'react-hook-form'
 import { toast } from 'sonner'
 
 import { EmptyState } from '@/components/empty-state'
+import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Field, FieldDescription, FieldLabel } from '@/components/ui/field'
+import { Checkbox } from '@/components/ui/checkbox'
+import {
+  Field,
+  FieldDescription,
+  FieldError,
+  FieldGroup,
+  FieldLabel,
+  FieldLegend,
+  FieldSet,
+} from '@/components/ui/field'
+import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 
 import { handleChannelMonitorMutationError } from '../lib/error'
@@ -39,6 +50,11 @@ import {
   type TokenProtectionSettings as Settings,
 } from '../lib/token-protection'
 import { TokenProtectionRuleFields } from './token-protection-rule-fields'
+
+const captureFields = [
+  ['capture_retention_days', '正文保留天数', 30],
+  ['capture_max_body_kb', '每项保存上限（KB）', 256],
+] as const
 
 export function TokenProtectionSettings(props: { settings: Settings }) {
   const queryClient = useQueryClient()
@@ -108,6 +124,59 @@ export function TokenProtectionSettings(props: { settings: Settings }) {
             已开始的流式响应会结束，无法更改已发出的 HTTP 状态码。
           </p>
         </div>
+        <FieldSet className='rounded-lg border p-4'>
+          <FieldLegend>触发请求记录</FieldLegend>
+          <FieldDescription>
+            启用自动禁用后，系统只记录触发禁用的那次请求。用户输入、已获取的模型回复和上游错误临时保存在
+            Redis 中，仅 Root 可查看。
+          </FieldDescription>
+          {props.settings.redis_available === false && (
+            <Alert variant='destructive'>
+              <AlertDescription>
+                Redis 不可用，无法保存请求正文。自动禁用和人工审核仍可使用。
+              </AlertDescription>
+            </Alert>
+          )}
+          <FieldGroup className='grid gap-3 sm:grid-cols-2'>
+            {captureFields.map(([name, label, max]) => (
+              <Field key={name} data-invalid={!!form.formState.errors[name]}>
+                <FieldLabel htmlFor={`token-${name}`}>{label}</FieldLabel>
+                <Input
+                  id={`token-${name}`}
+                  type='number'
+                  min={1}
+                  max={max}
+                  required
+                  aria-invalid={!!form.formState.errors[name]}
+                  {...form.register(name, { valueAsNumber: true })}
+                />
+                <FieldError>{form.formState.errors[name]?.message}</FieldError>
+              </Field>
+            ))}
+          </FieldGroup>
+          <Controller
+            control={form.control}
+            name='capture_raw'
+            render={({ field }) => (
+              <Field orientation='horizontal'>
+                <Checkbox
+                  id='token-capture-raw'
+                  checked={field.value}
+                  onCheckedChange={field.onChange}
+                  aria-describedby='token-capture-raw-description'
+                />
+                <div>
+                  <FieldLabel htmlFor='token-capture-raw'>
+                    同时保留脱敏原始报文
+                  </FieldLabel>
+                  <FieldDescription id='token-capture-raw-description'>
+                    原始请求和上游错误报文可能包含历史消息、系统提示词和工具参数。
+                  </FieldDescription>
+                </div>
+              </Field>
+            )}
+          />
+        </FieldSet>
         {rules.fields.length === 0 && (
           <EmptyState
             title='尚未配置禁用规则'

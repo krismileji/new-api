@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -23,24 +24,20 @@ func ProtectTokenUpstreamResponse(ctx context.Context, channelId int, resp *http
 	if _, wrapped := resp.Body.(*tokenProtectionResponseBody); wrapped {
 		return true
 	}
+	body := &tokenProtectionResponseBody{ReadCloser: resp.Body, ctx: ctx, channelId: channelId, status: resp.StatusCode, expected: resp.ContentLength,
+		stream: strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") && resp.StatusCode >= 200 && resp.StatusCode < 300}
 	m := request.manager
 	m.mu.Lock()
-	enabled := m.settings.Enabled
-	applicable := false
-	for _, rule := range m.settings.Rules {
-		if !rule.Enabled {
-			continue
-		}
-		for _, status := range rule.StatusCodes {
-			applicable = applicable || status == resp.StatusCode
-		}
-	}
-	m.mu.Unlock()
-	if !enabled || !applicable {
+	defer m.mu.Unlock()
+	if !m.settings.Enabled || !slices.ContainsFunc(m.settings.Rules, func(rule TokenAutoDisableRule) bool {
+		return rule.appliesTo(channelId, resp.StatusCode)
+	}) {
 		return false
 	}
-	resp.Body = &tokenProtectionResponseBody{ReadCloser: resp.Body, ctx: ctx, channelId: channelId, status: resp.StatusCode,
-		stream: strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") && resp.StatusCode >= 200 && resp.StatusCode < 300}
+	if body.stream && common.RedisEnabled && common.RedisMonitorWriteClient() != nil {
+		body.output = request.reserveStream()
+	}
+	resp.Body = body
 	return true
 }
 
@@ -50,6 +47,8 @@ type tokenProtectionResponseBody struct {
 	channelId, status int
 	stream, overflow  bool
 	buffer            []byte
+	output            *tokenProtectionStream
+	expected          int64
 }
 
 func (body *tokenProtectionResponseBody) Read(p []byte) (int, error) {
@@ -71,25 +70,34 @@ func (body *tokenProtectionResponseBody) Read(p []byte) (int, error) {
 			if !body.overflow {
 				line := bytes.TrimSpace(body.buffer)
 				if bytes.HasPrefix(line, []byte("data:")) {
-					ObserveTokenAutoDisableJSON(body.ctx, body.channelId, body.status, bytes.TrimSpace(line[5:]))
+					data := bytes.TrimSpace(line[5:])
+					if message := tokenAutoDisableJSONMessage(data); message != "" {
+						observeTokenAutoDisableError(body.ctx, body.channelId, body.status, message, TokenProtectionOutput{Raw: data, Stream: body.output})
+						if body.ctx.Err() != nil {
+							return n, err
+						}
+					} else {
+						body.output.appendEvent(data)
+					}
 				}
+			} else if body.output != nil {
+				body.output.Truncated = true
 			}
 			body.buffer = body.buffer[:0]
 			body.overflow = false
 		}
 		return n, err
 	}
-	remaining := tokenAutoDisableBodyLimit - len(body.buffer)
-	if remaining > n {
-		remaining = n
-	}
+	remaining := min(n, tokenAutoDisableBodyLimit-len(body.buffer))
+	body.overflow = body.overflow || remaining < n
 	body.buffer = append(body.buffer, p[:remaining]...)
 	if body.status < 200 || body.status >= 300 {
 		message := tokenAutoDisableJSONMessage(body.buffer)
+		incomplete := body.overflow || body.expected > int64(len(body.buffer)) || (message == "" && body.expected <= 0 && err != io.EOF)
 		if message == "" {
 			message = string(body.buffer)
 		}
-		ObserveTokenAutoDisableError(body.ctx, body.channelId, body.status, message)
+		observeTokenAutoDisableError(body.ctx, body.channelId, body.status, message, TokenProtectionOutput{Raw: body.buffer, Incomplete: incomplete})
 	} else if err == io.EOF {
 		ObserveTokenAutoDisableJSON(body.ctx, body.channelId, body.status, body.buffer)
 	}
@@ -97,8 +105,27 @@ func (body *tokenProtectionResponseBody) Read(p []byte) (int, error) {
 }
 
 func ObserveTokenAutoDisableJSON(ctx context.Context, channelId, status int, data []byte) {
+	var output *tokenProtectionStream
+	if status == http.StatusSwitchingProtocols {
+		if request, ok := ctx.Value(tokenProtectionContextKey{}).(*tokenProtectionRequest); ok && request.socket != nil {
+			if !request.socket.started {
+				request.socket.started = true
+				m := request.manager
+				m.mu.Lock()
+				if m.settings.Enabled && slices.ContainsFunc(m.settings.Rules, func(rule TokenAutoDisableRule) bool {
+					return rule.appliesTo(channelId, status)
+				}) {
+					request.socket.output = request.reserveStream()
+				}
+				m.mu.Unlock()
+			}
+			output = request.socket.output
+		}
+	}
 	if message := tokenAutoDisableJSONMessage(data); message != "" {
-		ObserveTokenAutoDisableError(ctx, channelId, status, message)
+		observeTokenAutoDisableError(ctx, channelId, status, message, TokenProtectionOutput{Raw: data, Stream: output})
+	} else if ctx.Err() == nil {
+		output.appendEvent(data)
 	}
 }
 

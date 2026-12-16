@@ -57,7 +57,8 @@ func TestTokenProtectionTerminatesLiveHTTPAndSSE(t *testing.T) {
 	}
 }
 
-func testTokenProtectionLiveHTTP(t *testing.T, http2 bool) {
+func setupTokenProtectionHTTP(t *testing.T) *model.Token {
+	t.Helper()
 	t.Setenv("TOKEN_AUTO_DISABLE_JOURNAL_DIR", t.TempDir())
 	db, err := gorm.Open(sqlite.Open(t.TempDir()+"/protection.db"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	require.NoError(t, err)
@@ -81,7 +82,12 @@ func testTokenProtectionLiveHTTP(t *testing.T, http2 bool) {
 		require.NoError(t, err)
 		require.NoError(t, sqlDB.Close())
 	})
-	_, err = service.SaveTokenAutoDisableSettings(t.Context(), service.TokenAutoDisableSettings{Enabled: true, Rules: []service.TokenAutoDisableRule{{Id: "test", Name: "测试", Enabled: true, StatusCodes: []int{403}, Keywords: []string{"policy"}, ResponseStatus: 451, ResponseMessage: "此 Key 已禁用"}}})
+	return token
+}
+
+func testTokenProtectionLiveHTTP(t *testing.T, http2 bool) {
+	token := setupTokenProtectionHTTP(t)
+	_, err := service.SaveTokenAutoDisableSettings(t.Context(), service.TokenAutoDisableSettings{Enabled: true, Rules: []service.TokenAutoDisableRule{{Id: "test", Name: "测试", Enabled: true, StatusCodes: []int{403}, Keywords: []string{"policy"}, ResponseStatus: 451, ResponseMessage: "此 Key 已禁用"}}})
 	require.NoError(t, err)
 	upstreamStarted := make(chan struct{})
 	upstreamStopped := make(chan struct{})
@@ -251,4 +257,139 @@ func testTokenProtectionLiveHTTP(t *testing.T, http2 bool) {
 	require.NoError(t, err)
 	defer otherResp.Body.Close()
 	assert.Equal(t, 200, otherResp.StatusCode)
+}
+
+func TestTokenProtectionCapturesOnlyTriggerAndKeepsManualSessionSeparate(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		raw    bool
+	}{
+		{"rejection", 403, false},
+		{"partial error", 400, false},
+		{"terminal output", 422, false},
+		{"stream with manual capture", 200, true},
+		{"responses socket", 101, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			token := setupTokenProtectionHTTP(t)
+			settings, err := service.SaveTokenAutoDisableSettings(t.Context(), service.TokenAutoDisableSettings{
+				Enabled: true, CaptureRaw: tc.raw,
+				Rules: []service.TokenAutoDisableRule{{Id: "policy", Name: "测试", Enabled: true, StatusCodes: []int{tc.status}, Keywords: []string{"policy", "other"}, ResponseStatus: 451, ResponseMessage: "自定义禁用提示"}},
+			})
+			require.NoError(t, err)
+			assert.Equal(t, 7, settings.CaptureRetentionDays)
+			assert.Equal(t, 64, settings.CaptureMaxBodyKB)
+			// Production initializes Redis after loading the protection settings.
+			server := useContentCaptureRedis(t)
+			if tc.raw {
+				_, err = service.EnableContentCapture(t.Context(), 5, 64, false)
+				require.NoError(t, err)
+			}
+
+			sibling, done, denied := service.RegisterTokenProtection(t.Context(), token, "same-id")
+			require.Nil(t, denied)
+			defer done()
+			engine := gin.New()
+			engine.Use(BodyStorageCleanup(), ChannelMonitorContentCapture())
+			engine.POST("/v1/responses", RouteTag("relay"), func(c *gin.Context) {
+				c.Set(common.RequestIdKey, "same-id")
+				c.Set("original_model", "test-model")
+				finish, blocked := protectTokenRequest(c, token)
+				require.False(t, blocked)
+				defer finish()
+				ctx := c.Request.Context()
+				errData := `{"type":"error","error":{"message":"POLICY violation","api_key":"upstream-secret"}}`
+				partial := `{"type":"response.output_text.delta","delta":"部分回复"}`
+				if tc.status == 101 {
+					service.SetTokenProtectionSocketInput(ctx, []byte(`{"input":"本轮问题"}`))
+					service.ObserveTokenAutoDisableJSON(ctx, 9, tc.status, []byte(partial))
+					service.ObserveTokenAutoDisableJSON(ctx, 9, tc.status, []byte(errData))
+					return
+				}
+				original, err := common.GetBodyStorage(c)
+				require.NoError(t, err)
+				require.NoError(t, original.Close())
+				modified, err := common.CreateBodyStorage([]byte(`{"input":"rewritten"}`))
+				require.NoError(t, err)
+				c.Set(common.KeyBodyStorage, modified)
+				raw, media := errData, "application/json"
+				if tc.status == 422 {
+					raw = `{"type":"response.failed","response":{"status":"failed","error":{"message":"POLICY violation"},"output":[{"type":"message","content":[{"type":"output_text","text":"部分回复"}]}]}}`
+				}
+				if tc.status == 200 {
+					raw = "data: " + partial + "\n\ndata: " + errData + "\n\n"
+					media = "text/event-stream"
+				}
+				resp := &http.Response{Header: http.Header{"Content-Type": {media}}, StatusCode: tc.status, ContentLength: int64(len(raw)), Body: io.NopCloser(strings.NewReader(raw))}
+				require.True(t, service.ProtectTokenUpstreamResponse(ctx, 9, resp))
+				if tc.status == 400 {
+					_, err = resp.Body.Read(make([]byte, strings.Index(raw, " violation")))
+					require.NoError(t, err)
+					return
+				}
+				_, err = io.ReadAll(resp.Body)
+				require.NoError(t, err)
+			})
+			req := httptest.NewRequest(http.MethodPost, "/v1/responses?key=private-query", strings.NewReader(`{"input":"本轮问题","metadata":{"api_key":"private-key","debug":"test-protection-http"}}`))
+			req.Header.Set("Authorization", "Bearer ignored-header")
+			req.Header.Set("Content-Type", "application/json")
+			response := httptest.NewRecorder()
+			engine.ServeHTTP(response, req)
+			require.Equal(t, 451, response.Code)
+			cause := service.TokenAutoDisableFromContext(sibling)
+			require.NotNil(t, cause)
+			assert.Nil(t, service.TakeTokenProtectionTrigger(sibling))
+			record := cause.Record
+			var capture *service.TokenProtectionCapture
+			require.EventuallyWithT(t, func(collect *assert.CollectT) {
+				capture, err = service.GetTokenProtectionCapture(t.Context(), record.Id)
+				require.NoError(collect, err)
+				require.NotNil(collect, capture)
+				if tc.raw {
+					manual, err := service.GetContentCaptureRecord(t.Context(), "same-id")
+					require.NoError(collect, err)
+					require.NotNil(collect, manual)
+					assert.Equal(collect, "本轮问题", manual.RequestText)
+				}
+			}, 3*time.Second, 10*time.Millisecond)
+			assert.Equal(t, "本轮问题", capture.RequestText)
+			assert.Equal(t, "test-model", capture.Model)
+			if tc.status == 400 {
+				assert.True(t, capture.UpstreamErrorTruncated)
+				assert.Contains(t, capture.UpstreamError, "POLICY")
+			} else {
+				assert.Equal(t, "POLICY violation", capture.UpstreamError)
+				assert.False(t, capture.UpstreamErrorTruncated)
+			}
+			assert.Equal(t, []string{"policy"}, capture.MatchedKeywords)
+			assert.Equal(t, record.CreatedAt+7*86400, capture.ExpiresAt)
+			if tc.status == 403 || tc.status == 400 {
+				assert.Empty(t, capture.ResponseText)
+			} else {
+				assert.Equal(t, "部分回复", capture.ResponseText)
+			}
+			if tc.raw {
+				assert.Contains(t, capture.RequestBody, "本轮问题")
+				assert.Contains(t, capture.ResponseBody, "POLICY violation")
+			} else {
+				assert.Empty(t, capture.RequestBody)
+				assert.Empty(t, capture.ResponseBody)
+			}
+			saved, err := common.Marshal(capture)
+			require.NoError(t, err)
+			for _, forbidden := range []string{"private-key", "private-query", "ignored-header", "upstream-secret", token.Key, "自定义禁用提示"} {
+				assert.NotContains(t, string(saved), forbidden)
+			}
+			require.NoError(t, service.DisableContentCapture(t.Context()))
+			server.FastForward(6 * 24 * time.Hour)
+			capture, err = service.GetTokenProtectionCapture(t.Context(), record.Id)
+			require.NoError(t, err)
+			require.NotNil(t, capture)
+			server.FastForward(24 * time.Hour)
+			capture, err = service.GetTokenProtectionCapture(t.Context(), record.Id)
+			require.NoError(t, err)
+			assert.Nil(t, capture)
+		})
+	}
 }

@@ -46,6 +46,8 @@ func registerChannelMonitorRoutes(apiRouter *gin.RouterGroup) {
 		monitorRoute.GET("/token_protection/settings", controller.GetTokenProtectionSettings)
 		monitorRoute.PUT("/token_protection/settings", controller.SaveTokenProtectionSettings)
 		monitorRoute.GET("/token_protection/records", controller.ListTokenProtectionRecords)
+		monitorRoute.GET("/token_protection/records/:id/capture", controller.GetTokenProtectionCapture)
+		monitorRoute.PUT("/token_protection/records/:id/review", controller.ReviewTokenProtection)
 		monitorRoute.POST("/token_protection/records/:id/release", controller.ReleaseTokenProtection)
 		monitorRoute.GET("/variable_groups", controller.ListChannelMonitorVariableGroups)
 		monitorRoute.PUT("/variable_groups", controller.SaveChannelMonitorVariableGroup)

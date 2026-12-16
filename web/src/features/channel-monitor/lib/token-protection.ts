@@ -19,8 +19,10 @@ For commercial licensing, please contact support@quantumnous.com
 import { z } from 'zod'
 
 import { api } from '@/lib/api'
+import { requireServerSuccess } from '@/lib/server-error-message'
 
 import type { ChannelMonitorApiResponse } from '../types'
+import type { ContentCaptureRecord } from './content-capture'
 
 export type TokenProtectionRule = {
   id: string
@@ -38,7 +40,35 @@ export type TokenProtectionRule = {
 export type TokenProtectionSettings = {
   enabled: boolean
   revision: number
+  capture_retention_days?: number
+  capture_max_body_kb?: number
+  capture_raw?: boolean
+  readonly redis_available?: boolean
   rules: TokenProtectionRule[]
+}
+
+export const tokenReviewSchema = z.object({
+  review_status: z.enum(['pending', 'false_positive', 'confirmed']),
+  review_note: z
+    .string()
+    .trim()
+    .refine((value) => !value.includes('\0'), '审核备注不能包含空字符')
+    .refine((value) => [...value].length <= 500, '审核备注最多 500 个字符'),
+})
+
+export type TokenReview = z.infer<typeof tokenReviewSchema>
+
+export const tokenReviewLabels: Record<TokenReview['review_status'], string> = {
+  pending: '待审核',
+  false_positive: '上游误报',
+  confirmed: '确认异常',
+}
+
+type TokenProtectionCapture = ContentCaptureRecord & {
+  upstream_error: string
+  upstream_error_truncated: boolean
+  matched_keywords: string[]
+  expires_at: number
 }
 
 export type TokenProtectionRecord = {
@@ -57,6 +87,11 @@ export type TokenProtectionRecord = {
   created_at: number
   released_at: number
   released_by: number
+  review_status: TokenReview['review_status'] | ''
+  review_note: string
+  review_revision: number
+  reviewed_at: number
+  reviewed_by: number
   persistence_error?: string
 }
 
@@ -113,6 +148,31 @@ export async function getTokenProtectionRecords(page: number) {
   )
 }
 
+export async function getTokenProtectionCapture(
+  id: string,
+  signal: AbortSignal
+) {
+  const response = await api.get<
+    ChannelMonitorApiResponse<TokenProtectionCapture | null>
+  >(`${endpoint}/records/${encodeURIComponent(id)}/capture`, {
+    ...requestConfig,
+    signal,
+  })
+  return requireServerSuccess(response.data).data
+}
+
+export async function saveTokenReview(
+  record: TokenProtectionRecord,
+  values: TokenReview
+) {
+  const response = await api.put<ChannelMonitorApiResponse<null>>(
+    `${endpoint}/records/${encodeURIComponent(record.id)}/review`,
+    { ...values, review_revision: record.review_revision || 0 },
+    requestConfig
+  )
+  return requireServerSuccess(response.data).data
+}
+
 export async function releaseTokenProtection(id: string) {
   return result(
     (
@@ -140,6 +200,17 @@ const keywords = (value: string) =>
 
 export const tokenProtectionFormSchema = z.object({
   enabled: z.boolean(),
+  capture_retention_days: z
+    .number()
+    .int('请输入整数')
+    .min(1, '至少保留 1 天')
+    .max(30, '最多保留 30 天'),
+  capture_max_body_kb: z
+    .number()
+    .int('请输入整数')
+    .min(1, '每项至少 1 KB')
+    .max(256, '每项最多 256 KB'),
+  capture_raw: z.boolean(),
   rules: z
     .array(
       z.object({
@@ -205,6 +276,9 @@ export function tokenProtectionFormValues(
 ): TokenProtectionForm {
   return {
     enabled: settings.enabled,
+    capture_retention_days: settings.capture_retention_days || 7,
+    capture_max_body_kb: settings.capture_max_body_kb || 64,
+    capture_raw: settings.capture_raw === true,
     rules: settings.rules.map((rule) => ({
       ...rule,
       ruleId: rule.id,
@@ -221,6 +295,9 @@ export function tokenProtectionPayload(
 ): TokenProtectionSettings {
   return {
     enabled: values.enabled,
+    capture_retention_days: values.capture_retention_days,
+    capture_max_body_kb: values.capture_max_body_kb,
+    capture_raw: values.capture_raw,
     revision,
     rules: values.rules.map((rule) => ({
       id: rule.ruleId,

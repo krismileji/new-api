@@ -17,6 +17,7 @@ import { cn } from '@/lib/utils'
 import {
   contentCaptureQueryKey,
   getContentCaptureRecord,
+  type ContentCaptureRecord,
 } from '../lib/content-capture'
 
 function prettyBody(body: string): string {
@@ -27,13 +28,14 @@ function prettyBody(body: string): string {
   }
 }
 
-function CapturedBody(props: {
+export function CapturedBody(props: {
   label: string
   body: string
-  size: number
+  size?: number
   truncated?: boolean
   raw?: boolean
   tone?: 'request' | 'response'
+  emptyText?: string
 }) {
   const text = props.raw ? prettyBody(props.body) : props.body
   return (
@@ -53,10 +55,11 @@ function CapturedBody(props: {
           )}{' '}
           {props.label}
           <span className='text-muted-foreground ml-2 text-xs font-normal'>
-            {props.size >= 0
-              ? `原始报文 ${formatNumber(props.size)} 字节`
-              : '原始报文大小未知'}
-            {props.truncated && '，内容不完整'}
+            {props.size !== undefined &&
+              (props.size >= 0
+                ? `原始报文 ${formatNumber(props.size)} 字节`
+                : '原始报文大小未知')}
+            {props.truncated && ' 内容不完整'}
           </span>
         </h3>
         {props.body && (
@@ -71,9 +74,78 @@ function CapturedBody(props: {
         )}
       </div>
       <pre className='bg-muted max-h-96 overflow-auto rounded-md p-3 text-xs break-words whitespace-pre-wrap'>
-        {text || '（空）'}
+        {text || props.emptyText || '（空）'}
       </pre>
     </section>
+  )
+}
+
+export function CapturedDialogue(props: {
+  record: ContentCaptureRecord
+  emptyInput?: string
+  emptyOutput?: string
+  hideResponseSize?: boolean
+}) {
+  const data = props.record
+  return (
+    <section aria-label='本轮对话内容' className='flex flex-col gap-3'>
+      <div>
+        <h3 className='font-medium'>本轮对话</h3>
+        <p className='text-muted-foreground text-xs'>
+          已提取的用户输入与模型回复，截断时内容可能不完整。
+        </p>
+      </div>
+      <div className='grid gap-3 md:grid-cols-2'>
+        <CapturedBody
+          tone='request'
+          label='输入'
+          body={data.request_text ?? ''}
+          size={data.request_size}
+          truncated={data.request_text_truncated}
+          emptyText={props.emptyInput}
+        />
+        <CapturedBody
+          tone='response'
+          label='模型回复'
+          body={data.response_text ?? ''}
+          size={props.hideResponseSize ? undefined : data.response_size}
+          truncated={data.response_text_truncated}
+          emptyText={props.emptyOutput}
+        />
+      </div>
+    </section>
+  )
+}
+
+export function CapturedRawBodies(props: {
+  record: ContentCaptureRecord
+  responseLabel?: string
+  defaultOpen?: boolean
+}) {
+  const data = props.record
+  if (!data.request_body && !data.response_body) return null
+  return (
+    <Collapsible defaultOpen={props.defaultOpen}>
+      <CollapsibleTrigger render={<Button variant='outline' size='sm' />}>
+        原始报文
+      </CollapsibleTrigger>
+      <CollapsibleContent className='flex flex-col gap-4 pt-3'>
+        <CapturedBody
+          raw
+          label='原始请求'
+          body={data.request_body}
+          size={data.request_size}
+          truncated={data.request_truncated}
+        />
+        <CapturedBody
+          raw
+          label={props.responseLabel ?? '原始响应'}
+          body={data.response_body}
+          size={data.response_size}
+          truncated={data.response_truncated}
+        />
+      </CollapsibleContent>
+    </Collapsible>
   )
 }
 
@@ -132,57 +204,11 @@ export function ContentCaptureRecordDialog(props: {
               </div>
             ))}
           </dl>
-          {data.content_extracted && (
-            <section aria-label='本轮对话内容' className='space-y-3'>
-              <div>
-                <h3 className='font-medium'>本轮对话</h3>
-                <p className='text-muted-foreground text-xs'>
-                  已提取的用户输入与模型回复；截断时内容可能不完整。
-                </p>
-              </div>
-              <div className='grid gap-3 md:grid-cols-2'>
-                <CapturedBody
-                  tone='request'
-                  label='输入'
-                  body={data.request_text ?? ''}
-                  size={data.request_size}
-                  truncated={data.request_text_truncated}
-                />
-                <CapturedBody
-                  tone='response'
-                  label='模型回复'
-                  body={data.response_text ?? ''}
-                  size={data.response_size}
-                  truncated={data.response_text_truncated}
-                />
-              </div>
-            </section>
-          )}
-          {(data.request_body || data.response_body) && (
-            <Collapsible defaultOpen={!data.content_extracted}>
-              <CollapsibleTrigger
-                render={<Button variant='outline' size='sm' />}
-              >
-                原始报文
-              </CollapsibleTrigger>
-              <CollapsibleContent className='space-y-4 pt-3'>
-                <CapturedBody
-                  raw
-                  label='原始请求'
-                  body={data.request_body}
-                  size={data.request_size}
-                  truncated={data.request_truncated}
-                />
-                <CapturedBody
-                  raw
-                  label='原始响应'
-                  body={data.response_body}
-                  size={data.response_size}
-                  truncated={data.response_truncated}
-                />
-              </CollapsibleContent>
-            </Collapsible>
-          )}
+          {data.content_extracted && <CapturedDialogue record={data} />}
+          <CapturedRawBodies
+            record={data}
+            defaultOpen={!data.content_extracted}
+          />
         </>
       )}
     </Dialog>

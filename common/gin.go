@@ -33,6 +33,15 @@ func ObserveInitialBodyStorage(c *gin.Context, observe func(BodyStorage)) {
 		observe(body)
 		return
 	}
+	// Manual content capture and incident capture can observe the same request.
+	previous, _ := c.Get(keyInitialBodyStorageObserver)
+	if first, ok := previous.(func(BodyStorage)); ok && first != nil {
+		c.Set(keyInitialBodyStorageObserver, func(storage BodyStorage) {
+			first(storage)
+			observe(storage)
+		})
+		return
+	}
 	c.Set(keyInitialBodyStorageObserver, observe)
 }
 
