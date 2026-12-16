@@ -293,16 +293,14 @@ func GetChannelSmartScheduleMonitorRuntimeSnapshot(ctx context.Context, routes [
 	policy := currentChannelSmartScheduleTrafficPolicy()
 	channelSyncLock.RLock()
 	defer channelSyncLock.RUnlock()
-	rows := append([]ChannelSmartScheduleRoute(nil), routes...)
+	var rows []ChannelSmartScheduleRoute
 	status := channelSmartScheduleRouteSnapshotStatusLocked()
 	if channelSmartScheduleUseSharedReadModel() && channelSmartScheduleMonitorReadCache != nil && channelSmartScheduleMonitorReadCache.Revision == status.Revision {
-		var err error
-		rows, err = cloneChannelSmartScheduleMonitorRoutes(channelSmartScheduleMonitorReadCache.Routes)
-		if err != nil {
-			return nil, nil, status, err
-		}
+		rows = cloneChannelSmartScheduleMonitorRoutes(channelSmartScheduleMonitorReadCache.Routes, "", "")
 		economics := cloneChannelSmartScheduleMonitorEconomics(channelSmartScheduleMonitorReadCache.Economics)
 		status.MonitorEconomics = &economics
+	} else {
+		rows = append([]ChannelSmartScheduleRoute(nil), routes...)
 	}
 	views := make(map[ChannelSmartScheduleRouteKey]ChannelSmartScheduleRouteRuntimeView, len(rows))
 	seen := make(map[ChannelSmartScheduleRouteKey]bool, len(rows))

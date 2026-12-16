@@ -31,10 +31,12 @@ func loadChannelCacheSnapshot() (snapshot channelCacheSnapshot, err error) {
 	return snapshot, err
 }
 
-func loadChannelCacheSnapshotFromDB(db *gorm.DB) (snapshot channelCacheSnapshot, err error) {
-	if err := db.
-		Order("id ASC").
-		Find(&snapshot.channels).Error; err != nil {
+func loadChannelCacheSnapshotFromDB(db *gorm.DB, channelColumns ...string) (snapshot channelCacheSnapshot, err error) {
+	channels := db.Order("id ASC")
+	if len(channelColumns) > 0 {
+		channels = channels.Select(channelColumns)
+	}
+	if err := channels.Find(&snapshot.channels).Error; err != nil {
 		return snapshot, err
 	}
 	if db.Migrator().HasTable(&ChannelSmartScheduleRouteState{}) {
@@ -74,7 +76,9 @@ func loadChannelSmartScheduleRouteSnapshotSource(ctx context.Context) (
 ) {
 	err = DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var loadErr error
-		snapshot, loadErr = loadChannelCacheSnapshotFromDB(tx)
+		// A scheduling refresh only needs identity, availability and routing
+		// defaults. Leave credentials and provider configuration in the full cache.
+		snapshot, loadErr = loadChannelCacheSnapshotFromDB(tx, "id", "name", "status", "priority", "weight")
 		if loadErr != nil {
 			return loadErr
 		}

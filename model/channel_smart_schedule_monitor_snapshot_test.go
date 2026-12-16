@@ -91,6 +91,43 @@ func TestChannelSmartScheduleMonitorUsesPublishedEconomicsAndRoutesWithoutSQL(t 
 	assert.Zero(t, queries)
 }
 
+func TestChannelSmartScheduleMonitorPoolReadsAreDetached(t *testing.T) {
+	db, _, _ := setupChannelSmartScheduleRedisSnapshotTest(t)
+	seedChannelSmartScheduleRedisSnapshotTest(t, db)
+	previous := common.RedisEnabled
+	common.RedisEnabled = true
+	t.Cleanup(func() { common.RedisEnabled = previous })
+	require.NoError(t, publishChannelSmartScheduleRouteSnapshot(t.Context()))
+
+	score := 0.75
+	channelSyncLock.Lock()
+	row := &channelSmartScheduleMonitorReadCache.Routes[0]
+	row.LogicalMemberIds = []int{9701, 9702}
+	row.CostRatio, row.GroupRatio, row.GrossMargin = &score, &score, &score
+	row.State.RollingStabilityScore, row.State.LastScheduleScore = &score, &score
+	row.SharedSamples.AverageTPS, row.SharedSamples.AverageFirstTokenMs = &score, &score
+	row.SharedSamples.AverageFailureDurationMs = &score
+	channelSyncLock.Unlock()
+
+	rows, err := GetChannelSmartScheduleRoutePool("vip", "model-a")
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, *row, rows[0])
+	result := rows[0]
+	for _, field := range []*float64{result.CostRatio, result.GroupRatio, result.GrossMargin,
+		result.State.RollingStabilityScore, result.State.LastScheduleScore, result.SharedSamples.AverageTPS,
+		result.SharedSamples.AverageFirstTokenMs, result.SharedSamples.AverageFailureDurationMs} {
+		require.NotNil(t, field)
+		*field = 0
+	}
+	result.LogicalMemberIds[0] = 0
+	assert.Equal(t, 0.75, score)
+	assert.Equal(t, []int{9701, 9702}, row.LogicalMemberIds)
+	empty, err := GetChannelSmartScheduleRoutePool("other", "model-a")
+	require.NoError(t, err)
+	assert.Equal(t, []ChannelSmartScheduleRoute{}, empty)
+}
+
 func TestChannelSmartScheduleMonitorPublishedRoutesApplyWithGuards(t *testing.T) {
 	for _, engine := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(engine, func(t *testing.T) {
@@ -115,6 +152,8 @@ func runChannelSmartScheduleMonitorPublishedRouteGuards(t *testing.T, db *gorm.D
 	common.RedisEnabled = true
 	t.Cleanup(func() { common.RedisEnabled = originalRedisEnabled })
 	seedChannelSmartScheduleRedisSnapshotTest(t, db)
+	require.NoError(t, db.Model(&Channel{}).Where("id = ?", 9701).
+		Updates(map[string]any{"priority": 17, "weight": 43}).Error)
 	require.NoError(t, db.Model(&ChannelSmartScheduleRouteState{}).Where("channel_id = ?", 9701).
 		Updates(map[string]any{"revision": 7, "stability_state": "", "stability_since": 0}).Error)
 	require.NoError(t, db.Save(&Option{Key: ChannelSmartScheduleControlRevisionOption, Value: "control-v1"}).Error)
@@ -133,6 +172,10 @@ func runChannelSmartScheduleMonitorPublishedRouteGuards(t *testing.T, db *gorm.D
 		require.NoError(t, err)
 		require.Len(t, routes, 1)
 		route := routes[0]
+		assert.Equal(t, "快照渠道", route.ChannelName)
+		assert.Equal(t, common.ChannelStatusEnabled, route.ChannelStatus)
+		assert.EqualValues(t, 17, route.ChannelPriority)
+		assert.EqualValues(t, 43, route.ChannelWeight)
 		controlRevision, err := GetChannelSmartScheduleControlRevision()
 		require.NoError(t, err)
 		economics, err := GetChannelSmartScheduleEconomicSnapshotWithContext(ctx)

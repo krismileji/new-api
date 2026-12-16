@@ -417,6 +417,11 @@ type ChannelMonitorRedisSharedProjection struct {
 	limits ChannelMonitorRedisSharedProjectionLimits
 }
 
+type channelMonitorRedisProjectionBatch struct {
+	redis.Pipeliner
+	hashTTLs map[string]time.Duration
+}
+
 type channelMonitorRedisSharedQuerySelection struct {
 	patterns          []string
 	includeDailyCosts bool
@@ -634,7 +639,10 @@ func (projection *ChannelMonitorRedisSharedProjection) WriteChannelMonitorEvents
 				dailyWatermarks[key] = watermark
 			}
 			seenEventIDs := make(map[string]struct{}, len(events))
-			_, err = tx.TxPipelined(opCtx, func(pipe redis.Pipeliner) error {
+			_, err = tx.TxPipelined(opCtx, func(commands redis.Pipeliner) error {
+				// The watch list also includes replays and database-backed days.
+				// Only expire hashes actually written by this transaction.
+				pipe := &channelMonitorRedisProjectionBatch{Pipeliner: commands, hashTTLs: make(map[string]time.Duration)}
 				mutated := false
 				for index, event := range events {
 					if applied[index] != nil {
@@ -688,6 +696,9 @@ func (projection *ChannelMonitorRedisSharedProjection) WriteChannelMonitorEvents
 					pipe.Set(opCtx, eventKeys[index], strconv.FormatUint(event.EventSequence, 10), channelMonitorRedisSharedEventTTL)
 				}
 				if mutated {
+					for key, ttl := range pipe.hashTTLs {
+						pipe.ExpireNX(opCtx, key, ttl)
+					}
 					pipe.Incr(opCtx, ChannelMonitorRedisSharedRevisionKey)
 				}
 				return nil
@@ -1017,8 +1028,9 @@ func parseChannelMonitorRedisSharedCostState(values map[string]string) (channelM
 	return state, nil
 }
 
-func (projection *ChannelMonitorRedisSharedProjection) setCostState(ctx context.Context, pipe redis.Pipeliner, costID string, state channelMonitorRedisSharedCostState) {
-	pipe.HSet(ctx, ChannelMonitorRedisCostEventStateKey(costID), map[string]interface{}{
+func (projection *ChannelMonitorRedisSharedProjection) setCostState(ctx context.Context, pipe *channelMonitorRedisProjectionBatch, costID string, state channelMonitorRedisSharedCostState) {
+	key := ChannelMonitorRedisCostEventStateKey(costID)
+	pipe.HSet(ctx, key, map[string]any{
 		channelMonitorRedisSharedCostStatus: string(state.Status), channelMonitorRedisSharedCostSettled: state.SettledCost,
 		channelMonitorRedisSharedCostUnresolved: state.UnresolvedCost, channelMonitorRedisSharedCostDayStart: state.DayStart,
 		channelMonitorRedisSharedCostSource: state.Source, channelMonitorRedisSharedCostMinuteStart: state.MinuteStart,
@@ -1027,11 +1039,13 @@ func (projection *ChannelMonitorRedisSharedProjection) setCostState(ctx context.
 		channelMonitorRedisSharedCostAPIKeyName: state.APIKeyName, channelMonitorRedisSharedCostEventSequence: state.EventSequence,
 		channelMonitorRedisSharedCostCreatedAt: state.CreatedAt, channelMonitorRedisSharedCostEventID: state.EventID,
 	})
-	pipe.ExpireNX(ctx, ChannelMonitorRedisCostEventStateKey(costID), channelMonitorRedisSharedCostStateTTL)
+	pipe.hashTTLs[key] = channelMonitorRedisSharedCostStateTTL
 }
 
-func (projection *ChannelMonitorRedisSharedProjection) deleteCostState(ctx context.Context, pipe redis.Pipeliner, costID string) {
-	pipe.Del(ctx, ChannelMonitorRedisCostEventStateKey(costID))
+func (projection *ChannelMonitorRedisSharedProjection) deleteCostState(ctx context.Context, pipe *channelMonitorRedisProjectionBatch, costID string) {
+	key := ChannelMonitorRedisCostEventStateKey(costID)
+	pipe.Del(ctx, key)
+	delete(pipe.hashTTLs, key)
 }
 
 func channelMonitorRedisSharedCostEventIsNewer(previous channelMonitorRedisSharedCostState, current model.ChannelMonitorEvent) bool {
@@ -1157,10 +1171,10 @@ func (projection *ChannelMonitorRedisSharedProjection) appendDashboardEventDelta
 	minuteKey := ChannelMonitorRedisDashboardMinuteKey(event.OccurredAt - event.OccurredAt%60)
 	scopes := channelMonitorRedisSharedDashboardScopes(event.ChannelId, event.ModelName, event.GroupName, event.APIKeyId)
 	for _, scope := range scopes {
-		projection.appendAggregateDelta(ctx, pipe, minuteKey, scope, delta, channelMonitorRedisSharedDashboardMinuteTTL)
+		projection.appendAggregateDelta(ctx, pipe, minuteKey, scope, delta)
 		projection.setAPIKeyName(ctx, pipe, minuteKey, scope, event.APIKeyId, event.APIKeyName)
 	}
-	projection.appendAggregateDelta(ctx, pipe, minuteKey, channelMonitorRedisSharedScopePerformance, delta, channelMonitorRedisSharedDashboardMinuteTTL)
+	projection.appendAggregateDelta(ctx, pipe, minuteKey, channelMonitorRedisSharedScopePerformance, delta)
 	scopes = append(scopes, channelMonitorRedisSharedScopePerformance)
 	projection.appendLatestValues(ctx, pipe, minuteKey, scopes, event)
 	projection.appendFailure(ctx, pipe, minuteKey, event)
@@ -1237,12 +1251,11 @@ func (projection *ChannelMonitorRedisSharedProjection) appendFailure(
 		scope+":"+channelMonitorRedisSharedMetricFailureLastSeq,
 		scope+":"+channelMonitorRedisSharedMetricFailureSample,
 	)
-	pipe.ExpireNX(ctx, key, channelMonitorRedisSharedDashboardMinuteTTL)
 }
 
 func (projection *ChannelMonitorRedisSharedProjection) appendMetadata(
 	ctx context.Context,
-	pipe redis.Pipeliner,
+	pipe *channelMonitorRedisProjectionBatch,
 	event model.ChannelMonitorEvent,
 	processedAt int64,
 ) {
@@ -1256,12 +1269,12 @@ func (projection *ChannelMonitorRedisSharedProjection) appendMetadata(
 		scope+channelMonitorRedisSharedMetricProcessedAt,
 		scope+channelMonitorRedisSharedMetricEventWatermark,
 	)
-	pipe.ExpireNX(ctx, key, channelMonitorRedisSharedDashboardMinuteTTL)
+	pipe.hashTTLs[key] = channelMonitorRedisSharedDashboardMinuteTTL
 }
 
 func (projection *ChannelMonitorRedisSharedProjection) appendSuccessDayEventDelta(
 	ctx context.Context,
-	pipe redis.Pipeliner,
+	pipe *channelMonitorRedisProjectionBatch,
 	event model.ChannelMonitorEvent,
 ) {
 	delta, ok := channelMonitorRedisSharedEventDeltaFromEvent(event)
@@ -1270,10 +1283,11 @@ func (projection *ChannelMonitorRedisSharedProjection) appendSuccessDayEventDelt
 	}
 	key := ChannelMonitorRedisSuccessDayKey(model.ChannelDailyCostDayStart(event.OccurredAt))
 	for _, scope := range channelMonitorRedisSuccessDayScopes(event) {
-		projection.appendAggregateDelta(ctx, pipe, key, scope, delta, channelMonitorRedisSharedSuccessDayTTL)
+		projection.appendAggregateDelta(ctx, pipe, key, scope, delta)
 		projection.setAPIKeyName(ctx, pipe, key, scope, event.APIKeyId, event.APIKeyName)
 	}
 	projection.appendMetadataToKey(ctx, pipe, key, event)
+	pipe.hashTTLs[key] = channelMonitorRedisSharedSuccessDayTTL
 	pipe.HSetNX(ctx, key, channelMonitorDailyVersionField, "1")
 	pipe.HIncrBy(ctx, key, "meta:revision", 1)
 	pipe.SAdd(ctx, channelMonitorDailyDirtyDaysKey, strconv.FormatInt(model.ChannelDailyCostDayStart(event.OccurredAt), 10))
@@ -1294,7 +1308,6 @@ func (projection *ChannelMonitorRedisSharedProjection) appendMetadataToKey(
 		channelMonitorRedisSharedScopeMetadata+":"+channelMonitorRedisSharedMetricProcessedAt,
 		channelMonitorRedisSharedScopeMetadata+":"+channelMonitorRedisSharedMetricEventWatermark,
 	)
-	pipe.ExpireNX(ctx, key, channelMonitorRedisSharedSuccessDayTTL)
 }
 
 func channelMonitorRedisSuccessDayScopes(event model.ChannelMonitorEvent) []string {
@@ -1424,7 +1437,7 @@ func channelMonitorRedisSharedEventDeltaFromEvent(event model.ChannelMonitorEven
 	return delta, true
 }
 
-func (projection *ChannelMonitorRedisSharedProjection) appendCostDelta(ctx context.Context, pipe redis.Pipeliner, state channelMonitorRedisSharedCostState, sign int64, includeDashboard bool, includeDaily bool) {
+func (projection *ChannelMonitorRedisSharedProjection) appendCostDelta(ctx context.Context, pipe *channelMonitorRedisProjectionBatch, state channelMonitorRedisSharedCostState, sign int64, includeDashboard bool, includeDaily bool) {
 	delta := channelMonitorRedisSharedEventDelta{Integers: make(map[string]int64)}
 	if state.Status == model.ChannelMonitorEventCostSettled {
 		delta.Integers[channelMonitorRedisSharedMetricSettledCost] = sign * state.SettledCost
@@ -1448,16 +1461,18 @@ func (projection *ChannelMonitorRedisSharedProjection) appendCostDelta(ctx conte
 	if includeDaily {
 		dayKey := ChannelMonitorRedisCostDayKey(state.DayStart)
 		for _, scope := range channelMonitorRedisSharedScopes(state.ChannelID, state.Model, state.Group, state.APIKeyID) {
-			projection.appendAggregateDelta(ctx, pipe, dayKey, scope, delta, channelMonitorRedisSharedCostDayTTL)
+			projection.appendAggregateDelta(ctx, pipe, dayKey, scope, delta)
 			projection.setAPIKeyName(ctx, pipe, dayKey, scope, state.APIKeyID, state.APIKeyName)
 		}
+		pipe.hashTTLs[dayKey] = channelMonitorRedisSharedCostDayTTL
 	}
 	if includeDashboard {
 		minuteKey := ChannelMonitorRedisDashboardMinuteKey(state.MinuteStart)
 		for _, scope := range channelMonitorRedisSharedDashboardScopes(state.ChannelID, state.Model, state.Group, state.APIKeyID) {
-			projection.appendAggregateDelta(ctx, pipe, minuteKey, scope, delta, channelMonitorRedisSharedDashboardMinuteTTL)
+			projection.appendAggregateDelta(ctx, pipe, minuteKey, scope, delta)
 			projection.setAPIKeyName(ctx, pipe, minuteKey, scope, state.APIKeyID, state.APIKeyName)
 		}
+		pipe.hashTTLs[minuteKey] = channelMonitorRedisSharedDashboardMinuteTTL
 	}
 }
 
@@ -1515,14 +1530,13 @@ func (projection *ChannelMonitorRedisSharedProjection) setAPIKeyName(ctx context
 	pipe.HSetNX(ctx, key, scope+":"+channelMonitorRedisSharedMetricAPIKeyName, strings.TrimSpace(apiKeyName))
 }
 
-func (projection *ChannelMonitorRedisSharedProjection) appendAggregateDelta(ctx context.Context, pipe redis.Pipeliner, key, scope string, delta channelMonitorRedisSharedEventDelta, ttl time.Duration) {
+func (projection *ChannelMonitorRedisSharedProjection) appendAggregateDelta(ctx context.Context, pipe redis.Pipeliner, key, scope string, delta channelMonitorRedisSharedEventDelta) {
 	for metric, value := range delta.Integers {
 		pipe.HIncrBy(ctx, key, scope+":"+metric, value)
 	}
 	for metric, value := range delta.Floats {
 		pipe.HIncrByFloat(ctx, key, scope+":"+metric, value)
 	}
-	pipe.ExpireNX(ctx, key, ttl)
 }
 
 func channelMonitorRedisSharedScopes(channelID int, modelName, groupName string, apiKeyID int) []string {

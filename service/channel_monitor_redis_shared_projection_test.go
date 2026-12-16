@@ -322,6 +322,40 @@ func TestChannelMonitorRedisSharedProjectionSeparatesDaysAndExpiresCompactKeys(t
 	assert.Zero(t, client.Exists(context.Background(), stateKey).Val())
 }
 
+func TestChannelMonitorRedisSharedProjectionLateCorrectionExpiresHistoricalMinute(t *testing.T) {
+	server, client := newChannelMonitorRedisSharedProjectionTestClient(t)
+	projection := NewChannelMonitorRedisSharedProjectionWithClient(client)
+	ctx := t.Context()
+	day := model.ChannelDailyCostDayStart(1_750_000_000)
+	first := newChannelMonitorRedisSharedProjectionTestEvent("pending", day+120)
+	first.CostStatus = model.ChannelMonitorEventCostUnresolved
+	first.UnresolvedCostNanoCNY = 800
+	first.OtherJson = `{"cost_event_id":"late"}`
+	require.NoError(t, projection.WriteChannelMonitorEvents(ctx, []model.ChannelMonitorEvent{first}))
+
+	// The cost state outlives its minute. A correction in a later batch can
+	// recreate the original minute even though all current traffic is newer.
+	server.FastForward(26 * time.Hour)
+	previous := ChannelMonitorRedisDashboardMinuteKey(first.OccurredAt)
+	require.Zero(t, client.Exists(ctx, previous).Val())
+	updated := first
+	updated.EventId = "settled"
+	updated.EventSequence++
+	updated.OccurredAt += 26 * 3600
+	updated.CreatedAt = updated.OccurredAt + 1
+	updated.RequestDispatched = false
+	updated.CostStatus = model.ChannelMonitorEventCostSettled
+	updated.UnresolvedCostNanoCNY = 0
+	updated.SettledCostNanoCNY = 650
+	require.NoError(t, projection.WriteChannelMonitorEvents(ctx, []model.ChannelMonitorEvent{first, updated}))
+
+	assert.Equal(t, 25*time.Hour, client.TTL(ctx, previous).Val())
+	assert.Equal(t, 25*time.Hour, client.TTL(ctx, ChannelMonitorRedisDashboardMinuteKey(updated.OccurredAt)).Val())
+	assert.Equal(t, 22*time.Hour, client.TTL(ctx, ChannelMonitorRedisCostDayKey(day)).Val())
+	assert.Equal(t, 22*time.Hour, client.TTL(ctx, ChannelMonitorRedisSuccessDayKey(day)).Val())
+	assert.Equal(t, 22*time.Hour, client.TTL(ctx, ChannelMonitorRedisCostEventStateKey("business:late")).Val())
+}
+
 func TestChannelMonitorRedisSharedProjectionRejectsInvalidBatchBeforeWriting(t *testing.T) {
 	_, client := newChannelMonitorRedisSharedProjectionTestClient(t)
 	projection := NewChannelMonitorRedisSharedProjectionWithClient(client)

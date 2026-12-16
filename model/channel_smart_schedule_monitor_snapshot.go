@@ -2,6 +2,7 @@ package model
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -155,34 +156,50 @@ func channelSmartScheduleSharedRoutes(group, modelName string) ([]ChannelSmartSc
 	channelSyncLock.RLock()
 	cached := channelSmartScheduleMonitorReadCache
 	metadata := channelSmartScheduleLocalSnapshotMetadataCache
+	channelSyncLock.RUnlock()
 	if cached == nil || metadata == nil || cached.Revision != metadata.Revision ||
 		time.Since(time.UnixMilli(metadata.GeneratedAt)) > channelSmartScheduleRouteSnapshotMaxAgeDuration() {
-		channelSyncLock.RUnlock()
 		return nil, ErrChannelSmartScheduleRouteSnapshotUnavailable
 	}
-	rows := make([]ChannelSmartScheduleRoute, 0, len(cached.Routes))
-	for _, route := range cached.Routes {
-		if group != "" && route.Group != group || modelName != "" && route.Model != modelName {
-			continue
-		}
-		rows = append(rows, route)
-	}
-	channelSyncLock.RUnlock()
-	return cloneChannelSmartScheduleMonitorRoutes(rows)
+	return cloneChannelSmartScheduleMonitorRoutes(cached.Routes, group, modelName), nil
 }
 
-func cloneChannelSmartScheduleMonitorRoutes(rows []ChannelSmartScheduleRoute) ([]ChannelSmartScheduleRoute, error) {
-	// Callers annotate economics and score details. Give them detached state,
-	// including pointer fields, while keeping the published snapshot immutable.
-	payload, err := common.Marshal(channelSmartScheduleMonitorRoutes(rows))
-	if err != nil {
-		return nil, err
+// Published rows are immutable. Detach mutable fields for callers that annotate
+// routes without re-encoding scores and samples through the Redis wire format.
+func cloneChannelSmartScheduleMonitorRoutes(rows []ChannelSmartScheduleRoute, group, modelName string) []ChannelSmartScheduleRoute {
+	var result []ChannelSmartScheduleRoute
+	if group == "" && modelName == "" {
+		result = slices.Clone(rows)
+	} else {
+		result = make([]ChannelSmartScheduleRoute, 0)
+		for i := range rows {
+			if (group == "" || rows[i].Group == group) && (modelName == "" || rows[i].Model == modelName) {
+				result = append(result, rows[i])
+			}
+		}
 	}
-	var result channelSmartScheduleMonitorRoutes
-	if err := common.Unmarshal(payload, &result); err != nil {
-		return nil, err
+	// Back the detached numeric pointers with one allocation per result.
+	var values []float64
+	for i := range result {
+		row := &result[i]
+		row.LogicalMemberIds = slices.Clone(row.LogicalMemberIds)
+		fields := [...]**float64{
+			&row.CostRatio, &row.GroupRatio, &row.GrossMargin,
+			&row.State.LastScheduleScore, &row.State.RollingStabilityScore,
+			&row.SharedSamples.AverageFailureDurationMs, &row.SharedSamples.AverageFirstTokenMs, &row.SharedSamples.AverageTPS,
+		}
+		for _, field := range fields {
+			if *field == nil {
+				continue
+			}
+			if values == nil {
+				values = make([]float64, 0, len(fields)*len(result))
+			}
+			values = append(values, **field)
+			*field = &values[len(values)-1]
+		}
 	}
-	return result, nil
+	return result
 }
 
 func channelSmartScheduleSharedEconomics() (ChannelSmartScheduleEconomicSnapshot, error) {
