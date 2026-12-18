@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
 
@@ -78,6 +80,9 @@ func EmitChannelMonitorSuccessEvent(
 	event.IsFinalAttempt = true
 	event.RequestDispatched = true
 	event.SchedulingEligible = channelMonitorEventSchedulingEligible(ctx, source)
+	if relayInfo.StreamStatus != nil || relayInfo.IsStream {
+		classifySettledStream(ctx, relayInfo, &event)
+	}
 	event.PromptTokens = channelMonitorNonNegativeIntPointer(input.PromptTokens)
 	event.CompletionTokens = channelMonitorNonNegativeIntPointer(input.CompletionTokens)
 	event.CacheReadTokens = channelMonitorNonNegativeIntPointer(input.CacheReadTokens)
@@ -115,6 +120,46 @@ func EmitChannelMonitorSuccessEvent(
 	return status
 }
 
+// Settlement can include partial usage. Keep one event with that usage and
+// classify the stream before publishing it to the dashboard and scheduler.
+func classifySettledStream(ctx *gin.Context, info *relaycommon.RelayInfo, event *model.ChannelMonitorEvent) {
+	requestCtx := context.Background()
+	if ctx != nil && ctx.Request != nil {
+		requestCtx = ctx.Request.Context()
+	}
+	stream := info.StreamStatus.OutcomeSnapshot()
+	outcome := perfmetrics.ClassifyRelayOutcome(requestCtx, info, nil)
+	clientGone := stream.EndReason == relaycommon.StreamEndReasonClientGone && !errors.Is(info.StreamStatus.EndError, context.DeadlineExceeded)
+	cancelledDuringGeneration := requestCtx.Err() == context.Canceled && (info.StreamStatus == nil || outcome != perfmetrics.OutcomeSuccess)
+	if stream.Response == relaycommon.ResponseOutcomeCancelled || clientGone || cancelledDuringGeneration {
+		event.Outcome = model.ChannelMonitorEventOutcomeCanceled
+		event.SchedulingEligible = false
+		return
+	}
+	if outcome == perfmetrics.OutcomeSuccess {
+		return
+	}
+	if outcome == perfmetrics.OutcomeIgnored {
+		// Business rejections are not channel faults.
+		event.SchedulingEligible = false
+		if stream.Response != relaycommon.ResponseOutcomeFailed {
+			return
+		}
+	}
+	event.Outcome = model.ChannelMonitorEventOutcomeFailure
+	event.ErrorCode = channelMonitorBoundedString(stream.ErrorCode, model.ChannelMonitorEventMaxIdentityLength)
+	event.ErrorType = channelMonitorBoundedString(stream.ErrorType, model.ChannelMonitorEventMaxIdentityLength)
+	event.ErrorMessage = "上游流式响应未正常完成"
+	if stream.ErrorStatus > 0 {
+		event.StatusCode = &stream.ErrorStatus
+	}
+	if ShouldBypassErrorMessageHandling(event.ErrorCode, stream.ErrorStatus) ||
+		stream.ErrorStatus == http.StatusTooManyRequests && ChannelRateLimitBypassActive(requestCtx, event.ChannelId, event.ModelName) {
+		event.SchedulingEligible = false
+	}
+	event.RuntimeProtectionEligible = event.SchedulingEligible && event.Source == model.ChannelMonitorEventSourceBusiness
+}
+
 func EmitChannelMonitorFailureEvent(
 	ctx *gin.Context,
 	channelId int,
@@ -131,7 +176,7 @@ func EmitChannelMonitorFailureEvent(
 		return ChannelMonitorEventPublishStatusInvalid
 	}
 	outcome := model.ChannelMonitorEventOutcomeFailure
-	if relaytypes.IsClientGoneError(err) {
+	if relaytypes.IsClientGoneError(err) || ctx != nil && ctx.Request != nil && ctx.Request.Context().Err() == context.Canceled {
 		outcome = model.ChannelMonitorEventOutcomeCanceled
 	}
 	event := model.NewChannelMonitorEvent(
@@ -161,7 +206,7 @@ func EmitChannelMonitorFailureEvent(
 	event.FinalRetrySummary = finalRetrySummary
 	event.RequestDispatched = requestDispatched && !finalRetrySummary
 	statusCode := err.StatusCode
-	schedulingExcluded := ShouldExcludeErrorFromSmartScheduling(err) || statusCode == http.StatusTooManyRequests &&
+	schedulingExcluded := outcome == model.ChannelMonitorEventOutcomeCanceled || ShouldExcludeErrorFromSmartScheduling(err) || statusCode == http.StatusTooManyRequests &&
 		ChannelRateLimitBypassActive(channelMonitorPublishContext(ctx), channelId, event.ModelName)
 	event.SchedulingEligible = channelMonitorEventSchedulingEligible(ctx, event.Source) && !schedulingExcluded
 	event.ErrorType = channelMonitorBoundedString(

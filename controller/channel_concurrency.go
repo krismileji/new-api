@@ -141,6 +141,8 @@ func acquireRelayChannelConcurrency(
 	waitDeadline := time.Now().Add(waitDuration)
 	admissionCtx, admission := service.NewChannelAdmission(c.Request.Context(), waitDeadline)
 	defer admission.Close()
+	_, specificChannel := c.Get("specific_channel_id")
+	pinnedRetry := retryRouting.selectedCredential != nil
 	for {
 		if channel != nil {
 			if handled, localErr := tryChannelSmallInputResponse(c, info, channel.Id); handled || localErr != nil {
@@ -150,30 +152,46 @@ func acquireRelayChannelConcurrency(
 			if err != nil {
 				return nil, nil, types.NewError(err, types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
 			}
-			if acquired {
+			if acquired && (!pinnedRetry || !admission.Waiting) {
 				return channel, lease, nil
 			}
-
-			if !allowAlternative {
-				admission.Waiting = true
-				lastSaturatedError = channelConcurrencySaturatedError(channel.Id, status)
-				if !waitForChannelConcurrency(c.Request.Context(), waitDeadline) {
-					return nil, nil, lastSaturatedError
+			if acquired {
+				// Recheck once when capacity returns. A long wait can outlive
+				// the original channel or Key, even after successful selection.
+				group := relayRetryGroup(c, retryParam.TokenGroup)
+				fresh := retryRouting.eligibleSameChannel(retryParam, channel.Id, group, retryRouting.selectedCredential)
+				if fresh != nil {
+					if setupErr := retryRouting.setupContext(c, fresh, retryParam.ModelName); setupErr != nil {
+						lease.Release()
+						return nil, nil, setupErr
+					}
+					return fresh, lease, nil
 				}
-				continue
+				lease.Release()
+				retryRouting.exclude(channel.Id)
+			} else {
+				lastSaturatedError = channelConcurrencySaturatedError(channel.Id, status)
+				if !allowAlternative || specificChannel || pinnedRetry {
+					admission.Waiting = true
+					if waitForChannelConcurrency(c.Request.Context(), waitDeadline) {
+						continue
+					}
+				}
 			}
-			if _, specificChannel := c.Get("specific_channel_id"); specificChannel {
-				admission.Waiting = true
-				lastSaturatedError = channelConcurrencySaturatedError(channel.Id, status)
-				if !waitForChannelConcurrency(c.Request.Context(), waitDeadline) {
-					return nil, nil, lastSaturatedError
-				}
-				continue
+			if !allowAlternative || specificChannel || c.Request.Context().Err() != nil {
+				return nil, nil, lastSaturatedError
+			}
+			if pinnedRetry {
+				// The 429 retry kept the original Key for the whole wait.
+				// Only a budgeted ordinary retry can now try a different channel.
+				retryParam.IncreaseRetry()
+				pinnedRetry = false
+				admission.Close()
+				admission.Waiting = false
 			}
 
 			_, alreadyExcluded := retryRouting.excluded[channel.Id]
 			retryRouting.exclude(channel.Id)
-			lastSaturatedError = channelConcurrencySaturatedError(channel.Id, status)
 			if !alreadyExcluded {
 				saturatedChannels = append(saturatedChannels, channel.Id)
 			}
@@ -293,6 +311,16 @@ func relayWithChannelConcurrency(c *gin.Context, info *relaycommon.RelayInfo, re
 		apiErr = geminiRelayHandler(c, info)
 	default:
 		apiErr = relayHandler(c, info)
+	}
+	if info.StreamStatus != nil {
+		// The capture middleware needs the final attempt's stream outcome even
+		// for adaptors that only keep it on RelayInfo.
+		if status, _ := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus); status == nil {
+			common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+		}
+	}
+	if apiErr != nil && info.IsStream && request.Context().Err() == context.Canceled && !types.IsClientGoneError(apiErr) {
+		return types.NewClientGoneError(context.Canceled)
 	}
 	if info.CompleteEmptyResponse != nil {
 		return apiErr

@@ -1,6 +1,8 @@
 package controller
 
 import (
+	"slices"
+
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/middleware"
@@ -111,8 +113,9 @@ func (routing *relayRetryRouting) keepRateLimitedCredential(c *gin.Context) {
 }
 
 func (routing *relayRetryRouting) setupContext(c *gin.Context, channel *model.Channel, modelName string) *types.NewAPIError {
+	// Keep the selection pinned through concurrency admission. The next
+	// selectChannel call clears it before choosing another candidate.
 	credential := routing.selectedCredential
-	routing.selectedCredential = nil
 	if credential == nil {
 		return middleware.SetupContextForRetry(c, channel, modelName)
 	}
@@ -179,42 +182,7 @@ func (routing *relayRetryRouting) selectChannel(retryParam *service.RetryParam) 
 		routing.sameGroup = ""
 		credential := routing.sameCredential
 		routing.sameCredential = nil
-		channel, err := model.CacheGetChannel(channelID)
-		sameChannelOptions := retryParam.SelectionOptions
-		sameChannelOptions.ExcludedChannelIds = append(
-			append([]int(nil), sameChannelOptions.ExcludedChannelIds...),
-			routing.excludedOrder...,
-		)
-		groupEligible := group != "" && model.ChannelSmartScheduleAffinityEligibility(
-			group,
-			retryParam.ModelName,
-			channelID,
-			retryParam.RequestPath,
-			sameChannelOptions,
-		) == model.ChannelSmartScheduleAffinityEligible
-		if retryParam.TokenGroup == "auto" {
-			groupAllowed := false
-			if retryParam.Ctx != nil {
-				userGroup := common.GetContextKeyString(retryParam.Ctx, constant.ContextKeyUserGroup)
-				for _, autoGroup := range service.GetRequestAutoGroups(retryParam.Ctx, userGroup) {
-					if autoGroup == group {
-						groupAllowed = true
-						break
-					}
-				}
-			}
-			groupEligible = groupAllowed && model.ChannelSmartScheduleAffinityEligibility(
-				group,
-				retryParam.ModelName,
-				channelID,
-				retryParam.RequestPath,
-				sameChannelOptions,
-			) == model.ChannelSmartScheduleAffinityEligible
-		}
-		if err == nil && channel != nil && channel.Status == common.ChannelStatusEnabled &&
-			credential.available(channel) &&
-			groupEligible &&
-			middleware.ChannelSupportsRequestPath(channel, retryParam.RequestPath, retryParam.ModelName) {
+		if channel := routing.eligibleSameChannel(retryParam, channelID, group, credential); channel != nil {
 			routing.selectedCredential = credential
 			return channel, group, nil
 		}
@@ -225,6 +193,29 @@ func (routing *relayRetryRouting) selectChannel(retryParam *service.RetryParam) 
 		return nil, group, nil
 	}
 	return routing.selectChannelCandidates(retryParam, true)
+}
+
+func (routing *relayRetryRouting) eligibleSameChannel(retryParam *service.RetryParam, channelID int, group string, credential *relayRetryCredential) *model.Channel {
+	channel, err := model.CacheGetChannel(channelID)
+	if err != nil || channel == nil || channel.Status != common.ChannelStatusEnabled || !credential.available(channel) ||
+		group == "" || !middleware.ChannelSupportsRequestPath(channel, retryParam.RequestPath, retryParam.ModelName) {
+		return nil
+	}
+	if retryParam.TokenGroup == "auto" {
+		if retryParam.Ctx == nil {
+			return nil
+		}
+		userGroup := common.GetContextKeyString(retryParam.Ctx, constant.ContextKeyUserGroup)
+		if !slices.Contains(service.GetRequestAutoGroups(retryParam.Ctx, userGroup), group) {
+			return nil
+		}
+	}
+	options := retryParam.SelectionOptions
+	options.ExcludedChannelIds = append(slices.Clone(options.ExcludedChannelIds), routing.excludedOrder...)
+	if model.ChannelSmartScheduleAffinityEligibility(group, retryParam.ModelName, channelID, retryParam.RequestPath, options) != model.ChannelSmartScheduleAffinityEligible {
+		return nil
+	}
+	return channel
 }
 
 // selectChannelCurrentRound chooses another candidate without starting a new

@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/service"
 
 	"github.com/alicebob/miniredis/v2"
@@ -217,6 +219,61 @@ func TestContentCaptureMiddlewareRecordsOriginalInputAndVisibleReply(t *testing.
 	assert.Len(t, items, 2, "routes without the relay tag are not captured")
 }
 
+func TestContentCaptureStreamOutcome(t *testing.T) {
+	useContentCaptureRedis(t)
+	_, err := service.EnableContentCapture(t.Context(), 10, 1, false)
+	require.NoError(t, err)
+	cancelled := &relaycommon.StreamStatus{EndReason: relaycommon.StreamEndReasonDone}
+	cancelled.MarkCancelled()
+	missingTerminal := &relaycommon.StreamStatus{EndReason: relaycommon.StreamEndReasonEOF}
+	missingTerminal.RequireTerminal()
+	completed := &relaycommon.StreamStatus{EndReason: relaycommon.StreamEndReasonDone}
+	completed.MarkCompleted()
+	for _, tc := range []struct {
+		name         string
+		stream       *relaycommon.StreamStatus
+		cancel       bool
+		wantDialogue bool
+	}{
+		{"cancelled during output", &relaycommon.StreamStatus{EndReason: relaycommon.StreamEndReasonClientGone}, true, false},
+		{"cancelled by upstream", cancelled, false, false},
+		{"missing terminal event", missingTerminal, false, false},
+		{"disconnected after completion", completed, true, true},
+		{"upstream timed out", &relaycommon.StreamStatus{EndReason: relaycommon.StreamEndReasonTimeout}, false, false},
+		{"cancelled without stream metadata", nil, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			engine := gin.New()
+			engine.Use(BodyStorageCleanup(), ChannelMonitorContentCapture())
+			engine.POST("/v1/responses", RouteTag("relay"), func(c *gin.Context) {
+				c.Set(common.RequestIdKey, tc.name)
+				_, err := common.GetBodyStorage(c)
+				require.NoError(t, err)
+				c.Data(http.StatusOK, "text/event-stream", []byte(`data: {"type":"response.output_text.delta","delta":"answer"}`+"\n\n"))
+				if tc.stream != nil {
+					common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, tc.stream)
+				}
+				if tc.cancel {
+					cancel()
+				}
+			})
+			req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/responses", strings.NewReader(`{"input":"question"}`))
+			req.Header.Set("Content-Type", "application/json")
+			engine.ServeHTTP(httptest.NewRecorder(), req)
+			var record *service.ContentCaptureRecord
+			require.EventuallyWithT(t, func(collect *assert.CollectT) {
+				record, err = service.GetContentCaptureRecord(t.Context(), tc.name)
+				require.NoError(collect, err)
+				require.NotNil(collect, record)
+			}, time.Second, 10*time.Millisecond)
+			assert.Equal(t, "answer", record.ResponseText)
+			assert.Equal(t, tc.wantDialogue, record.HasDialogue)
+		})
+	}
+}
+
 func TestContentCaptureConversationFormats(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -286,6 +343,38 @@ func TestContentCaptureConversationFormats(t *testing.T) {
 			request:  `{"input":"weather?"}`,
 			response: `{"output":[{"type":"function_call","name":"weather"}]}`,
 			wantIn:   "weather?", wantOut: "调用工具：weather",
+		},
+		{
+			name:    "cancelled after visible text",
+			request: `{"input":"Hello"}`,
+			response: `data: {"type":"response.output_text.delta","delta":"partial"}` + "\n\n" +
+				`data: {"type":"response.cancelled"}` + "\n\n",
+			stream: true, wantIn: "Hello", wantOut: "partial", partial: true,
+		},
+		{
+			name:     "canceled snapshot keeps partial text",
+			request:  `{"input":"Hello"}`,
+			response: `data: {"type":"response.canceled","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"partial"}]}]}}` + "\n\n",
+			stream:   true, wantIn: "Hello", wantOut: "partial", partial: true,
+		},
+		{
+			name:    "nested status overrides done after text deltas",
+			request: `{"input":"Hello"}`,
+			response: `data: {"type":"response.output_text.delta","delta":"partial"}` + "\n\n" +
+				`data: {"type":"response.done","response":{"status":"cancelled"}}` + "\n\n",
+			stream: true, wantIn: "Hello", wantOut: "partial", partial: true,
+		},
+		{
+			name:     "done includes complete snapshot",
+			request:  `{"input":"Hello"}`,
+			response: `data: {"type":"response.done","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"answer"}]}]}}` + "\n\n",
+			stream:   true, wantIn: "Hello", wantOut: "answer", dialogue: true,
+		},
+		{
+			name:     "canceled JSON preserves text",
+			request:  `{"input":"Hello"}`,
+			response: `{"status":"canceled","output":[{"type":"message","content":[{"type":"output_text","text":"partial"}]}]}`,
+			wantIn:   "Hello", wantOut: "partial", partial: true,
 		},
 		{
 			name:     "incomplete terminal event does not qualify as a full reply",

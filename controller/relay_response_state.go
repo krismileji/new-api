@@ -4,6 +4,7 @@ import (
 	"net/http"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -29,6 +30,7 @@ func resetRelayAttemptResponseState(c *gin.Context) {
 	}
 	common.SetContextKey(c, service.UpstreamResponseStatusContextKey, 0)
 	common.SetContextKey(c, service.UpstreamRequestWrittenContextKey, false)
+	common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, nil)
 }
 
 func markAcceptedUpstreamResponseError(c *gin.Context, apiErr *types.NewAPIError) *types.NewAPIError {

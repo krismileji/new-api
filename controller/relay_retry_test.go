@@ -116,7 +116,7 @@ func TestShouldRetryTaskRelayRejectsLocalAndSkipRetryErrorsBeforeStatusRules(t *
 	}, 1))
 }
 
-func TestRetryStopsOnlyForClassifiedClientGone(t *testing.T) {
+func TestRetryStopsForClientCancellationOrClassifiedClientGone(t *testing.T) {
 	originalRanges := operation_setting.AutomaticRetryStatusCodeRanges
 	t.Cleanup(func() {
 		operation_setting.AutomaticRetryStatusCodeRanges = originalRanges
@@ -129,20 +129,23 @@ func TestRetryStopsOnlyForClassifiedClientGone(t *testing.T) {
 	cancel()
 
 	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
-	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(requestContext)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
 	upstreamErr := types.NewOpenAIError(errors.New("upstream unavailable"), types.ErrorCodeBadResponseStatusCode, http.StatusServiceUnavailable)
-	assert.True(t, shouldRetry(ctx, upstreamErr, 1))
 	assert.False(t, shouldRetry(ctx, types.NewClientGoneError(context.Canceled), 1))
 	assert.False(t, shouldRetry(ctx, types.NewError(context.Canceled, types.ErrorCodeClientGone), 1))
 
-	assert.True(t, shouldRetryTaskRelay(ctx, 1, &dto.TaskError{
-		StatusCode: http.StatusServiceUnavailable,
-		Error:      errors.New("upstream unavailable"),
-	}, 1))
 	assert.False(t, shouldRetryTaskRelay(ctx, 1, &dto.TaskError{
 		StatusCode: http.StatusInternalServerError,
 		Error:      types.NewClientGoneError(context.Canceled),
 	}, 1))
+	taskErr := &dto.TaskError{StatusCode: http.StatusServiceUnavailable, Error: errors.New("upstream unavailable")}
+	assert.True(t, shouldRetry(ctx, upstreamErr, 1))
+	assert.True(t, shouldRetryTaskRelay(ctx, 1, taskErr, 1))
+
+	ctx.Request = ctx.Request.WithContext(requestContext)
+	assert.False(t, shouldRetry(ctx, upstreamErr, 1))
+	assert.False(t, isFastFailureSameChannelRetryable(ctx, upstreamErr))
+	assert.False(t, shouldRetryTaskRelay(ctx, 1, taskErr, 1))
 }
 
 func TestShouldRetry500UsesConfiguredBudget(t *testing.T) {

@@ -8,12 +8,16 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	taskdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relay"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
@@ -310,19 +314,31 @@ func TestHTTPRateLimitSameCredentialRetry(t *testing.T) {
 			want              []string
 			invalidate        bool
 			logical           bool
+			limitRPM          bool
+			task              bool
 		}{
-			{"recovers in place", 1, 0, []string{"Bearer key-a", "Bearer key-a"}, false, false},
-			{"exhausts same-channel budget", 3, 1, []string{"Bearer key-a", "Bearer key-a", "Bearer key-a", "Bearer backup"}, false, false},
-			{"ordinary budget exhausted", 3, 0, []string{"Bearer key-a", "Bearer key-a", "Bearer key-a"}, false, false},
-			{"disabled original key", 1, 1, []string{"Bearer key-a", "Bearer backup"}, true, false},
-			{"logical group keeps original member", 1, 0, []string{"Bearer key-a", "Bearer key-a"}, false, true},
+			{name: "recovers in place", failures: 1, want: []string{"Bearer key-a", "Bearer key-a"}},
+			{name: "exhausts same-channel budget", failures: 3, retries: 1, want: []string{"Bearer key-a", "Bearer key-a", "Bearer key-a", "Bearer backup"}},
+			{name: "ordinary budget exhausted", failures: 3, want: []string{"Bearer key-a", "Bearer key-a", "Bearer key-a"}},
+			{name: "disabled original key", failures: 1, retries: 1, want: []string{"Bearer key-a", "Bearer backup"}, invalidate: true},
+			{name: "logical group keeps original member", failures: 1, want: []string{"Bearer key-a", "Bearer key-a"}, logical: true},
+			{name: "RPM full without ordinary budget", failures: 1, want: []string{"Bearer key-a"}, limitRPM: true},
+			{name: "RPM full with ordinary budget", failures: 1, retries: 1, want: []string{"Bearer key-a", "Bearer backup"}, limitRPM: true},
+			{name: "task RPM full without ordinary budget", want: []string{"Bearer key-a"}, limitRPM: true, task: true},
+			{name: "task RPM fallback consumes ordinary budget", retries: 1, want: []string{"Bearer key-a", "Bearer backup"}, limitRPM: true, task: true},
 		} {
 			t.Run(tc.name+map[bool]string{false: "/database", true: "/cache"}[cached], func(t *testing.T) {
 				common.MemoryCacheEnabled = cached
 				common.RetryTimes = tc.retries
 				policy := channelSmartScheduleTestGroupPolicy("default", channelMonitorSmartScheduleStrategySmart, false, channelMonitorSmartScheduleApplyPriorityWeight, []string{"rate-limit-cache-model"}, 5, 80, 30)
 				policy.FastFailureSameChannelRetryCount = common.GetPointer(0)
-				useChannelMonitorOptionMap(t, map[string]string{channelMonitorSmartScheduleEnabledOption: "true", channelMonitorSmartScheduleGroupPoliciesOption: channelSmartScheduleTestGroupPoliciesJSON(t, policy), channelMonitorSmartScheduleRateLimitRetryCountOption: "2", channelMonitorSmartScheduleRateLimitRetryDelayOption: "0"})
+				useChannelMonitorOptionMap(t, map[string]string{
+					channelMonitorSmartScheduleEnabledOption:             "true",
+					channelMonitorSmartScheduleGroupPoliciesOption:       channelSmartScheduleTestGroupPoliciesJSON(t, policy),
+					channelMonitorSmartScheduleRateLimitRetryCountOption: "2",
+					channelMonitorSmartScheduleRateLimitRetryDelayOption: "0",
+					channelMonitorChannelConcurrencyWaitSecondsOption:    "0",
+				})
 				service.ClearChannelRateLimitCooldowns()
 				t.Cleanup(service.ClearChannelRateLimitCooldowns)
 				var channels []model.Channel
@@ -368,6 +384,13 @@ func TestHTTPRateLimitSameCredentialRetry(t *testing.T) {
 					{Name: "backup", Type: constant.ChannelTypeOpenAI, Key: "backup", Status: common.ChannelStatusEnabled, Group: "default", Models: "rate-limit-cache-model", BaseURL: &upstream.URL, AutoBan: common.GetPointer(0), ModelMapping: &mapping, Priority: common.GetPointer(int64(100)), Weight: common.GetPointer(uint(10))},
 				}
 				require.NoError(t, db.Create(&channels).Error)
+				if tc.limitRPM {
+					_, err := service.SaveChannelConcurrencyLimits(t.Context(), channels[0].Id, nil, common.GetPointer(1))
+					require.NoError(t, err)
+					t.Cleanup(func() {
+						require.NoError(t, db.Where("channel_id = ?", channels[0].Id).Delete(&model.ChannelRatioMonitor{}).Error)
+					})
+				}
 				if tc.logical {
 					group := model.ChannelLogicalGroup{Name: "rate-limit-retry", Status: model.ChannelLogicalGroupStatusEnabled, Revision: 1}
 					require.NoError(t, db.Create(&group).Error)
@@ -405,6 +428,29 @@ func TestHTTPRateLimitSameCredentialRetry(t *testing.T) {
 				common.SetContextKey(c, constant.ContextKeyTokenGroup, "default")
 				common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
 				require.Nil(t, middleware.SetupContextForSelectedChannel(c, &channels[0], "rate-limit-cache-model"))
+				if tc.task {
+					c.Request.URL.Path = "/plugin/submit"
+					info := &relaycommon.RelayInfo{
+						UserId: user.Id, UsingGroup: "default", TokenGroup: "default", OriginModelName: "rate-limit-cache-model",
+						TaskRelayInfo: &relaycommon.TaskRelayInfo{},
+					}
+					_, taskErr := executeTaskSubmissionWith(c, info, func(c *gin.Context, _ *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *taskdto.TaskError) {
+						credentials = append(credentials, "Bearer "+common.GetContextKeyString(c, constant.ContextKeyChannelKey))
+						status := http.StatusTooManyRequests
+						if len(credentials) > 1 {
+							status = http.StatusServiceUnavailable
+						}
+						return nil, &taskdto.TaskError{StatusCode: status, Error: errors.New("temporarily busy"), Message: "temporarily busy"}
+					})
+					require.NotNil(t, taskErr)
+					assert.Equal(t, tc.want, credentials)
+					if tc.retries == 0 {
+						assert.Equal(t, http.StatusTooManyRequests, taskErr.StatusCode)
+					} else {
+						assert.Equal(t, http.StatusServiceUnavailable, taskErr.StatusCode)
+					}
+					return
+				}
 				Relay(c, types.RelayFormatOpenAI)
 				assert.Equal(t, tc.want, credentials, recorder.Body.String())
 				if tc.failures < len(tc.want) {
@@ -420,6 +466,68 @@ func TestHTTPRateLimitSameCredentialRetry(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestRateLimitRetryWaitsForOriginalCredential(t *testing.T) {
+	t.Cleanup(model.InitChannelCache)
+	db := setupChannelMonitorControllerTestDB(t)
+	useChannelMonitorOptionMap(t, map[string]string{channelMonitorChannelConcurrencyWaitSecondsOption: "1"})
+	original := model.Channel{Id: 127, Name: "original", Key: "first", Group: "vip", Models: "model-a", Status: common.ChannelStatusEnabled}
+	backup := model.Channel{Id: 128, Name: "backup", Key: "second", Group: "vip", Models: "model-a", Status: common.ChannelStatusEnabled}
+	for _, channel := range []*model.Channel{&original, &backup} {
+		require.NoError(t, db.Create(channel).Error)
+		require.NoError(t, channel.AddAbilities(db))
+	}
+	common.MemoryCacheEnabled = true
+	model.InitChannelCache()
+	_, err := service.SaveChannelConcurrencyLimit(t.Context(), original.Id, 1)
+	require.NoError(t, err)
+	// The backup's shared cooldown worker must run outside the virtual clock.
+	require.Zero(t, service.ChannelRateLimitCooldownUntil(backup.Id, "model-a"))
+	for _, tc := range []struct {
+		name        string
+		replace     bool
+		want        model.Channel
+		wantRetries int
+	}{
+		{name: "capacity returns", want: original},
+		{name: "key replaced while waiting", replace: true, want: backup, wantRetries: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			held, acquired, _, err := service.AcquireChannelConcurrency(t.Context(), original.Id)
+			require.NoError(t, err)
+			require.True(t, acquired)
+			t.Cleanup(held.Release)
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			retry := &service.RetryParam{Ctx: ctx, TokenGroup: "vip", ModelName: "model-a", RequestPath: ctx.Request.URL.Path, IsRetry: true}
+			info := &relaycommon.RelayInfo{OriginModelName: "model-a", TokenGroup: "vip", UsingGroup: "vip"}
+			require.Nil(t, middleware.SetupContextForSelectedChannel(ctx, &original, retry.ModelName))
+			routing := newRelayRetryRouting()
+			routing.retrySameChannel(&original, "vip")
+			routing.keepRateLimitedCredential(ctx)
+			channel, channelErr := getChannel(ctx, info, retry, routing)
+			require.Nil(t, channelErr)
+			synctest.Test(t, func(t *testing.T) {
+				go func() {
+					synctest.Wait()
+					if tc.replace {
+						changed := original
+						changed.Key = "replacement"
+						model.CacheUpdateChannel(&changed)
+					}
+					held.Release()
+				}()
+				selected, lease, apiErr := acquireRelayChannelConcurrency(ctx, info, retry, routing, channel, true)
+				require.Nil(t, apiErr)
+				require.NotNil(t, lease)
+				defer lease.Release()
+				assert.Equal(t, tc.want.Id, selected.Id)
+				assert.Equal(t, tc.want.Key, common.GetContextKeyString(ctx, constant.ContextKeyChannelKey))
+				assert.Equal(t, tc.wantRetries, retry.GetRetry())
+			})
+		})
 	}
 }
 

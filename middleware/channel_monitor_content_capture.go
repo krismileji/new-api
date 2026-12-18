@@ -10,6 +10,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/service"
 
 	"github.com/bytedance/gopkg/util/gopool"
@@ -131,6 +132,20 @@ func ChannelMonitorContentCapture() gin.HandlerFunc {
 		record.Ip = c.ClientIP()
 		record.StatusCode = writer.Status()
 		record.DurationMs = time.Since(startedAt).Milliseconds()
+		// A stream may fail after sending 200. Capture the final attempt's
+		// outcome now, before the request context is released.
+		complete := true
+		if writer.mediaType == "text/event-stream" {
+			stream, _ := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
+			if stream != nil {
+				outcome := stream.OutcomeSnapshot()
+				complete = stream.IsNormalEnd() && stream.EndError == nil && !outcome.HasErrors &&
+					(outcome.Response == relaycommon.ResponseOutcomeCompleted ||
+						outcome.Response == relaycommon.ResponseOutcomeUnknown && !outcome.ExpectsTerminal)
+			} else {
+				complete = c.Request.Context().Err() == nil
+			}
+		}
 		// Detach from the pooled Gin writer before handing off to the worker.
 		response := *writer
 		response.ResponseWriter = nil
@@ -141,7 +156,7 @@ func ChannelMonitorContentCapture() gin.HandlerFunc {
 			defer func() { <-contentCaptureWorkers }()
 			input := request.extract(&record, limit, config.CaptureRaw)
 			output := response.recordResponse(&record)
-			record.HasDialogue = input && output
+			record.HasDialogue = complete && input && output
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
 			if err := service.SaveContentCaptureRecord(ctx, config.Session, record); err != nil {

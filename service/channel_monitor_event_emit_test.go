@@ -125,6 +125,87 @@ func TestEmitChannelMonitorSuccessEventWithCanceledRequestOnlyQueues(t *testing.
 	assert.Zero(t, publishStats.TimeoutEvents)
 }
 
+func TestChannelMonitorSettledStreamOutcome(t *testing.T) {
+	useChannelMonitorEventPublishStatsIsolation(t)
+	writer := newChannelMonitorEventWriter(nil, channelMonitorEventWriterConfig{QueueCapacity: 1, MaxAttempts: 1})
+	setChannelMonitorEventWriterForTest(t, writer)
+	t.Cleanup(writer.cancelRun)
+	for _, tc := range []struct {
+		name     string
+		terminal string
+		end      relaycommon.StreamEndReason
+		cancel   bool
+		want     model.ChannelMonitorEventOutcome
+	}{
+		{"failure after partial output", "response.failed", relaycommon.StreamEndReasonEOF, false, model.ChannelMonitorEventOutcomeFailure},
+		{"upstream timeout", "", relaycommon.StreamEndReasonTimeout, false, model.ChannelMonitorEventOutcomeFailure},
+		{"missing terminal", "", relaycommon.StreamEndReasonEOF, false, model.ChannelMonitorEventOutcomeFailure},
+		{"protocol cancellation", "response.cancelled", relaycommon.StreamEndReasonEOF, false, model.ChannelMonitorEventOutcomeCanceled},
+		{"alternate cancellation", "response.canceled", relaycommon.StreamEndReasonEOF, false, model.ChannelMonitorEventOutcomeCanceled},
+		{"client disconnected", "", relaycommon.StreamEndReasonClientGone, false, model.ChannelMonitorEventOutcomeCanceled},
+		{"cancel during read", "", relaycommon.StreamEndReasonScannerErr, true, model.ChannelMonitorEventOutcomeCanceled},
+		{"failure received during cancellation", "response.failed", relaycommon.StreamEndReasonScannerErr, true, model.ChannelMonitorEventOutcomeCanceled},
+		{"cancel after completion", "response.completed", relaycommon.StreamEndReasonDone, true, model.ChannelMonitorEventOutcomeSuccess},
+		{"output limit", "max_output_tokens", relaycommon.StreamEndReasonEOF, false, model.ChannelMonitorEventOutcomeSuccess},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			requestCtx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ctx.Request = httptest.NewRequestWithContext(requestCtx, http.MethodPost, "/v1/responses", nil)
+			info := &relaycommon.RelayInfo{
+				ChannelMeta: &relaycommon.ChannelMeta{ChannelId: 7}, IsStream: true,
+				StreamStatus: relaycommon.NewStreamStatus(), StartTime: time.Now(),
+				OriginModelName: "model-a", RelayMode: relayconstant.RelayModeResponses,
+			}
+			info.StreamStatus.RequireTerminal()
+			if tc.terminal == "max_output_tokens" {
+				info.StreamStatus.MarkIncomplete(tc.terminal)
+			} else if tc.terminal != "" {
+				ObserveResponsesOutcome(info, &dto.ResponsesStreamResponse{Type: tc.terminal})
+			}
+			if tc.cancel {
+				cancel()
+			}
+			info.StreamStatus.SetEndReason(tc.end, nil)
+			status := EmitChannelMonitorSuccessEvent(ctx, info, ChannelMonitorSuccessEventInput{CompletionTokens: 7})
+			require.Equal(t, ChannelMonitorEventPublishStatusQueued, status)
+			require.Len(t, writer.queue, 1)
+			event := (<-writer.queue).event
+			require.NoError(t, event.Validate())
+			assert.Equal(t, tc.want, event.Outcome)
+			assert.True(t, event.IsFinalAttempt)
+			require.NotNil(t, event.CompletionTokens)
+			assert.Equal(t, int64(7), *event.CompletionTokens)
+			assert.Equal(t, tc.want != model.ChannelMonitorEventOutcomeCanceled, event.SchedulingEligible)
+			assert.Equal(t, tc.want == model.ChannelMonitorEventOutcomeFailure, event.RuntimeProtectionEligible)
+			delta, _ := channelMonitorRedisSharedEventDeltaFromEvent(event)
+			assert.Equal(t, tc.want == model.ChannelMonitorEventOutcomeFailure, delta.Integers[channelMonitorRedisSharedMetricActualFailure] == 1)
+			assert.Equal(t, tc.want == model.ChannelMonitorEventOutcomeFailure, delta.Integers[channelMonitorRedisSharedMetricFinalFailure] == 1)
+			assert.Equal(t, tc.want == model.ChannelMonitorEventOutcomeSuccess, delta.Integers[channelMonitorRedisSharedMetricFinalSuccess] == 1)
+		})
+	}
+}
+
+func TestChannelMonitorClientCancellationDuringUpstreamError(t *testing.T) {
+	useChannelMonitorEventPublishStatsIsolation(t)
+	writer := newChannelMonitorEventWriter(nil, channelMonitorEventWriterConfig{QueueCapacity: 1, MaxAttempts: 1})
+	setChannelMonitorEventWriterForTest(t, writer)
+	t.Cleanup(writer.cancelRun)
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	requestCtx, cancel := context.WithCancel(t.Context())
+	ctx.Request = httptest.NewRequestWithContext(requestCtx, http.MethodPost, "/v1/responses", nil)
+	cancel()
+	err := relaytypes.NewErrorWithStatusCode(errors.New("upstream read interrupted"), relaytypes.ErrorCodeBadResponse, http.StatusBadGateway)
+	status := EmitChannelMonitorFailureEvent(ctx, 7, "model-a", err, false, true, false, true, true, nil)
+	require.Equal(t, ChannelMonitorEventPublishStatusQueued, status)
+	require.Len(t, writer.queue, 1)
+	event := (<-writer.queue).event
+	assert.Equal(t, model.ChannelMonitorEventOutcomeCanceled, event.Outcome)
+	assert.False(t, event.SchedulingEligible)
+	assert.False(t, event.RuntimeProtectionEligible)
+}
+
 func TestChannelMonitorEventSourcePrefersGroupProbe(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())

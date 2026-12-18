@@ -272,13 +272,11 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		common.SetContextKey(c, service.UpstreamErrorDiagnosticContextKey, nil)
 		relayInfo.RetryIndex = attemptIndex
 		channel, channelErr := getChannel(c, relayInfo, retryParam, retryRouting)
+		ordinaryRetryable := relayInfo.LastError != nil && shouldRetry(
+			c, relayInfo.LastError, common.RetryTimes-retryParam.GetRetry(),
+		)
 		if unavailable, retryAllowed := resolveUnavailableSameChannelRetry(
-			retryRouting,
-			retryParam,
-			fastFailureRetryBudget,
-			relayInfo.LastError != nil && shouldRetry(
-				c, relayInfo.LastError, common.RetryTimes-retryParam.GetRetry(),
-			),
+			retryRouting, retryParam, fastFailureRetryBudget, ordinaryRetryable,
 		); unavailable {
 			if !retryAllowed {
 				newAPIError = relayInfo.LastError
@@ -311,7 +309,8 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			}
 			break
 		}
-		channel, concurrencyLease, concurrencyErr := acquireRelayChannelConcurrency(c, relayInfo, retryParam, retryRouting, channel, true)
+		allowAlternative := retryRouting.selectedCredential == nil || ordinaryRetryable
+		channel, concurrencyLease, concurrencyErr := acquireRelayChannelConcurrency(c, relayInfo, retryParam, retryRouting, channel, allowAlternative)
 		if c.GetBool(service.ChannelLocalResponseContextKey) {
 			emptyResponse.finalize()
 			newAPIError = nil
@@ -319,6 +318,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			return
 		}
 		if concurrencyErr != nil {
+			if retryRouting.selectedCredential != nil && concurrencyErr.StatusCode == http.StatusTooManyRequests {
+				newAPIError = relayInfo.LastError
+				break
+			}
 			finalRetryLogPending = false
 			finalRetryChannelError = nil
 			newAPIError = concurrencyErr
@@ -606,7 +609,7 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 }
 
 func shouldRetry(c *gin.Context, openaiErr *types.NewAPIError, retryTimes int) bool {
-	if c != nil && c.Request != nil && service.TokenAutoDisableFromContext(c.Request.Context()) != nil {
+	if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
 		return false
 	}
 	if openaiErr == nil {
@@ -1151,6 +1154,7 @@ func executeTaskSubmissionWith(
 		relayInfo.RetryIndex = attemptIndex
 		var channel *model.Channel
 		allowAlternative := true
+		allowAdmissionFallback := false
 
 		if lockedCh, ok := relayInfo.LockedChannel.(*model.Channel); ok && lockedCh != nil {
 			if attemptIndex > 0 {
@@ -1173,13 +1177,11 @@ func executeTaskSubmissionWith(
 		} else {
 			var channelErr *types.NewAPIError
 			channel, channelErr = getChannel(c, relayInfo, retryParam, retryRouting)
+			ordinaryRetryable := taskErr != nil && shouldRetryTaskRelay(
+				c, 0, taskErr, common.RetryTimes-retryParam.GetRetry(),
+			)
 			if unavailable, retryAllowed := resolveUnavailableSameChannelRetry(
-				retryRouting,
-				retryParam,
-				fastFailureRetryBudget,
-				taskErr != nil && shouldRetryTaskRelay(
-					c, 0, taskErr, common.RetryTimes-retryParam.GetRetry(),
-				),
+				retryRouting, retryParam, fastFailureRetryBudget, ordinaryRetryable,
 			); unavailable {
 				if !retryAllowed {
 					break
@@ -1196,6 +1198,7 @@ func executeTaskSubmissionWith(
 				taskErr = service.TaskErrorWrapperLocal(channelErr.Err, "get_channel_failed", channelErr.StatusCode)
 				break
 			}
+			allowAdmissionFallback = retryRouting.selectedCredential == nil || ordinaryRetryable
 		}
 		diagnostics.attempt(attemptIndex+1, channel, relayInfo.LockedChannel != nil)
 
@@ -1211,8 +1214,11 @@ func executeTaskSubmissionWith(
 			}
 			break
 		}
-		channel, concurrencyLease, concurrencyErr := acquireRelayChannelConcurrency(c, relayInfo, retryParam, retryRouting, channel, allowAlternative)
+		channel, concurrencyLease, concurrencyErr := acquireRelayChannelConcurrency(c, relayInfo, retryParam, retryRouting, channel, allowAdmissionFallback)
 		if concurrencyErr != nil {
+			if retryRouting.selectedCredential != nil && concurrencyErr.StatusCode == http.StatusTooManyRequests {
+				break
+			}
 			finalRetryLogPending = false
 			finalRetryChannelError = nil
 			taskErr = service.TaskErrorWrapperLocal(concurrencyErr.Err, "channel_concurrency_limit", concurrencyErr.StatusCode)
@@ -1595,7 +1601,7 @@ func respondTaskError(c *gin.Context, taskErr *taskdto.TaskError) {
 }
 
 func shouldRetryTaskRelay(c *gin.Context, channelId int, taskErr *taskdto.TaskError, retryTimes int) bool {
-	if c != nil && c.Request != nil && service.TokenAutoDisableFromContext(c.Request.Context()) != nil {
+	if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
 		return false
 	}
 	if taskErr == nil {

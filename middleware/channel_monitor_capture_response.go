@@ -144,7 +144,11 @@ func (s *captureSSE) finishEvent(output *captureResponseText, limit int) {
 	} else if s.data.Len() > 0 && !bytes.Equal(bytes.TrimSpace(s.data.Bytes()), []byte("[DONE]")) {
 		var event captureResponse
 		if common.UnmarshalNoCopy(s.data.Bytes(), &event) == nil {
-			if event.Type == "response.incomplete" || event.Type == "response.failed" {
+			switch event.Type {
+			case "response.incomplete", "response.failed", "response.cancelled", "response.canceled", "response.error":
+				s.skipped = true
+			}
+			if event.interrupted() || event.Response != nil && event.Response.interrupted() {
 				s.skipped = true
 			}
 			output.appendEvent(event, limit)
@@ -235,12 +239,20 @@ func (out *captureResponseText) result(limit int) (string, bool) {
 	return out.text.text(), truncated || out.text.truncated
 }
 
+func (response *captureResponse) interrupted() bool {
+	switch response.Status {
+	case "incomplete", "failed", "cancelled", "canceled":
+		return true
+	}
+	return false
+}
+
 func (out *captureResponseText) appendResponse(response captureResponse, limit int) {
 	if response.Error.Message != "" {
 		out.err.appendString(response.Error.Message, limit)
 		return
 	}
-	if response.Status == "incomplete" || response.Status == "failed" {
+	if response.interrupted() {
 		out.text.truncated = true
 	}
 	// Responses also uses "text" for an output format object.
@@ -301,7 +313,7 @@ func (out *captureResponseText) appendEvent(event captureResponse, limit int) {
 		if strings.HasSuffix(event.Item.Type, "_call") {
 			out.appendTool(event.Item.Name, limit)
 		}
-	case "response.completed", "response.incomplete", "response.failed":
+	case "response.completed", "response.done", "response.incomplete", "response.failed", "response.cancelled", "response.canceled":
 		if event.Response != nil {
 			if out.text.Len() == 0 {
 				out.appendResponse(*event.Response, limit)
@@ -316,10 +328,13 @@ func (out *captureResponseText) appendEvent(event captureResponse, limit int) {
 		if common.Unmarshal(event.Delta, &part) == nil && part.Type == "text_delta" {
 			out.text.appendString(part.Text, limit)
 		}
-	case "error":
+	case "error", "response.error":
 		message := event.Error.Message
 		if message == "" {
 			_ = common.Unmarshal(event.Message, &message)
+		}
+		if message == "" {
+			message = "请求失败"
 		}
 		out.err.appendString(message, limit)
 	default:
