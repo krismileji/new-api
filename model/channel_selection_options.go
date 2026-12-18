@@ -1,6 +1,8 @@
 package model
 
 import (
+	"slices"
+
 	"github.com/QuantumNous/new-api/dto"
 	"gorm.io/gorm"
 )
@@ -12,6 +14,7 @@ type ChannelSelectionOptions struct {
 	EstimatedPromptTokens int
 	RequestBodyBytes      int64
 	Filters               []dto.ChannelFilter
+	FilterResult          *ChannelFilterResult
 	ObserveRouting        func(ChannelRoutingDecision)
 	RateLimitFallback     bool
 	// Internal second pass after exact and matching model pools have no
@@ -21,6 +24,37 @@ type ChannelSelectionOptions struct {
 	// after all non-limited candidates have been tried. It never changes the
 	// configured route state or the effective priority and weight.
 	IgnoreSmartScheduleRequestLimits bool
+}
+
+// ChannelFilterResult combines the pools tried for one request, including
+// normalized model names and auto groups. If any candidate passes the filters,
+// a later scheduling failure must retain its original error.
+type ChannelFilterResult struct {
+	EmptiedBy dto.ChannelFilterKind
+	matched   bool
+}
+
+func (r *ChannelFilterResult) record(kind dto.ChannelFilterKind) {
+	if r == nil || r.matched {
+		return
+	}
+	if kind == "" {
+		r.matched = true
+		r.EmptiedBy = ""
+		return
+	}
+	// The last failing filter in evaluation order removed the final candidate.
+	if slices.Index(filterEvalOrder, kind) > slices.Index(filterEvalOrder, r.EmptiedBy) {
+		r.EmptiedBy = kind
+	}
+}
+
+func (options ChannelSelectionOptions) eligibleChannelIDs(ids []int, modelName string) []int {
+	kept, kind := filterCandidateIDs(ids, modelName, options.Filters)
+	if len(ids) > 0 {
+		options.FilterResult.record(kind)
+	}
+	return filterChannelIDsBySelectionOptions(kept, options)
 }
 
 func requestPathFromChannelFilters(filters []dto.ChannelFilter) string {

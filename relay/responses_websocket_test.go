@@ -612,6 +612,25 @@ func newTestWebSocketPair(t *testing.T) (*websocket.Conn, *websocket.Conn, func(
 	return target, serverConn, cleanup
 }
 
+func TestResponsesWSMasksUpstreamErrorAndPreservesOutput(t *testing.T) {
+	client, server, cleanup := newTestWebSocketPair(t)
+	t.Cleanup(cleanup)
+	session := &responsesWSSession{client: server, upstreamURLs: []string{"https://relay.private.example"}}
+	require.NoError(t, client.SetReadDeadline(time.Now().Add(5*time.Second)))
+	const output = `{"type":"response.output_text.delta","delta":"https://relay.private.example"}`
+	const failure = `{"type":"error","stream_id":"s1","error":{"message":"group vip at relay.private.example"}}`
+	for _, raw := range []string{output, failure} {
+		require.NoError(t, session.writeClient(websocket.TextMessage, []byte(raw)))
+		_, body, err := client.ReadMessage()
+		require.NoError(t, err)
+		if raw == output {
+			assert.Equal(t, output, string(body))
+		} else {
+			assert.JSONEq(t, `{"type":"error","stream_id":"s1","error":{"message":"group vip at ***.***.example"}}`, string(body))
+		}
+	}
+}
+
 func TestResponsesWSMessageSizeLimit(t *testing.T) {
 	previous := constant.MaxRequestBodyMB
 	constant.MaxRequestBodyMB = 1

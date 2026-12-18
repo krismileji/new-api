@@ -51,7 +51,8 @@ func Distribute() func(c *gin.Context) {
 			abortWithOpenAiMessage(c, invalidRequestStatus(err), i18n.T(c, i18n.MsgDistributorInvalidRequest, map[string]any{"Error": err.Error()}))
 			return
 		}
-		if isNonStreamingGenerationRequest(c) {
+		nonStreaming := isNonStreamingGenerationRequest(c)
+		if nonStreaming {
 			constraints.AddFilter(taskdto.ChannelFilter{Kind: taskdto.FilterNonStreamingRequest})
 		}
 		_, pinned, _ := constraints.ResolvedPin()
@@ -105,6 +106,7 @@ func Distribute() func(c *gin.Context) {
 		if pinned || shouldSelectChannel {
 			usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
 			var selectErr *service.ChannelSelectError
+			var filterResult *model.ChannelFilterResult
 			if value, exists := c.Get(contextKeyTaskPluginEndpointSelection); exists && !pinned {
 				if selected, ok := value.(taskPluginEndpointSelection); ok && selected.Model == modelRequest.Model && selected.Channel != nil && selected.Channel.Status == common.ChannelStatusEnabled {
 					if matches, _ := model.ChannelSatisfiesFilters(selected.Channel, modelRequest.Model, constraints.Filters); matches {
@@ -113,13 +115,18 @@ func Distribute() func(c *gin.Context) {
 				}
 			}
 			if channel == nil {
+				options := service.ChannelSelectionOptionsForRequest(c, 0)
+				if !pinned && (nonStreaming || requestPath == "/v1/alpha/search") {
+					filterResult = &model.ChannelFilterResult{}
+					options.FilterResult = filterResult
+				}
 				channel, _, selectErr = service.SelectChannelForRequest(c, modelRequest.Model, &service.RetryParam{
 					Ctx:              c,
 					ModelName:        modelRequest.Model,
 					TokenGroup:       usingGroup,
 					RequestPath:      common.NormalizeRelayPath(c.Request.URL.Path),
 					Retry:            common.GetPointer(0),
-					SelectionOptions: service.ChannelSelectionOptionsForRequest(c, 0),
+					SelectionOptions: options,
 				})
 			}
 			if selectErr != nil {
@@ -131,6 +138,15 @@ func Distribute() func(c *gin.Context) {
 					message = noAvailableChannelMessage(c, usingGroup, modelRequest.Model, selectErr.MessageID)
 				} else if selectErr.MessageID != "" {
 					message = i18n.T(c, selectErr.MessageID, selectErr.Params)
+				}
+				if selectErr.MessageID == i18n.MsgDistributorNoAvailableChannel {
+					kind := selectErr.FilterKind
+					if kind == "" && filterResult != nil {
+						kind = filterResult.EmptiedBy
+					}
+					if detail := channelCapabilityMessage(kind, requestPath, usingGroup, modelRequest.Model, pinned); detail != "" {
+						message = detail
+					}
 				}
 				abortWithOpenAiMessage(c, selectErr.StatusCode, message, selectErr.Code)
 				return

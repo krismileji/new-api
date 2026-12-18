@@ -3,38 +3,29 @@ package controller
 import (
 	"strings"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 )
 
-// resolveRelayUserVisibleErrorMessage bypasses processing for whitelisted error
-// codes, applies the configured error-message mapping, and then removes
-// configured keywords from the resulting user-visible message. Matching is
-// checked against the original error so administrators retain it.
+// The whitelist bypasses custom rules only. User-facing overrides, including
+// those saved for user logs, still mask the channel's upstream addresses.
 func resolveRelayUserVisibleErrorMessage(c *gin.Context, raw string, errorCode string, statusCode int) (string, bool) {
-	if service.ShouldBypassErrorMessageHandling(errorCode, statusCode) {
-		if strings.TrimSpace(raw) != "" {
-			return raw, true
-		}
-		return "", false
-	}
-
-	// Mapping and keyword masking are cumulative. A matching keyword must not
-	// short-circuit a more specific error-code/status mapping.
-	mappedMessage, mappingMatched := service.ResolveUserErrorMessage(
-		service.GetConfiguredErrorMessageMapping(),
-		errorCode,
-		statusCode,
-	)
 	visibleMessage := raw
-	if mappingMatched {
-		visibleMessage = mappedMessage
+	if service.ShouldBypassErrorMessageHandling(errorCode, statusCode) {
+		if strings.TrimSpace(raw) == "" {
+			return "", false
+		}
+	} else {
+		mapped, matched := service.ResolveUserErrorMessage(service.GetConfiguredErrorMessageMapping(), errorCode, statusCode)
+		if matched {
+			visibleMessage = mapped
+		}
+		if masked, found := service.ResolveConfiguredErrorMessage(visibleMessage); found {
+			visibleMessage = masked
+		} else if !matched {
+			return "", false
+		}
 	}
-	if maskedMessage, keywordMatched := service.ResolveConfiguredErrorMessage(visibleMessage); keywordMatched {
-		return maskedMessage, true
-	}
-	if mappingMatched {
-		return visibleMessage, true
-	}
-	return "", false
+	return common.MaskSensitiveInfo(visibleMessage, common.UpstreamAddresses(c)...), true
 }

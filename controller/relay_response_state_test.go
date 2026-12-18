@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	taskdto "github.com/QuantumNous/new-api/dto"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -108,17 +109,20 @@ func TestWriteRelayErrorResponseUsesGlobalMessageMappingBeforeResponseStarts(t *
 func TestWriteRelayErrorResponseBypassesConfiguredErrorHandlingForWhitelistedCode(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
+	common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, "https://relay.private.example")
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 	useGlobalErrorMessageMapping(t, `{"bad_response":"上游暂时不可用"}`)
 	useGlobalErrorMessageWhitelist(t, "bad_response")
 	originalKeywords := setGlobalErrorMessageKeywords(t, "secret upstream detail")
 	t.Cleanup(func() { setGlobalErrorMessageKeywords(t, originalKeywords) })
-	apiErr := types.NewOpenAIError(errors.New("secret upstream detail: invalid key"), types.ErrorCodeBadResponse, http.StatusBadGateway)
+	apiErr := types.NewOpenAIError(errors.New("secret upstream detail: invalid key at relay.private.example"), types.ErrorCodeBadResponse, http.StatusBadGateway)
 
 	writeRelayErrorResponse(c, nil, types.RelayFormatOpenAI, apiErr)
 
 	assert.Equal(t, http.StatusBadGateway, recorder.Code)
-	assert.Contains(t, recorder.Body.String(), "secret upstream detail: invalid key")
+	assert.Contains(t, recorder.Body.String(), "secret upstream detail: invalid key at ***.***.example")
+	assert.NotContains(t, recorder.Body.String(), "relay.private.example")
+	assert.Contains(t, apiErr.Error(), "relay.private.example")
 	assert.NotContains(t, recorder.Body.String(), "上游暂时不可用")
 }
 

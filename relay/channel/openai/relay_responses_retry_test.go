@@ -190,9 +190,10 @@ func TestOaiResponsesStreamHandlerSuppressesCapacityFailure(t *testing.T) {
 
 func TestOaiResponsesStreamHandlerForwardsOrdinaryFailure(t *testing.T) {
 	c, w := newResponsesTestContext()
+	c.Set(string(constant.ContextKeyChannelBaseUrl), "https://relay.private.example/v1")
 	info := &relaycommon.RelayInfo{DisablePing: true}
 	body := strings.Join([]string{
-		`data: {"type":"response.failed","response":{"status":"failed","error":{"type":"server_error","code":"invalid_prompt","message":"invalid prompt"}}}`,
+		`data: {"type":"response.failed","response":{"status":"failed","error":{"type":"server_error","code":"invalid_prompt","message":"invalid prompt for group vip at https://relay.private.example/v1/responses","metadata":{"host":"RELAY.private.example"}}}}`,
 		"",
 		"data: [DONE]",
 		"",
@@ -210,6 +211,41 @@ func TestOaiResponsesStreamHandlerForwardsOrdinaryFailure(t *testing.T) {
 	require.NotNil(t, usage)
 	assert.Nil(t, apiErr)
 	assert.Contains(t, w.Body.String(), "response.failed")
+	assert.Contains(t, w.Body.String(), `"code":"invalid_prompt"`)
+	assert.Contains(t, w.Body.String(), "invalid prompt for group vip at https://***.example/***/***")
+	assert.NotContains(t, strings.ToLower(w.Body.String()), "relay.private.example")
+}
+
+func TestForwardedStreamMasksOnlyUpstreamErrorFields(t *testing.T) {
+	for _, tc := range []struct {
+		name, data, want string
+	}{
+		{
+			name: "chat failure",
+			data: `{"error":{"message":"group vip: relay.private.example failed, see https://docs.example.org/help","code":"upstream_error"},"id":9007199254740993}`,
+			want: `{"error":{"message":"group vip: ***.***.example failed, see https://docs.example.org/help","code":"upstream_error"},"id":9007199254740993}`,
+		},
+		{
+			name: "bare error with escaped domain",
+			data: `{"type":"error","message":"relay\u002eprivate.example","event_id":"evt_1"}`,
+			want: `{"type":"error","message":"***.***.example","event_id":"evt_1"}`,
+		},
+		{
+			name: "ordinary text and tool output",
+			data: `{"error":null,"choices":[{"delta":{"content":"https://relay.private.example/v1","tool_calls":[{"function":{"arguments":"relay.private.example"}}]}}]}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, w := newResponsesTestContext()
+			c.Set(string(constant.ContextKeyChannelBaseUrl), "https://relay.private.example")
+			require.NoError(t, sendStreamData(c, &relaycommon.RelayInfo{}, tc.data, false, false))
+			want := tc.want
+			if want == "" {
+				want = tc.data
+			}
+			assert.Equal(t, "data: "+want+"\n\n", w.Body.String())
+		})
+	}
 }
 
 func TestOaiResponsesCapacityRetryPreservesResponseModelEvidence(t *testing.T) {

@@ -400,17 +400,21 @@ func TestDistributeModelAvailability(t *testing.T) {
 					name, group, model, path string
 					tokenGroups              []string
 					stream                   *bool
+					pin                      bool
 					status                   int
 					lookupFailure            bool
+					message                  string
 				}{
 					{name: "unknown", group: "default", model: "unknown", status: http.StatusNotFound},
 					{name: "other group only", path: "/v1/messages", group: "default", model: "private-only", status: http.StatusNotFound},
 					{name: "manually disabled", path: "/v1/messages", group: "vip", model: "deepseek-flash", status: http.StatusServiceUnavailable},
-					{name: "automatically disabled", group: "default", model: "auto-paused", status: http.StatusServiceUnavailable},
+					{name: "automatically disabled", group: "default", model: "auto-paused", status: http.StatusServiceUnavailable, message: "No available channel for model auto-paused under group default (distributor)"},
 					{name: "normalized model in later auto group", group: "auto", model: "deepseek-flash@effort:max", status: http.StatusServiceUnavailable},
 					{name: "restricted auto groups", group: "auto", tokenGroups: []string{"default"}, model: "deepseek-flash", status: http.StatusNotFound},
 					{name: "enabled", group: "auto", model: "online", status: http.StatusNoContent},
-					{name: "stream-only rejects a synchronous request without a stream field", group: "default", model: "stream-only", status: http.StatusServiceUnavailable},
+					{name: "stream-only rejects a synchronous request without a stream field", group: "default", model: "stream-only", status: http.StatusServiceUnavailable, message: "分组 default 下模型 stream-only 暂不支持非流式请求，请改用流式请求。"},
+					{name: "auto retains stream restriction across empty groups", group: "auto", model: "stream-only", status: http.StatusServiceUnavailable, message: "分组 auto 下模型 stream-only 暂不支持非流式请求，请改用流式请求。"},
+					{name: "pinned stream-only channel", group: "default", model: "stream-only", pin: true, status: http.StatusBadRequest, message: "当前指定的渠道不支持非流式请求，请改用流式请求。"},
 					{name: "stream-only rejects stream false", group: "default", model: "stream-only", stream: &streamFalse, status: http.StatusServiceUnavailable},
 					{name: "stream-only accepts stream true", group: "default", model: "stream-only", stream: &streamTrue, status: http.StatusNoContent},
 					{name: "lookup error", group: "auto", model: "unknown", status: http.StatusServiceUnavailable, lookupFailure: true},
@@ -438,6 +442,9 @@ func TestDistributeModelAvailability(t *testing.T) {
 						router.POST(path, func(c *gin.Context) {
 							common.SetContextKey(c, constant.ContextKeyUsingGroup, tc.group)
 							common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+							if tc.pin {
+								service.GetChannelConstraints(c).AddPin(appdto.ChannelPin{ChannelId: streamOnly.Id, Source: appdto.PinSourceToken})
+							}
 							if tc.tokenGroups != nil {
 								common.SetContextKey(c, constant.ContextKeyTokenAutoGroups, tc.tokenGroups)
 							}
@@ -452,6 +459,14 @@ func TestDistributeModelAvailability(t *testing.T) {
 						w := httptest.NewRecorder()
 						router.ServeHTTP(w, req)
 						require.Equal(t, tc.status, w.Code, w.Body.String())
+						if tc.message != "" {
+							code := "model_not_found"
+							if tc.pin {
+								code = "non_streaming_request"
+							}
+							assert.JSONEq(t, fmt.Sprintf(`{"error":{"message":%q,"type":"new_api_error","code":%q}}`,
+								common.MessageWithRequestId(tc.message, ""), code), w.Body.String())
+						}
 						if tc.status == http.StatusNotFound {
 							assert.Contains(t, w.Body.String(), `"code":"model_not_found"`)
 							assert.Contains(t, w.Body.String(), "Model "+tc.model+" is not configured for any group available to this request")
@@ -518,7 +533,15 @@ func TestDistributeAlphaSearch(t *testing.T) {
 						req.Header.Set("Content-Type", "application/json")
 						w := httptest.NewRecorder()
 						router.ServeHTTP(w, req)
-						assert.Equal(t, tc.status, w.Code, w.Body.String())
+						require.Equal(t, tc.status, w.Code, w.Body.String())
+						switch tc.status {
+						case http.StatusServiceUnavailable:
+							assert.Contains(t, w.Body.String(), "分组 default 下模型 private 暂不支持 Codex 独立联网搜索（/v1/alpha/search）。")
+							assert.Contains(t, w.Body.String(), `"code":"model_not_found"`)
+						case http.StatusBadRequest:
+							assert.Contains(t, w.Body.String(), "当前指定的渠道不支持 Codex 独立联网搜索（/v1/alpha/search）。")
+							assert.Contains(t, w.Body.String(), `"code":"request_path"`)
+						}
 					})
 				}
 			}

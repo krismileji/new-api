@@ -125,7 +125,9 @@ func getChannelFromDatabasePoolWithTrafficPolicy(
 		if channel == nil {
 			continue
 		}
-		if matches, _ := ChannelSatisfiesFilters(channel, requestModelName, options.Filters); !matches {
+		matches, kind := ChannelSatisfiesFilters(channel, requestModelName, options.Filters)
+		options.FilterResult.record(kind)
+		if !matches {
 			continue
 		}
 		available = append(available, ability)

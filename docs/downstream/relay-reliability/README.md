@@ -50,10 +50,12 @@ Responses 流中的容量不足事件会进入重试判断，并保留上游在�
 渠道监控设置中的错误可见性配置作用于用户侧错误文本，不改变管理员日志：
 
 - `ChannelMonitorErrorMessageMapping`：按上游错误码或 HTTP 状态码替换用户可见消息。
-- `ChannelMonitorErrorMessageWhitelist`：命中的错误码/状态码跳过用户侧错误处理，也排除智能调度失败样本、稳定性保护和 429 冷却；普通监控仍记录真实失败。
+- `ChannelMonitorErrorMessageWhitelist`：命中的错误码/状态码跳过自定义消息映射和关键字屏蔽，仍执行上游地址脱敏，也排除智能调度失败样本、稳定性保护和 429 冷却；普通监控仍记录真实失败。
 - `ChannelMonitorErrorMessageKeywords`：按行匹配关键字，大小写不敏感，从用户可见文本中屏蔽。
 
 无效的已保存配置在请求时被忽略，避免把上游失败变成新的网关错误。
+
+网关会遮盖用户可见错误消息中的自定义上游和代理域名。Chat Completions、Responses、Claude 的 SSE 错误事件及 Responses、Realtime 的 WebSocket 错误事件也按此规则处理。例如，错误中的 `https://relay.example.com/v1/responses` 会显示为 `https://***.com/***/***`。预设官方域名、其他站点的链接和分组名不按此规则隐藏。正常生成内容和工具参数中的网址保持原样。
 
 ## 响应头超时
 

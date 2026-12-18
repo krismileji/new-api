@@ -558,8 +558,7 @@ func filterChannelSmartScheduleCachedRouteAvailability(routes []channelSmartSche
 		}
 		channelIds = append(channelIds, route.channelId)
 	}
-	channelIds, _ = filterCandidateIDs(channelIds, requestModel, options.Filters)
-	channelIds = filterChannelIDsBySelectionOptions(channelIds, options)
+	channelIds = options.eligibleChannelIDs(channelIds, requestModel)
 	// Both filters only remove IDs, preserving order.
 	if len(channelIds) == len(routes) {
 		return routes

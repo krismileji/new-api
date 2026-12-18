@@ -67,7 +67,7 @@ func relayUserVisibleErrorMessage(c *gin.Context, apiErr *types.NewAPIError) (st
 }
 
 func relayOpenAIErrorForUser(c *gin.Context, apiErr *types.NewAPIError) types.OpenAIError {
-	openAIError := apiErr.ToOpenAIError()
+	openAIError := apiErr.ToOpenAIError(common.UpstreamAddresses(c)...)
 	if message, ok := relayUserVisibleErrorMessage(c, apiErr); ok {
 		openAIError.Message = message
 	}
@@ -75,7 +75,7 @@ func relayOpenAIErrorForUser(c *gin.Context, apiErr *types.NewAPIError) types.Op
 }
 
 func relayClaudeErrorForUser(c *gin.Context, apiErr *types.NewAPIError) types.ClaudeError {
-	claudeError := apiErr.ToClaudeError()
+	claudeError := apiErr.ToClaudeError(common.UpstreamAddresses(c)...)
 	if message, ok := relayUserVisibleErrorMessage(c, apiErr); ok {
 		claudeError.Message = message
 	}

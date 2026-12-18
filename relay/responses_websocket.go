@@ -115,8 +115,10 @@ type responsesWSSession struct {
 	current            *responsesWSCallState
 	channelDrainReason string
 
-	// clientWriteBudget is guarded by clientWriteMu.
+	// Both fields are guarded by clientWriteMu. The reader can forward
+	// events between requests, when no request context owns the socket.
 	clientWriteBudget helper.StreamWriteBudget
+	upstreamURLs      []string
 
 	// These fields belong to the serial request worker and describe the actual
 	// established connection. Per-request token/user data is never stored here.
@@ -214,6 +216,9 @@ func (s *responsesWSSession) runRequest(state *responsesWSCallState, message []b
 			if body, err := buildResponsesWSErrorPayload(envelope.EventID, streamID, apiErr, upstreamURLs...); err == nil {
 				outgoing = &responsesWSMessage{kind: websocket.TextMessage, body: body}
 			}
+		}
+		if outgoing != nil {
+			outgoing.body = helper.MaskUpstreamErrorEvent(outgoing.body, upstreamURLs)
 		}
 		s.clientWriteMu.Lock()
 		s.stateMu.Lock()
@@ -447,6 +452,9 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				}
 			}
 			s.registerChannelClose(channel.Id)
+			s.clientWriteMu.Lock()
+			s.upstreamURLs = common.UpstreamAddresses(c)
+			s.clientWriteMu.Unlock()
 			s.startTargetReader(target)
 			apiErr = nil
 			break
@@ -952,6 +960,7 @@ func (s *responsesWSSession) writeTarget(kind int, message []byte) error {
 func (s *responsesWSSession) writeClient(kind int, message []byte) error {
 	s.clientWriteMu.Lock()
 	defer s.clientWriteMu.Unlock()
+	message = helper.MaskUpstreamErrorEvent(message, s.upstreamURLs)
 	if err := s.client.SetWriteDeadline(s.clientWriteBudget.Deadline(time.Now(), len(message))); err != nil {
 		return err
 	}
