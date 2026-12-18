@@ -447,10 +447,9 @@ func (runtime *ChannelDailyCostOutboxRuntime) consumeRedisBatch(ctx context.Cont
 	// deduplication. Redis delivery failures do not undo a successful database
 	// handoff: leave redis_projected_at unset for the recovery worker and still
 	// acknowledge the Stream messages once they are durably stored.
-	projectionCtx, projectionCancel := context.WithTimeout(context.WithoutCancel(ctx), channelDailyCostOutboxDBOperationTimeout)
-	projectionErr := applyChannelDailyCostOutboxProjection(projectionCtx, runtime.redisClient, records)
-	projectionCancel()
-	if projectionErr != nil {
+	projectionErr := applyChannelDailyCostOutboxProjection(context.WithoutCancel(ctx), runtime.redisClient, records)
+	// The rebuild owner or the next recovery pass picks up unconfirmed rows.
+	if projectionErr != nil && !errors.Is(projectionErr, errChannelDailyCostRebuilding) {
 		runtime.projectionRetry.Store(true)
 		logger.LogWarn(ctx, "渠道成本已保存，Redis 实时统计更新失败，将补偿重试: "+projectionErr.Error())
 	}

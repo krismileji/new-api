@@ -28,7 +28,7 @@ type ChannelDailyCostOutbox struct {
 	Id                    int64  `gorm:"primaryKey"`
 	EventId               string `gorm:"size:64;not null;uniqueIndex"`
 	ChannelId             int    `gorm:"not null;index:idx_channel_daily_cost_outbox_pending,priority:2"`
-	OccurredAt            int64  `gorm:"not null;index:idx_channel_daily_cost_outbox_projection_time,priority:2"`
+	OccurredAt            int64  `gorm:"not null;index:idx_channel_daily_cost_outbox_projection_time,priority:2;index:idx_channel_daily_cost_outbox_occurred_at"`
 	CostNanoCNY           int64  `gorm:"not null"`
 	ProbeCostNanoCNY      int64  `gorm:"not null"`
 	GroupProbeCostNanoCNY int64  `gorm:"not null"`

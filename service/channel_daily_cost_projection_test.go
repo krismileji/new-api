@@ -16,15 +16,19 @@ import (
 )
 
 type channelDailyCostProjectionFailureHook struct {
-	projection atomic.Bool
-	ack        atomic.Bool
+	projection    atomic.Bool
+	ack           atomic.Bool
+	unwatchFailed atomic.Bool
 }
 
 func (*channelDailyCostProjectionFailureHook) BeforeProcess(ctx context.Context, _ redis.Cmder) (context.Context, error) {
 	return ctx, nil
 }
 
-func (*channelDailyCostProjectionFailureHook) AfterProcess(context.Context, redis.Cmder) error {
+func (hook *channelDailyCostProjectionFailureHook) AfterProcess(_ context.Context, cmd redis.Cmder) error {
+	if cmd.Name() == "unwatch" && cmd.Err() != nil {
+		hook.unwatchFailed.Store(true)
+	}
 	return nil
 }
 
@@ -218,6 +222,46 @@ func verifyChannelDailyCostStreamProjection(t *testing.T, db *gorm.DB, client *r
 		assert.NotZero(t, row.RedisProjectedAt)
 		assert.Zero(t, row.ProcessedAt)
 	})
+
+	t.Run("换日重建期间先保存再补偿", func(t *testing.T) {
+		require.NoError(t, client.Del(ctx, key, key+":events").Err())
+		require.NoError(t, client.Set(ctx, key+":rebuild:lease", "other-node", time.Minute).Err())
+		delta := newCM07ChannelDailyCostDelta("projection-rollover", 110, 125)
+		delta.OccurredAt = now
+		require.NoError(t, publishChannelDailyCostReliableEvent(ctx, delta))
+		runtime.projectionRetry.Store(false)
+		require.NoError(t, runtime.consumeRedisBatch(ctx))
+		assert.False(t, runtime.projectionRetry.Load(), "a busy rebuild lease is not a failed projection")
+		assert.Zero(t, client.XLen(ctx, ChannelDailyCostRedisStream).Val())
+		var row model.ChannelDailyCostOutbox
+		require.NoError(t, db.First(&row, "event_id = ?", delta.EventId).Error)
+		assert.Zero(t, row.RedisProjectedAt)
+		assert.Equal(t, "other-node", client.Get(ctx, key+":rebuild:lease").Val())
+		require.NoError(t, client.Del(ctx, key+":rebuild:lease").Err())
+		_, err := runtime.recoverRedisCostProjections(ctx)
+		require.NoError(t, err)
+		require.NoError(t, db.First(&row, row.Id).Error)
+		assert.NotZero(t, row.RedisProjectedAt)
+		assert.Equal(t, "125", client.HGet(ctx, key, "channel:110:"+channelMonitorRedisSharedMetricSettledCost).Val())
+	})
+}
+
+func TestDailyCostRebuildCancellationReleasesWatch(t *testing.T) {
+	db, _, client := setupCM07ChannelDailyCostOutboxTest(t)
+	hook := &channelDailyCostProjectionFailureHook{}
+	client.AddHook(hook)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:cancel_cost_snapshot", func(tx *gorm.DB) {
+		if tx.Statement.Table == "channel_daily_cost_outboxes" {
+			cancel()
+		}
+	}))
+	day := model.ChannelDailyCostDayStart(time.Now().Unix())
+	require.ErrorIs(t, rebuildChannelMonitorReliableDailyCosts(ctx, client, day), context.Canceled)
+	assert.False(t, hook.unwatchFailed.Load(), "a cancelled database snapshot must not fail Redis cleanup")
+	key := ChannelMonitorRedisCostDayKey(day)
+	assert.Zero(t, client.Exists(t.Context(), key, key+":events", key+":rebuild:lease").Val())
 }
 
 func TestChannelDailyCostProjectionPollingKeepsHeartbeatWithoutIdleDatabaseQueries(t *testing.T) {
@@ -277,6 +321,25 @@ func TestChannelDailyCostProjectionPollingKeepsHeartbeatWithoutIdleDatabaseQueri
 		require.NoError(t, common.UnmarshalJsonStr(client.Get(ctx, channelMonitorReliableCostStatusKey).Val(), &status))
 		assert.False(t, status.Failed)
 		assert.False(t, status.Pending)
+
+		// A concurrent day rebuild must keep the heartbeat alive without
+		// declaring an outage or overwriting the other worker's lease.
+		require.NoError(t, client.Del(ctx, key, key+":events").Err())
+		require.NoError(t, client.Set(ctx, key+":rebuild:lease", "other-node", time.Minute).Err())
+		time.Sleep(time.Second)
+		synctest.Wait()
+		require.NoError(t, common.UnmarshalJsonStr(client.Get(ctx, channelMonitorReliableCostStatusKey).Val(), &status))
+		assert.Equal(t, time.Now().Unix(), status.CheckedAt)
+		assert.True(t, status.Pending)
+		assert.False(t, status.Failed)
+		assert.Equal(t, "other-node", client.Get(ctx, key+":rebuild:lease").Val())
+		require.NoError(t, client.Del(ctx, key+":rebuild:lease").Err())
+		time.Sleep(time.Second)
+		synctest.Wait()
+		require.NoError(t, common.UnmarshalJsonStr(client.Get(ctx, channelMonitorReliableCostStatusKey).Val(), &status))
+		assert.False(t, status.Pending)
+		assert.False(t, status.Failed)
+		assert.Equal(t, "200", client.HGet(ctx, key, "channel:108:"+channelMonitorRedisSharedMetricSettledCost).Val())
 		cancel()
 		<-done
 		queriesAtStop := recorder.selects.Load()

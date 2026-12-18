@@ -310,7 +310,7 @@ func (manager *channelMonitorDailyRecoveryManager) rebuild(scope channelMonitorD
 		manager.mu.Lock()
 		session.rebuilding, session.retryAt = false, time.Now().Add(5*time.Second)
 		manager.mu.Unlock()
-		if err != nil && !errors.Is(err, context.Canceled) {
+		if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, errChannelDailyCostRebuilding) {
 			common.SysError("渠道监控日统计恢复失败，将重试: " + err.Error())
 		}
 	}()

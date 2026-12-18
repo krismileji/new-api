@@ -27,9 +27,14 @@ func applyChannelDailyCostOutboxProjection(ctx context.Context, client *redis.Cl
 	if len(rows) == 0 {
 		return nil
 	}
-	if err := projectChannelDailyCostOutboxRows(ctx, client, rows); err != nil {
+	// Bound the entire batch even when it spans multiple missing day keys.
+	batchCtx, batchCancel := context.WithTimeout(ctx, channelDailyCostRebuildTimeout+channelDailyCostOutboxDBOperationTimeout)
+	defer batchCancel()
+	if err := projectChannelDailyCostOutboxRows(batchCtx, client, rows); err != nil {
 		return err
 	}
+	ctx, cancel := context.WithTimeout(batchCtx, channelDailyCostOutboxDBOperationTimeout)
+	defer cancel()
 	if err := reconcileChannelBalanceCostEvents(ctx, client, rows); err != nil {
 		return err
 	}
@@ -44,10 +49,10 @@ func (runtime *ChannelDailyCostOutboxRuntime) recoverRedisCostProjections(ctx co
 	for ctx.Err() == nil {
 		opCtx, cancel := context.WithTimeout(ctx, channelDailyCostOutboxDBOperationTimeout)
 		rows, err := model.PendingChannelDailyCostProjections(opCtx, channelDailyCostOutboxBatchSize)
-		if err == nil {
-			err = applyChannelDailyCostOutboxProjection(opCtx, runtime.redisClient, rows)
-		}
 		cancel()
+		if err == nil {
+			err = applyChannelDailyCostOutboxProjection(ctx, runtime.redisClient, rows)
+		}
 		if err != nil {
 			return true, err
 		}

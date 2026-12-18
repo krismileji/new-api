@@ -22,12 +22,12 @@ import (
 	"gorm.io/gorm/logger"
 )
 
-// Frozen from 39485b5be, matching the deployed single-column projection index.
+// Frozen from f49c12620, before the standalone occurred_at index.
 type channelDailyCostProjectionLegacyOutbox struct {
 	Id                        int64  `gorm:"primaryKey"`
 	EventId                   string `gorm:"size:64;not null;uniqueIndex"`
 	ChannelId                 int    `gorm:"not null;index:idx_channel_daily_cost_outbox_pending,priority:2"`
-	OccurredAt                int64  `gorm:"not null"`
+	OccurredAt                int64  `gorm:"not null;index:idx_channel_daily_cost_outbox_projection_time,priority:2"`
 	CostNanoCNY               int64  `gorm:"not null"`
 	ProbeCostNanoCNY          int64  `gorm:"not null"`
 	GroupProbeCostNanoCNY     int64  `gorm:"not null"`
@@ -43,7 +43,7 @@ type channelDailyCostProjectionLegacyOutbox struct {
 	SourceKind                string `gorm:"size:32;not null;default:''"`
 	ProjectionEventId         string `gorm:"size:128;not null;default:''"`
 	ModelDetectionCostNanoCNY int64  `gorm:"not null;default:0"`
-	RedisProjectedAt          int64  `gorm:"not null;default:0;index:idx_channel_daily_cost_outbox_projection"`
+	RedisProjectedAt          int64  `gorm:"not null;default:0;index:idx_channel_daily_cost_outbox_projection;index:idx_channel_daily_cost_outbox_projection_time,priority:1"`
 	AttemptCount              int64  `gorm:"not null"`
 	NextAttemptAt             int64  `gorm:"not null;index:idx_channel_daily_cost_outbox_pending,priority:3"`
 	LeaseOwner                string `gorm:"size:128;not null;index"`
@@ -58,7 +58,7 @@ func (channelDailyCostProjectionLegacyOutbox) TableName() string {
 	return "channel_daily_cost_outboxes"
 }
 
-// The upstream v1.0.0-rc.35 release has options but no downstream cost outbox.
+// The upstream v1.0.0-rc.53 release has options but no downstream cost outbox.
 type channelDailyCostProjectionReleaseOption struct {
 	Key   string `gorm:"primaryKey"`
 	Value string
@@ -179,23 +179,29 @@ func openChannelDailyCostProjectionIndexDB(t *testing.T, engine string) (*gorm.D
 }
 
 func TestChannelDailyCostProjectionIndexMigration(t *testing.T) {
-	const indexName = "idx_channel_daily_cost_outbox_projection_time"
+	const projectionIndex = "idx_channel_daily_cost_outbox_projection_time"
+	const occurredIndex = "idx_channel_daily_cost_outbox_occurred_at"
 	for _, engine := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(engine, func(t *testing.T) {
-			for _, initialSchema := range []string{"fresh", "upstream-release", "downstream-upgrade", "operator-index"} {
+			for _, initialSchema := range []string{"fresh", "upstream-release", "legacy-upgrade", "downstream-upgrade", "operator-index"} {
 				t.Run(initialSchema, func(t *testing.T) {
 					db, statements := openChannelDailyCostProjectionIndexDB(t, engine)
 					if initialSchema == "upstream-release" {
 						require.NoError(t, db.AutoMigrate(&channelDailyCostProjectionReleaseOption{}))
 						require.NoError(t, db.Create(&channelDailyCostProjectionReleaseOption{Key: "SystemName", Value: "new-api"}).Error)
 					}
-					if initialSchema == "downstream-upgrade" || initialSchema == "operator-index" {
+					switch initialSchema {
+					case "legacy-upgrade", "downstream-upgrade", "operator-index":
 						require.NoError(t, db.AutoMigrate(&channelDailyCostProjectionLegacyOutbox{}))
-					} else {
+					default:
 						require.NoError(t, db.AutoMigrate(&ChannelDailyCostOutbox{}))
 					}
+					if initialSchema == "legacy-upgrade" {
+						// The earlier 39485b5be schema lacked only the composite index.
+						require.NoError(t, db.Migrator().DropIndex(&channelDailyCostProjectionLegacyOutbox{}, projectionIndex))
+					}
 					if initialSchema == "operator-index" {
-						statement := "CREATE INDEX idx_channel_daily_cost_outbox_projection_time ON channel_daily_cost_outboxes (redis_projected_at, occurred_at)"
+						statement := "CREATE INDEX idx_channel_daily_cost_outbox_occurred_at ON channel_daily_cost_outboxes (occurred_at)"
 						if engine == "mysql" {
 							statement += " ALGORITHM=INPLACE LOCK=NONE"
 						}
@@ -212,13 +218,17 @@ func TestChannelDailyCostProjectionIndexMigration(t *testing.T) {
 					}
 					require.NoError(t, db.Create(&rows).Error)
 					indexesBefore := channelDailyCostProjectionIndexes(t, db)
+					if initialSchema == "downstream-upgrade" {
+						require.Contains(t, indexesBefore, projectionIndex)
+						require.NotContains(t, indexesBefore, occurredIndex)
+					}
 					if engine == "sqlite" && initialSchema == "downstream-upgrade" {
 						statements.Reset()
 						require.NoError(t, db.AutoMigrate(&channelDailyCostProjectionLegacyOutbox{}))
 						t.Logf("旧模型重复迁移是否重建表：%t", strings.Contains(statements.String(), "DROP TABLE"))
 						assert.Equal(t, indexesBefore, channelDailyCostProjectionIndexes(t, db))
 					}
-					for pass := 0; pass < 2; pass++ {
+					for pass := range 2 {
 						statements.Reset()
 						require.NoError(t, db.AutoMigrate(&ChannelDailyCostOutbox{}))
 						// The existing SQLite driver rebuilds this table for its unique index.
@@ -227,20 +237,28 @@ func TestChannelDailyCostProjectionIndexMigration(t *testing.T) {
 							assert.NotRegexp(t, `(?i)\b(?:CREATE|ALTER|DROP)\s+(?:TABLE|INDEX|UNIQUE)\b`, statements.String(), "重复启动和已有运维索引不应触发 DDL")
 						}
 						indexesAfter := channelDailyCostProjectionIndexes(t, db)
-						require.Contains(t, indexesAfter, indexName)
-						assert.Equal(t, channelDailyCostProjectionIndexDefinition{Columns: []string{"redis_projected_at", "occurred_at"}}, indexesAfter[indexName])
+						require.Contains(t, indexesAfter, occurredIndex)
+						assert.Equal(t, channelDailyCostProjectionIndexDefinition{Columns: []string{"occurred_at"}}, indexesAfter[occurredIndex])
+						require.Contains(t, indexesAfter, projectionIndex)
+						assert.Equal(t, channelDailyCostProjectionIndexDefinition{Columns: []string{"redis_projected_at", "occurred_at"}}, indexesAfter[projectionIndex])
 						for name, definition := range indexesBefore {
 							assert.Equal(t, definition, indexesAfter[name], "已有索引 %s 必须保留", name)
 						}
 						expectedCount := len(indexesBefore)
-						if _, existed := indexesBefore[indexName]; !existed {
-							expectedCount++
+						for _, name := range []string{projectionIndex, occurredIndex} {
+							if _, existed := indexesBefore[name]; !existed {
+								expectedCount++
+							}
 						}
 						assert.Len(t, indexesAfter, expectedCount)
 						var stored []ChannelDailyCostOutbox
 						require.NoError(t, db.Order("id ASC").Find(&stored).Error)
 						assert.Equal(t, rows, stored, "迁移不得改变金额、投影状态、租约、重试或身份信息")
 					}
+					day := ChannelDailyCostDayStart(now)
+					var daily []ChannelDailyCostOutbox
+					require.NoError(t, db.Where("occurred_at >= ? AND occurred_at < ?", day, day+86400).Order("id ASC").Find(&daily).Error)
+					assert.Equal(t, rows[2:4], daily, "同秒发生的已记账和待记账成本均须保留")
 					pending, err := PendingChannelDailyCostProjections(context.Background(), 2)
 					require.NoError(t, err)
 					assert.Equal(t, []ChannelDailyCostOutbox{rows[1], rows[3]}, pending, "按 ID 分批，仅投递保留范围内未完成的事件")

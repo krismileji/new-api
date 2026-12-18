@@ -21,6 +21,10 @@ const channelMonitorReliableCostVersionField = "meta:reliable_cost_version"
 
 const channelMonitorReliableCostStatusKey = "channel_cost:v1:projection:status"
 
+const channelDailyCostRebuildTimeout = 10 * time.Second
+
+var errChannelDailyCostRebuilding = errors.New("渠道成本日汇总正在重建")
+
 type ChannelMonitorReliableCostStatus struct {
 	CheckedAt int64 `json:"checked_at"`
 	Pending   bool  `json:"pending"`
@@ -137,7 +141,7 @@ func applyChannelMonitorReliableCostDelta(fields map[string]string, state channe
 	return nil
 }
 
-func projectChannelDailyCostOutboxRows(ctx context.Context, client *redis.Client, rows []model.ChannelDailyCostOutbox) error {
+func projectChannelDailyCostOutboxRows(parent context.Context, client *redis.Client, rows []model.ChannelDailyCostOutbox) error {
 	if client == nil {
 		return ErrChannelMonitorRedisSharedProjectionUnavailable
 	}
@@ -146,6 +150,8 @@ func projectChannelDailyCostOutboxRows(ctx context.Context, client *redis.Client
 		day := model.ChannelDailyCostDayStart(row.OccurredAt)
 		byDay[day] = append(byDay[day], row)
 	}
+	ctx, cancel := context.WithTimeout(parent, channelDailyCostOutboxDBOperationTimeout)
+	defer cancel()
 	for day, batch := range byDay {
 		key := ChannelMonitorRedisCostDayKey(day)
 		stateKey := key + ":events"
@@ -158,9 +164,12 @@ func projectChannelDailyCostOutboxRows(ctx context.Context, client *redis.Client
 			return stateErr
 		}
 		if version != "1" || stateVersion != "1" {
-			if err := rebuildChannelMonitorReliableDailyCosts(ctx, client, day); err != nil {
+			cancel()
+			if err := rebuildChannelMonitorReliableDailyCosts(parent, client, day); err != nil {
 				return err
 			}
+			ctx, cancel = context.WithTimeout(parent, channelDailyCostOutboxDBOperationTimeout)
+			defer cancel()
 		}
 		applied := false
 		for attempt := 0; attempt < channelMonitorRedisSharedWriteRetries; attempt++ {
@@ -297,6 +306,8 @@ func rebuildChannelMonitorReliableDailyCosts(ctx context.Context, client *redis.
 	if client == nil || model.DB == nil {
 		return ErrChannelMonitorRedisSharedProjectionUnavailable
 	}
+	ctx, cancel := context.WithTimeout(ctx, channelDailyCostRebuildTimeout)
+	defer cancel()
 	key := ChannelMonitorRedisCostDayKey(day)
 	stateKey := key + ":events"
 	leaseKey := key + ":rebuild:lease"
@@ -306,11 +317,19 @@ func rebuildChannelMonitorReliableDailyCosts(ctx context.Context, client *redis.
 		return err
 	}
 	if !acquired {
-		return errors.New("渠道成本日汇总正在重建")
+		return errChannelDailyCostRebuilding
 	}
-	defer client.Eval(context.WithoutCancel(ctx), channelMonitorRedisLeaseReleaseScript, []string{leaseKey}, token)
+	// go-redis uses the outer Watch context for its deferred UNWATCH. Keep
+	// cleanup bounded and independent of the snapshot deadline. The WATCH
+	// command itself and all reads and writes still use the caller's context.
+	cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), channelDailyCostRebuildTimeout+channelDailyCostOutboxDBOperationTimeout)
+	defer cleanupCancel()
+	defer client.Eval(cleanupCtx, channelMonitorRedisLeaseReleaseScript, []string{leaseKey}, token)
 	for attempt := 0; attempt < channelMonitorRedisSharedWriteRetries; attempt++ {
-		err = client.Watch(ctx, func(tx *redis.Tx) error {
+		err = client.Watch(cleanupCtx, func(tx *redis.Tx) error {
+			if err := tx.Watch(ctx, key, stateKey, leaseKey).Err(); err != nil {
+				return err
+			}
 			var fields map[string]string
 			var rows []model.ChannelDailyCostOutbox
 			var tasks []model.ChannelTaskCostEvent
@@ -410,7 +429,7 @@ func rebuildChannelMonitorReliableDailyCosts(ctx context.Context, client *redis.
 				return nil
 			})
 			return err
-		}, key, stateKey, leaseKey)
+		})
 		if !errors.Is(err, redis.TxFailedErr) {
 			return err
 		}
@@ -432,13 +451,18 @@ func (runtime *ChannelDailyCostOutboxRuntime) runRedisProjection(ctx context.Con
 		opCtx, cancel := context.WithTimeout(ctx, channelDailyCostOutboxDBOperationTimeout)
 		day := model.ChannelDailyCostDayStart(time.Now().Unix())
 		version, err := runtime.redisClient.HGet(opCtx, ChannelMonitorRedisCostDayKey(day), channelMonitorReliableCostVersionField).Result()
+		cancel()
 		if errors.Is(err, redis.Nil) || err == nil && version != "1" {
-			err = rebuildChannelMonitorReliableDailyCosts(opCtx, runtime.redisClient, day)
+			err = rebuildChannelMonitorReliableDailyCosts(ctx, runtime.redisClient, day)
 			recoveryDue = true
 		}
-		cancel()
 		if err == nil && (recoveryDue || retry) {
 			recoveryDue, err = runtime.recoverRedisCostProjections(ctx)
+		}
+		if errors.Is(err, errChannelDailyCostRebuilding) {
+			// Another worker owns this day. Keep the pending heartbeat so
+			// stalled rebuilds still trigger the normal backlog alert.
+			recoveryDue, err = true, nil
 		}
 		status.Pending = recoveryDue || err != nil
 		status.Failed = err != nil
