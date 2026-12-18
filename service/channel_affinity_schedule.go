@@ -2,8 +2,63 @@ package service
 
 import (
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/gin-gonic/gin"
 )
+
+const strictAffinityBindingKey = "strict_affinity_binding"
+
+func selectSessionAffinity(c *gin.Context, modelName, usingGroup string, preferredID int, options model.ChannelSelectionOptions) (*model.Channel, string, bool) {
+	groups := []string{usingGroup}
+	if usingGroup == "auto" {
+		groups = GetRequestAutoGroups(c, common.GetContextKeyString(c, constant.ContextKeyUserGroup))
+	}
+	path := common.NormalizeRelayPath(c.Request.URL.Path)
+	options.Filters = GetChannelConstraints(c).Filters
+	exclusions := channelAffinityCooldownExclusions(modelName)
+	if RequestPolicy(c).SessionMode == "strict" {
+		observe := options.ObserveRouting
+		options.ObserveRouting = func(decision model.ChannelRoutingDecision) {
+			c.Set(strictAffinityBindingKey, decision)
+			if observe != nil {
+				observe(decision)
+			}
+		}
+	}
+	temporarilyUnavailable := false
+	for _, group := range groups {
+		selected, status, _ := model.SelectChannelSmartScheduleAffinity(group, modelName, preferredID, path, exclusions, options)
+		if selected == nil {
+			temporarilyUnavailable = temporarilyUnavailable || status == model.ChannelSmartScheduleAffinityTemporarilyUnavailable
+			continue
+		}
+		if usingGroup == "auto" {
+			common.SetContextKey(c, constant.ContextKeyAutoGroup, group)
+		}
+		MarkChannelAffinityUsed(c, group, selected.Id)
+		return selected, group, false
+	}
+	return nil, "", temporarilyUnavailable
+}
+
+// Admission may need another member after the first choice saturates. Keep
+// retries within the binding selected before admission, including its revision.
+func reselectStrictAffinityMember(param *RetryParam, binding model.ChannelRoutingDecision, options model.ChannelSelectionOptions) (*model.Channel, string, error) {
+	if param.TokenGroup != binding.Group && param.TokenGroup != "auto" {
+		return nil, binding.Group, nil
+	}
+	var decision model.ChannelRoutingDecision
+	options.ObserveRouting = func(d model.ChannelRoutingDecision) { decision = d }
+	channel, _, _ := model.SelectChannelSmartScheduleAffinity(binding.Group, param.ModelName, binding.ChannelID,
+		common.NormalizeRelayPath(param.RequestPath), channelAffinityCooldownExclusions(param.ModelName), options)
+	if channel == nil || decision.LogicalChannelID != binding.LogicalChannelID || decision.LogicalRevision != binding.LogicalRevision {
+		return nil, binding.Group, nil
+	}
+	observeChannelRouting(param.Ctx, param.IsRetry)(decision)
+	MarkChannelAffinityUsed(param.Ctx, binding.Group, channel.Id)
+	return channel, binding.Group, nil
+}
 
 func PreferredChannelAffinityStatus(
 	group string,
@@ -38,14 +93,4 @@ func channelAffinityCooldownExclusions(modelName string) map[int]struct{} {
 		excluded[channelID] = struct{}{}
 	}
 	return excluded
-}
-
-func ChannelRateLimitCooldownExclusionsForModels(models []string) map[string][]int {
-	result := make(map[string][]int, len(models))
-	for _, modelName := range models {
-		if _, loaded := result[modelName]; !loaded {
-			result[modelName] = channelRateLimitCooldownChannelIds(modelName, common.GetTimestamp())
-		}
-	}
-	return result
 }

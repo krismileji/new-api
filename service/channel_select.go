@@ -156,6 +156,10 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam, options ...model.ChannelS
 			RequestPath: common.NormalizeRelayPath(param.RequestPath),
 		})
 	}
+	if binding, found := common.GetContextKeyType[model.ChannelRoutingDecision](param.Ctx, strictAffinityBindingKey); found {
+		selectionOptions.Filters = filters
+		return reselectStrictAffinityMember(param, binding, selectionOptions)
+	}
 	affinityRetryOffset := param.Ctx.GetInt(ginKeyChannelAffinityRetryOffset)
 
 	if param.TokenGroup == "auto" {
@@ -395,67 +399,10 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 	var channel *model.Channel
 	var selectGroup string
 	if retry.GetRetry() == 0 {
-		selectionOptions := retry.SelectionOptions
 		if preferredChannelID, found := GetPreferredChannelByAffinity(c, modelName, usingGroup); found {
-			affinityUsable := false
-			affinityTemporarilyUnavailable := false
-			preferred, err := model.CacheGetChannel(preferredChannelID)
-			affinitySatisfied := false
-			if err == nil && preferred != nil && preferred.Status == common.ChannelStatusEnabled {
-				affinitySatisfied, _ = model.ChannelSatisfiesFilters(preferred, modelName, constraints.Filters)
-			}
-			if affinitySatisfied {
-				if usingGroup == "auto" {
-					userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
-					autoGroups := GetRequestAutoGroups(c, userGroup)
-					for _, g := range autoGroups {
-						if !model.IsChannelEnabledForGroupModel(g, modelName, preferred.Id) {
-							continue
-						}
-						affinityStatus := PreferredChannelAffinityStatus(
-							g, modelName, preferred.Id, common.NormalizeRelayPath(c.Request.URL.Path),
-							selectionOptions,
-						)
-						if affinityStatus == model.ChannelSmartScheduleAffinityTemporarilyUnavailable {
-							affinityTemporarilyUnavailable = true
-						}
-						if affinityStatus == model.ChannelSmartScheduleAffinityEligible {
-							selected, selectErr := SelectPreferredChannelAffinityMember(
-								g, modelName, preferred.Id, common.NormalizeRelayPath(c.Request.URL.Path), selectionOptions,
-							)
-							if selectErr != nil || selected == nil {
-								affinityTemporarilyUnavailable = true
-								continue
-							}
-							selectGroup = g
-							common.SetContextKey(c, constant.ContextKeyAutoGroup, g)
-							channel = selected
-							affinityUsable = true
-							MarkChannelAffinityUsed(c, g, selected.Id)
-							break
-						}
-					}
-				} else if model.IsChannelEnabledForGroupModel(usingGroup, modelName, preferred.Id) {
-					affinityStatus := PreferredChannelAffinityStatus(
-						usingGroup, modelName, preferred.Id, common.NormalizeRelayPath(c.Request.URL.Path),
-						selectionOptions,
-					)
-					affinityTemporarilyUnavailable = affinityStatus == model.ChannelSmartScheduleAffinityTemporarilyUnavailable
-					if affinityStatus == model.ChannelSmartScheduleAffinityEligible {
-						selected, selectErr := SelectPreferredChannelAffinityMember(
-							usingGroup, modelName, preferred.Id, common.NormalizeRelayPath(c.Request.URL.Path), selectionOptions,
-						)
-						if selectErr != nil || selected == nil {
-							affinityTemporarilyUnavailable = true
-						} else {
-							channel = selected
-							selectGroup = usingGroup
-							affinityUsable = true
-							MarkChannelAffinityUsed(c, usingGroup, selected.Id)
-						}
-					}
-				}
-			}
+			var affinityTemporarilyUnavailable bool
+			channel, selectGroup, affinityTemporarilyUnavailable = selectSessionAffinity(c, modelName, usingGroup, preferredChannelID, retry.SelectionOptions)
+			affinityUsable := channel != nil
 			if !affinityUsable && !affinityTemporarilyUnavailable && !ShouldKeepChannelAffinityOnChannelDisabled() {
 				ClearCurrentChannelAffinityCache(c)
 			}

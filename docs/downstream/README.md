@@ -15,7 +15,7 @@
 | --- | --- |
 | [API 密钥排序与并发](integration-guide.md#api-密钥排序与并发) | 全量字段排序、持久化拖拽排序、当前请求并发与手动刷新 |
 | [渠道监控](channel-monitor/README.md) | 上游同步与账户、自动任务、变量、余额预估、成本、利润与分析、智能调度与失败样本、探测和共享限流 |
-| [逻辑归组](channel-logical-group/README.md) | 多个物理渠道共享调度和状态探测身份 |
+| [逻辑归组](channel-logical-group/README.md) | 多个物理渠道共享调度和状态探测身份，严格会话亲和在组内选择可用成员 |
 | [使用日志](usage-logs/README.md) | 用户侧预览、管理员诊断范围、脱敏和费用来源展示 |
 | [中继可靠性](relay-reliability/README.md) | 失败切换、渠道监控中的零用量重试开关与优先流式输出、快速失败重试、429 原渠道原 Key 重试、错误与响应模型诊断和响应头超时 |
 | [管理员分组访问](admin-group-access/README.md) | 管理员可用分组及模型广场的权限过滤 |

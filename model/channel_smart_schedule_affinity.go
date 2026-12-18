@@ -1,11 +1,11 @@
 package model
 
 import (
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 )
 
@@ -26,51 +26,8 @@ func ChannelSmartScheduleAffinityEligibility(
 	requestPath string,
 	options ...ChannelSelectionOptions,
 ) ChannelSmartScheduleAffinityStatus {
-	group = strings.TrimSpace(group)
-	requestModelName := strings.TrimSpace(modelName)
-	modelNames := channelSmartScheduleRouteModelNames(requestModelName)
-	if group == "" || len(modelNames) == 0 || channelId <= 0 {
-		return ChannelSmartScheduleAffinityInvalid
-	}
-
-	trafficPolicy := currentChannelSmartScheduleTrafficPolicy()
-	if trafficPolicy == nil || !trafficPolicy.managesAnyPool(group, modelNames) {
-		paused, err := channelSmartScheduleAffinityRoutePaused(group, modelNames, channelId)
-		if err != nil {
-			return ChannelSmartScheduleAffinityTemporarilyUnavailable
-		}
-		if paused {
-			return ChannelSmartScheduleAffinityTemporarilyUnavailable
-		}
-		channel, err := CacheGetChannel(channelId)
-		if err != nil || channel == nil || channel.Status != common.ChannelStatusEnabled {
-			return ChannelSmartScheduleAffinityInvalid
-		}
-		if requestPath != "" && channel.Type == constant.ChannelTypeAdvancedCustom {
-			config := channel.GetOtherSettings().AdvancedCustom
-			if config == nil || !config.SupportsPathForModel(requestPath, requestModelName) {
-				return ChannelSmartScheduleAffinityInvalid
-			}
-		}
-		if !IsChannelEnabledForGroupModel(group, requestModelName, channelId) {
-			return ChannelSmartScheduleAffinityInvalid
-		}
-		return ChannelSmartScheduleAffinityEligible
-	}
-
-	selectionOptions := channelSelectionOptions(options)
-	if common.MemoryCacheEnabled && channelSmartScheduleRefreshWorkerIsStarted() &&
-		!channelSmartScheduleRouteSnapshotUsable(time.Now()) {
-		return ChannelSmartScheduleAffinityTemporarilyUnavailable
-	}
-	if !common.MemoryCacheEnabled {
-		return channelSmartScheduleAffinityEligibilityFromDatabase(
-			group, requestModelName, modelNames, channelId, requestPath, selectionOptions, trafficPolicy,
-		)
-	}
-	return channelSmartScheduleAffinityEligibilityFromCache(
-		group, requestModelName, modelNames, channelId, requestPath, selectionOptions, trafficPolicy,
-	)
+	_, status, _ := resolveChannelSmartScheduleAffinity(group, modelName, channelId, requestPath, channelSelectionOptions(options), false)
+	return status
 }
 
 // ChannelSmartScheduleAffinityCandidateEligibilityExcluding checks the
@@ -84,50 +41,10 @@ func ChannelSmartScheduleAffinityCandidateEligibilityExcluding(
 	excludedChannelIDs map[int]struct{},
 	options ...ChannelSelectionOptions,
 ) ChannelSmartScheduleAffinityStatus {
-	selectionOptions := channelSelectionOptions(options)
-	selectionOptions.ExcludedChannelIds = append([]int(nil), selectionOptions.ExcludedChannelIds...)
-	for id := range excludedChannelIDs {
-		selectionOptions.ExcludedChannelIds = append(selectionOptions.ExcludedChannelIds, id)
-	}
-	options = []ChannelSelectionOptions{selectionOptions}
-	identity, err := ResolveChannelLogicalIdentity(preferredChannelID)
-	if err != nil {
-		return ChannelSmartScheduleAffinityInvalid
-	}
-	trafficPolicy := currentChannelSmartScheduleTrafficPolicy()
-	if identity.Revision == 0 ||
-		trafficPolicy == nil || !trafficPolicy.managesAnyPool(group, channelSmartScheduleRouteModelNames(modelName)) {
-		if _, excluded := excludedChannelIDs[preferredChannelID]; excluded {
-			return ChannelSmartScheduleAffinityTemporarilyUnavailable
-		}
-		return ChannelSmartScheduleAffinityEligibility(
-			group, modelName, preferredChannelID, requestPath, options...,
-		)
-	}
-	snapshot, err := GetLogicalChannelSelectionSnapshot(identity)
-	if err != nil {
-		return ChannelSmartScheduleAffinityTemporarilyUnavailable
-	}
-	temporarilyUnavailable := false
-	for _, member := range snapshot.Members {
-		if _, excluded := excludedChannelIDs[member.ChannelID]; excluded {
-			temporarilyUnavailable = true
-			continue
-		}
-		status := ChannelSmartScheduleAffinityEligibility(
-			group, modelName, member.ChannelID, requestPath, options...,
-		)
-		if status == ChannelSmartScheduleAffinityEligible {
-			return ChannelSmartScheduleAffinityEligible
-		}
-		if status == ChannelSmartScheduleAffinityTemporarilyUnavailable {
-			temporarilyUnavailable = true
-		}
-	}
-	if temporarilyUnavailable {
-		return ChannelSmartScheduleAffinityTemporarilyUnavailable
-	}
-	return ChannelSmartScheduleAffinityInvalid
+	selection := channelSelectionOptions(options)
+	selection.ObserveRouting = nil
+	_, status, _ := SelectChannelSmartScheduleAffinity(group, modelName, preferredChannelID, requestPath, excludedChannelIDs, selection)
+	return status
 }
 
 // SelectChannelSmartScheduleAffinityMember keeps affinity at the logical
@@ -158,113 +75,151 @@ func SelectChannelSmartScheduleAffinityMemberExcluding(
 	excludedChannelIDs map[int]struct{},
 	options ...ChannelSelectionOptions,
 ) (*Channel, error) {
-	trafficPolicy := currentChannelSmartScheduleTrafficPolicy()
-	managed := trafficPolicy != nil && trafficPolicy.managesAnyPool(group, channelSmartScheduleRouteModelNames(modelName))
-	if common.MemoryCacheEnabled && managed {
-		if channelSmartScheduleRefreshWorkerIsStarted() && !channelSmartScheduleRouteSnapshotUsable(time.Now()) {
-			return nil, ErrChannelSmartScheduleRouteSnapshotUnavailable
-		}
-		selectionOptions := channelSelectionOptions(options)
-		selectionOptions.ExcludedChannelIds = append([]int(nil), selectionOptions.ExcludedChannelIds...)
+	selected, _, err := SelectChannelSmartScheduleAffinity(group, modelName, preferredChannelID, requestPath, excludedChannelIDs, channelSelectionOptions(options))
+	return selected, err
+}
+
+// SelectChannelSmartScheduleAffinity returns the selected member and the
+// binding's availability from one filtered pool. A temporary failure must
+// preserve the session binding for the next request.
+func SelectChannelSmartScheduleAffinity(
+	group, modelName string, preferredChannelID int, requestPath string,
+	excludedChannelIDs map[int]struct{}, options ChannelSelectionOptions,
+) (*Channel, ChannelSmartScheduleAffinityStatus, error) {
+	if len(excludedChannelIDs) > 0 {
+		options.ExcludedChannelIds = slices.Clone(options.ExcludedChannelIds)
 		for id := range excludedChannelIDs {
-			selectionOptions.ExcludedChannelIds = append(selectionOptions.ExcludedChannelIds, id)
+			options.ExcludedChannelIds = append(options.ExcludedChannelIds, id)
 		}
-		selectionOptions.Filters = append([]dto.ChannelFilter(nil), selectionOptions.Filters...)
-		if requestPath != "" {
-			selectionOptions.Filters = append(selectionOptions.Filters, dto.ChannelFilter{Kind: dto.FilterRequestPath, RequestPath: requestPath})
+	}
+	return resolveChannelSmartScheduleAffinity(group, modelName, preferredChannelID, requestPath, options, true)
+}
+
+type channelAffinityPool struct {
+	routes   []channelSmartScheduleCachedRoute
+	runtime  *LogicalChannelRuntimeSnapshot
+	channels map[int]*Channel
+	known    bool
+}
+
+func resolveChannelSmartScheduleAffinity(
+	group, modelName string, preferredID int, requestPath string,
+	options ChannelSelectionOptions, selectMember bool,
+) (*Channel, ChannelSmartScheduleAffinityStatus, error) {
+	group, modelName = strings.TrimSpace(group), strings.TrimSpace(modelName)
+	modelNames := channelSmartScheduleRouteModelNames(modelName)
+	if group == "" || len(modelNames) == 0 || preferredID <= 0 {
+		return nil, ChannelSmartScheduleAffinityInvalid, ErrLogicalChannelSelectionNoAvailableMembers
+	}
+	if requestPath != "" && requestPathFromChannelFilters(options.Filters) != requestPath {
+		options.Filters = append(slices.Clone(options.Filters), dto.ChannelFilter{Kind: dto.FilterRequestPath, RequestPath: requestPath})
+	}
+	trafficPolicy := currentChannelSmartScheduleTrafficPolicy()
+	if trafficPolicy == nil || !trafficPolicy.managesAnyPool(group, modelNames) {
+		if slices.Contains(options.ExcludedChannelIds, preferredID) {
+			return nil, ChannelSmartScheduleAffinityTemporarilyUnavailable, ErrLogicalChannelSelectionNoAvailableMembers
+		}
+		paused, err := channelSmartScheduleAffinityRoutePaused(group, modelNames, preferredID)
+		if err != nil || paused {
+			return nil, ChannelSmartScheduleAffinityTemporarilyUnavailable, ErrLogicalChannelSelectionNoAvailableMembers
+		}
+		channel, err := CacheGetChannel(preferredID)
+		if err != nil || channel == nil || channel.Status != common.ChannelStatusEnabled {
+			return nil, ChannelSmartScheduleAffinityInvalid, ErrLogicalChannelSelectionNoAvailableMembers
+		}
+		matches, _ := ChannelSatisfiesFilters(channel, modelName, options.Filters)
+		if !matches || !IsChannelEnabledForGroupModel(group, modelName, preferredID) {
+			return nil, ChannelSmartScheduleAffinityInvalid, ErrLogicalChannelSelectionNoAvailableMembers
+		}
+		if selectMember {
+			recordChannelRoutingDecision(options, channelSmartScheduleCachedRoute{channelId: preferredID}, preferredID, group, modelName, "affinity", false)
+		}
+		return channel, ChannelSmartScheduleAffinityEligible, nil
+	}
+
+	cached := common.MemoryCacheEnabled
+	var identity LogicalChannelIdentity
+	if cached {
+		if channelSmartScheduleRefreshWorkerIsStarted() && !channelSmartScheduleRouteSnapshotUsable(time.Now()) {
+			return nil, ChannelSmartScheduleAffinityTemporarilyUnavailable, ErrChannelSmartScheduleRouteSnapshotUnavailable
 		}
 		channelSyncLock.RLock()
 		defer channelSyncLock.RUnlock()
-		if IsLogicalChannelGroupingEnabled() && logicalChannelRuntimeCache == nil &&
-			channelSmartScheduleRouteNeedsRuntime(group, channelSmartScheduleRouteModelNames(modelName)) {
-			return nil, ErrLogicalChannelRuntimeUnavailable
+		if channelSmartScheduleRouteCache == nil {
+			return nil, ChannelSmartScheduleAffinityTemporarilyUnavailable, ErrChannelSmartScheduleRouteSnapshotUnavailable
 		}
-		preferredLogicalID := int64(0)
-		if IsLogicalChannelGroupingEnabled() && logicalChannelRuntimeCache != nil {
-			identity := logicalChannelRuntimeCache.Channels[preferredChannelID]
-			if identity.Revision > 0 {
-				preferredLogicalID = identity.LogicalChannelID
+		if selectMember && IsLogicalChannelGroupingEnabled() {
+			if logicalChannelRuntimeCache == nil && channelSmartScheduleRouteNeedsRuntime(group, modelNames) {
+				return nil, ChannelSmartScheduleAffinityTemporarilyUnavailable, ErrLogicalChannelRuntimeUnavailable
+			}
+			identity, _ = identityFromRuntimeSnapshot(logicalChannelRuntimeCache, preferredID)
+		}
+	} else if selectMember && IsLogicalChannelGroupingEnabled() {
+		var err error
+		identity, err = ResolveChannelLogicalIdentity(preferredID)
+		if err != nil {
+			return nil, ChannelSmartScheduleAffinityInvalid, err
+		}
+	}
+
+	known := identity.Revision > 0 || slices.Contains(options.ExcludedChannelIds, preferredID)
+	for _, poolModel := range modelNames {
+		managed := trafficPolicy.managesPool(group, poolModel)
+		var pool channelAffinityPool
+		if cached {
+			pool.channels, pool.runtime = channelsIDM, logicalChannelRuntimeCache
+			raw := channelSmartScheduleRouteCache[group][poolModel]
+			for _, route := range raw {
+				if route.channelId == preferredID && (!managed || route.participates) {
+					pool.known = true
+					break
+				}
+			}
+			pool.routes = prepareChannelSmartScheduleCachedRoutes(raw, group, poolModel, modelName, requestPath, options, trafficPolicy, false, managed)
+		} else {
+			var err error
+			pool, err = channelAffinityDatabasePool(group, modelName, poolModel, preferredID, options, trafficPolicy)
+			if err != nil {
+				return nil, ChannelSmartScheduleAffinityTemporarilyUnavailable, err
 			}
 		}
-		for _, poolModel := range channelSmartScheduleRouteModelNames(modelName) {
-			poolManaged := trafficPolicy.managesPool(group, poolModel)
-			routes := prepareChannelSmartScheduleCachedRoutes(channelSmartScheduleRouteCache[group][poolModel],
-				group, poolModel, modelName, requestPath, selectionOptions, trafficPolicy, false, poolManaged)
-			if len(routes) == 0 {
-				continue
+		known = known || pool.known
+		if len(pool.routes) == 0 {
+			continue
+		}
+		if !selectMember {
+			// Same-channel retries require the exact physical member.
+			status := channelSmartScheduleCandidateAffinityStatus(pool.routes, preferredID, managed)
+			if status == ChannelSmartScheduleAffinityInvalid && known {
+				status = ChannelSmartScheduleAffinityTemporarilyUnavailable
 			}
-			for _, route := range routes {
-				matches := route.logicalChannelID == 0 && route.channelId == preferredChannelID ||
-					preferredLogicalID > 0 && route.logicalChannelID == preferredLogicalID
-				if !matches {
+			return nil, status, nil
+		}
+		for _, route := range pool.routes {
+			if route.logicalChannelID == 0 {
+				if route.channelId != preferredID {
 					continue
 				}
-				memberID, err := selectLogicalSmartScheduleMemberID(route, logicalChannelRuntimeCache)
-				if err != nil {
-					return nil, err
-				}
-				if channelSmartScheduleCandidateAffinityStatus(routes, memberID, poolManaged) != ChannelSmartScheduleAffinityEligible {
-					return nil, ErrLogicalChannelSelectionNoAvailableMembers
-				}
-				recordChannelRoutingDecision(selectionOptions, route, memberID, group, poolModel, "affinity", true)
-				return channelsIDM[memberID], nil
+			} else if identity.Revision == 0 || route.logicalChannelID != identity.LogicalChannelID || route.logicalRevision != identity.Revision {
+				continue
 			}
-			break
+			memberID, err := selectLogicalSmartScheduleMemberID(route, pool.runtime)
+			if err != nil {
+				return nil, ChannelSmartScheduleAffinityTemporarilyUnavailable, err
+			}
+			if channelSmartScheduleCandidateAffinityStatus(pool.routes, memberID, managed) != ChannelSmartScheduleAffinityEligible {
+				return nil, ChannelSmartScheduleAffinityTemporarilyUnavailable, ErrLogicalChannelSelectionNoAvailableMembers
+			}
+			recordChannelRoutingDecision(options, route, memberID, group, poolModel, "affinity", cached)
+			return pool.channels[memberID], ChannelSmartScheduleAffinityEligible, nil
 		}
-		return nil, ErrLogicalChannelSelectionNoAvailableMembers
+		// An exact model pool with candidates takes precedence over aliases.
+		break
 	}
-	if ChannelSmartScheduleAffinityCandidateEligibilityExcluding(
-		group, modelName, preferredChannelID, requestPath, excludedChannelIDs, options...,
-	) != ChannelSmartScheduleAffinityEligible {
-		return nil, ErrLogicalChannelSelectionNoAvailableMembers
+	if known {
+		return nil, ChannelSmartScheduleAffinityTemporarilyUnavailable, ErrLogicalChannelSelectionNoAvailableMembers
 	}
-	identity, err := ResolveChannelLogicalIdentity(preferredChannelID)
-	if err != nil {
-		return nil, err
-	}
-	if identity.Revision == 0 ||
-		trafficPolicy == nil || !trafficPolicy.managesAnyPool(group, channelSmartScheduleRouteModelNames(modelName)) {
-		if _, excluded := excludedChannelIDs[preferredChannelID]; excluded {
-			return nil, ErrLogicalChannelSelectionNoAvailableMembers
-		}
-		recordChannelRoutingDecision(channelSelectionOptions(options), channelSmartScheduleCachedRoute{channelId: preferredChannelID},
-			preferredChannelID, group, modelName, "affinity", false)
-		return CacheGetChannel(preferredChannelID)
-	}
-	snapshot, err := GetLogicalChannelSelectionSnapshot(identity)
-	if err != nil {
-		return nil, err
-	}
-	selectionOptions := channelSelectionOptions(options)
-	selectionOptions.ExcludedChannelIds = append([]int(nil), selectionOptions.ExcludedChannelIds...)
-	for id := range excludedChannelIDs {
-		selectionOptions.ExcludedChannelIds = append(selectionOptions.ExcludedChannelIds, id)
-	}
-	availability := make([]LogicalChannelMemberAvailability, 0, len(snapshot.Members))
-	for _, member := range snapshot.Members {
-		status := ChannelSmartScheduleAffinityEligibility(
-			group, modelName, member.ChannelID, requestPath, selectionOptions,
-		)
-		_, excluded := excludedChannelIDs[member.ChannelID]
-		availability = append(availability, LogicalChannelMemberAvailability{
-			ChannelID: member.ChannelID, Weight: member.Weight,
-			Available: status == ChannelSmartScheduleAffinityEligible && !excluded,
-		})
-	}
-	channelID, err := SelectLogicalChannelMember(snapshot, availability, nil)
-	if err != nil {
-		return nil, err
-	}
-	candidateID := channelID
-	for _, member := range availability {
-		if member.Available && member.ChannelID < candidateID {
-			candidateID = member.ChannelID
-		}
-	}
-	recordChannelRoutingDecision(selectionOptions, channelSmartScheduleCachedRoute{channelId: candidateID,
-		logicalChannelID: identity.LogicalChannelID, logicalRevision: identity.Revision},
-		channelID, group, modelName, "affinity", false)
-	return CacheGetChannel(channelID)
+	return nil, ChannelSmartScheduleAffinityInvalid, ErrLogicalChannelSelectionNoAvailableMembers
 }
 
 func channelSmartScheduleAffinityRoutePaused(
@@ -305,130 +260,69 @@ func channelSmartScheduleAffinityRoutePaused(
 	return false, nil
 }
 
-func channelSmartScheduleAffinityEligibilityFromDatabase(
-	group string,
-	requestModelName string,
-	modelNames []string,
-	channelId int,
-	requestPath string,
+func channelAffinityDatabasePool(
+	group, requestModelName, candidateModel string,
+	channelID int,
 	selectionOptions ChannelSelectionOptions,
 	trafficPolicy *channelSmartScheduleTrafficPolicy,
-) ChannelSmartScheduleAffinityStatus {
-	knownRoute := false
-	selectionOptions.Filters = append([]dto.ChannelFilter(nil), selectionOptions.Filters...)
-	if requestPath != "" {
-		selectionOptions.Filters = append(selectionOptions.Filters, dto.ChannelFilter{Kind: dto.FilterRequestPath, RequestPath: requestPath})
+) (channelAffinityPool, error) {
+	var pool channelAffinityPool
+	var abilities []Ability
+	if err := DB.Where(&Ability{Group: group, Model: candidateModel, Enabled: true}).Find(&abilities).Error; err != nil {
+		return pool, err
 	}
-	for _, candidateModel := range modelNames {
-		managedPool := trafficPolicy.managesPool(group, candidateModel)
-		var abilities []Ability
-		if err := DB.Where(&Ability{Group: group, Model: candidateModel, Enabled: true}).Find(&abilities).Error; err != nil {
-			return ChannelSmartScheduleAffinityTemporarilyUnavailable
-		}
-		var err error
-		abilities, err = filterChannelSmartScheduleParticipatingAbilities(abilities, group, candidateModel, trafficPolicy)
-		if err != nil {
-			return ChannelSmartScheduleAffinityTemporarilyUnavailable
-		}
-		if len(abilities) == 0 {
-			continue
-		}
-		knownRoute = knownRoute || containsAbilityChannel(abilities, channelId)
-		channelIDs := make([]int, 0, len(abilities))
-		for _, ability := range abilities {
-			channelIDs = append(channelIDs, ability.ChannelId)
-		}
-		paused, err := loadActiveChannelSmartSchedulePausedChannelIds(DB, group, candidateModel, channelIDs, common.GetTimestamp())
-		if err != nil {
-			return ChannelSmartScheduleAffinityTemporarilyUnavailable
-		}
-		var channels []Channel
-		if err := DB.Where("id IN ? AND status = ?", channelIDs, common.ChannelStatusEnabled).Find(&channels).Error; err != nil {
-			return ChannelSmartScheduleAffinityTemporarilyUnavailable
-		}
-		channelByID := make(map[int]*Channel, len(channels))
-		for index := range channels {
-			channel := &channels[index]
-			if matches, _ := ChannelSatisfiesFilters(channel, requestModelName, selectionOptions.Filters); matches {
-				channelByID[channel.Id] = channel
-			}
-		}
-		allowedIDs := filterChannelIDsBySelectionOptions(channelIDs, selectionOptions)
-		allowed := make(map[int]bool, len(allowedIDs))
-		for _, id := range allowedIDs {
-			allowed[id] = true
-		}
-		available := make([]Ability, 0, len(abilities))
-		for _, ability := range abilities {
-			_, isPaused := paused[ability.ChannelId]
-			if allowed[ability.ChannelId] && !isPaused && channelByID[ability.ChannelId] != nil {
-				available = append(available, ability)
-			}
-		}
-		routes, _, err := channelSmartScheduleDatabaseRoutes(available, channelByID, group, candidateModel, trafficPolicy)
-		if err != nil {
-			return ChannelSmartScheduleAffinityTemporarilyUnavailable
-		}
-		routes = filterChannelSmartScheduleParticipatingCachedRoutes(routes, group, candidateModel, trafficPolicy)
-		routes = filterChannelSmartScheduleStableCachedRoutes(routes, group, candidateModel, trafficPolicy, false)
-		routes = filterChannelSmartScheduleRequestLimits(routes, selectionOptions)
-		if len(routes) == 0 {
-			continue
-		}
-		status := channelSmartScheduleCandidateAffinityStatus(routes, channelId, managedPool)
-		if status == ChannelSmartScheduleAffinityInvalid && knownRoute {
-			return ChannelSmartScheduleAffinityTemporarilyUnavailable
-		}
-		return status
+	var err error
+	abilities, err = filterChannelSmartScheduleParticipatingAbilities(abilities, group, candidateModel, trafficPolicy)
+	if err != nil {
+		return pool, err
 	}
-	if knownRoute {
-		return ChannelSmartScheduleAffinityTemporarilyUnavailable
+	if len(abilities) == 0 {
+		return pool, nil
 	}
-	return ChannelSmartScheduleAffinityInvalid
-}
-
-func channelSmartScheduleAffinityEligibilityFromCache(
-	group string,
-	requestModelName string,
-	modelNames []string,
-	channelId int,
-	requestPath string,
-	selectionOptions ChannelSelectionOptions,
-	trafficPolicy *channelSmartScheduleTrafficPolicy,
-) ChannelSmartScheduleAffinityStatus {
-	selectionOptions.Filters = append([]dto.ChannelFilter(nil), selectionOptions.Filters...)
-	if requestPath != "" {
-		selectionOptions.Filters = append(selectionOptions.Filters, dto.ChannelFilter{Kind: dto.FilterRequestPath, RequestPath: requestPath})
+	pool.known = containsAbilityChannel(abilities, channelID)
+	channelIDs := make([]int, 0, len(abilities))
+	for _, ability := range abilities {
+		channelIDs = append(channelIDs, ability.ChannelId)
 	}
-	channelSyncLock.RLock()
-	defer channelSyncLock.RUnlock()
-	if channelSmartScheduleRouteCache == nil {
-		return ChannelSmartScheduleAffinityTemporarilyUnavailable
+	paused, err := loadActiveChannelSmartSchedulePausedChannelIds(DB, group, candidateModel, channelIDs, common.GetTimestamp())
+	if err != nil {
+		return pool, err
 	}
-	knownRoute := false
-	for _, candidateModel := range modelNames {
-		managedPool := trafficPolicy.managesPool(group, candidateModel)
-		pool := channelSmartScheduleRouteCache[group][candidateModel]
-		for _, route := range pool {
-			if route.channelId == channelId && (!managedPool || route.participates) {
-				knownRoute = true
-			}
+	var channels []Channel
+	if err := DB.Where("id IN ? AND status = ?", channelIDs, common.ChannelStatusEnabled).Find(&channels).Error; err != nil {
+		return pool, err
+	}
+	channelByID := make(map[int]*Channel, len(channels))
+	for index := range channels {
+		channel := &channels[index]
+		if matches, _ := ChannelSatisfiesFilters(channel, requestModelName, selectionOptions.Filters); matches {
+			channelByID[channel.Id] = channel
 		}
-		routes := prepareChannelSmartScheduleCachedRoutes(pool, group, candidateModel,
-			requestModelName, requestPath, selectionOptions, trafficPolicy, false, managedPool)
-		if len(routes) == 0 {
-			continue
-		}
-		status := channelSmartScheduleCandidateAffinityStatus(routes, channelId, managedPool)
-		if status == ChannelSmartScheduleAffinityInvalid && knownRoute {
-			return ChannelSmartScheduleAffinityTemporarilyUnavailable
-		}
-		return status
 	}
-	if knownRoute {
-		return ChannelSmartScheduleAffinityTemporarilyUnavailable
+	allowedIDs := filterChannelIDsBySelectionOptions(channelIDs, selectionOptions)
+	allowed := make(map[int]bool, len(allowedIDs))
+	for _, id := range allowedIDs {
+		allowed[id] = true
 	}
-	return ChannelSmartScheduleAffinityInvalid
+	available := make([]Ability, 0, len(abilities))
+	for _, ability := range abilities {
+		_, isPaused := paused[ability.ChannelId]
+		if allowed[ability.ChannelId] && !isPaused && channelByID[ability.ChannelId] != nil {
+			available = append(available, ability)
+		}
+	}
+	routes, runtime, err := channelSmartScheduleDatabaseRoutes(available, channelByID, group, candidateModel, trafficPolicy)
+	if err != nil {
+		return pool, err
+	}
+	routes = filterChannelSmartScheduleParticipatingCachedRoutes(routes, group, candidateModel, trafficPolicy)
+	routes = filterChannelSmartScheduleStableCachedRoutes(routes, group, candidateModel, trafficPolicy, false)
+	routes = filterChannelSmartScheduleRequestLimits(routes, selectionOptions)
+	if len(routes) == 0 {
+		return pool, nil
+	}
+	pool.routes, pool.runtime, pool.channels = routes, runtime, channelByID
+	return pool, nil
 }
 
 // Affinity may retain a member only while its effective candidate is in the
