@@ -4,9 +4,11 @@ import userEvent from '@testing-library/user-event'
 import { afterEach, expect, test } from 'vitest'
 
 import { api } from '@/lib/api'
+import { useChannelMonitorPrivacyStore } from '@/stores/channel-monitor-privacy-store'
 
 import { ChannelMonitor } from '../../index'
 import type { ChannelStatusProbeChannel } from '../../types'
+import type { ChannelPassiveView } from '../../types-passive'
 import { ChannelStatusProbeView } from '../channel-status-probe-view'
 
 const originalAdapter = api.defaults.adapter
@@ -15,6 +17,7 @@ let client: QueryClient
 afterEach(() => {
   api.defaults.adapter = originalAdapter
   client?.clear()
+  useChannelMonitorPrivacyStore.setState({ enabled: false })
   localStorage.clear()
 })
 
@@ -123,6 +126,57 @@ test('批量提交显示失败渠道及原因，重试仅提交失败渠道', as
     '/api/channel_monitor/status/channel/2/run',
     '/api/channel_monitor/status/channel/2/run',
   ])
+})
+
+test('分组视图开启截图隐私后收起业务周期卡片和已打开的历史弹窗', async () => {
+  const item: ChannelPassiveView = {
+    target: {
+      id: 'member-17',
+      scope: 'group_member',
+      channel_id: 17,
+      group_name: '私有分组',
+      model_name: 'test-model',
+      interval_seconds: 60,
+      config_revision: 1,
+      effective_at: 1,
+    },
+    periods: [],
+  }
+  api.defaults.adapter = async (config) => {
+    const responses: Record<string, unknown> = {
+      '/api/channel_monitor/': { channels: [], groups: [] },
+      '/api/channel_monitor/passive': { items: [item], total: 1, page: 1 },
+      '/api/channel_monitor/passive/member-17/versions': [item.target],
+      '/api/channel_monitor/passive/member-17/history': item,
+    }
+    const data = responses[config.url ?? '']
+    if (!data) throw new Error('offline')
+    return {
+      config,
+      status: 200,
+      statusText: 'OK',
+      headers: {},
+      data: { success: true, data },
+    }
+  }
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  render(
+    <QueryClientProvider client={client}>
+      <ChannelMonitor />
+    </QueryClientProvider>
+  )
+  const user = userEvent.setup()
+  await user.click(await screen.findByRole('tab', { name: /分组/ }))
+  expect(await screen.findByText(/私有分组 · 渠道 17/)).toBeVisible()
+  await user.click(screen.getByRole('button', { name: '查看历史汇总' }))
+  const history = await screen.findByRole('dialog', { name: /业务周期历史/ })
+  act(() => useChannelMonitorPrivacyStore.getState().setEnabled(true))
+  expect(history).not.toBeInTheDocument()
+  expect(screen.queryByText(/私有分组 · 渠道 17/)).not.toBeInTheDocument()
+  expect(screen.queryByText('查看历史汇总')).not.toBeInTheDocument()
+  await user.click(screen.getByRole('button', { name: '显示敏感信息' }))
+  expect(await screen.findByText(/私有分组 · 渠道 17/)).toBeVisible()
+  expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
 })
 
 test('刷新失败保留时间提示，编辑设置不因总览刷新而丢失', async () => {

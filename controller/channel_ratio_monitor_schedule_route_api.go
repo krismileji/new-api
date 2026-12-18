@@ -97,13 +97,9 @@ func getChannelMonitorSmartScheduleRoutes(
 		common.ApiError(c, err)
 		return
 	}
-	routeModels := make([]string, 0, len(routes))
-	for _, route := range routes {
-		routeModels = append(routeModels, route.Model)
-	}
-	cooldowns := service.ChannelRateLimitCooldownExclusionsForModels(routeModels)
+	rateLimits := service.LoadChannelRateLimitMonitorSnapshot(c.Request.Context())
 	routes, runtimeViews, routeSnapshotStatus, err := model.GetChannelSmartScheduleMonitorRuntimeSnapshot(
-		c.Request.Context(), routes, cooldowns,
+		c.Request.Context(), routes, rateLimits.CooldownExclusions(routes),
 	)
 	if err != nil {
 		common.ApiError(c, err)
@@ -139,7 +135,7 @@ func getChannelMonitorSmartScheduleRoutes(
 		routes[index].EconomicRole = economics.EconomicRole
 	}
 	stabilityWindowMinutes := settings.SmartScheduleGroupPolicies.maxStabilityWindowMinutes()
-	responseRoutes := channelSmartScheduleRouteResponses(routes, runtimeViews)
+	responseRoutes := channelSmartScheduleRouteResponses(rateLimits, routes, runtimeViews)
 	if !loadMetrics {
 		executionSnapshotMetrics := model.GetChannelSmartScheduleExecutionDetailMetrics()
 		common.ApiSuccess(c, gin.H{
@@ -171,11 +167,12 @@ func getChannelMonitorSmartScheduleRoutes(
 		policy := configured.policy()
 		policyByGroup[configured.Group] = policy
 	}
-	for _, route := range routes {
+	for index, route := range routes {
 		policy, configured := policyByGroup[route.Group]
 		if !configured || (len(policy.Models) > 0 && !slices.Contains(policy.Models, route.Model)) {
 			continue
 		}
+		route.LogicalChannelId = responseRoutes[index].LogicalChannelId
 		selectedRoutes = append(selectedRoutes, route)
 		needsPerformance = needsPerformance || policy.needsPerformance()
 		needsStability = needsStability || policy.StabilityEnabled || policy.AdaptiveSamplingEnabled
@@ -192,13 +189,19 @@ func getChannelMonitorSmartScheduleRoutes(
 		metricViewsByRoute, err = loadMetricViews(
 			c.Request.Context(), selectedRoutes, policyByGroup, performanceStart, generatedAt,
 		)
-		if err != nil {
+		if err != nil && c.Request.Context().Err() != nil {
+			return
+		}
+		if len(metricViewsByRoute) == 0 {
 			metricsError = "实时请求统计暂不可用"
 			metricViewsByRoute = nil
 		}
 		for _, route := range selectedRoutes {
 			key := channelSmartScheduleRouteKey{channelId: route.ChannelId, group: route.Group, model: route.Model}
-			view := metricViewsByRoute[key]
+			view, available := metricViewsByRoute[key]
+			if !available {
+				continue
+			}
 			if view.performance != nil {
 				performanceByRoute = append(performanceByRoute, *view.performance)
 			}
@@ -218,10 +221,17 @@ func getChannelMonitorSmartScheduleRoutes(
 		}
 	}
 	metricCoverage := channelSmartScheduleRealtimeMetricCoverage(generatedAt, settings, snapshots)
+	if len(metricViewsByRoute) < len(selectedRoutes) {
+		metricCoverage.PerformanceWindowComplete = false
+		metricCoverage.StabilityWindowComplete = false
+	}
 	for index := range responseRoutes {
 		route := &responseRoutes[index]
 		key := channelSmartScheduleRouteKey{channelId: route.ChannelId, group: route.Group, model: route.Model}
-		route.RecentTraffic = metricViewsByRoute[key].recentTraffic
+		view, available := metricViewsByRoute[key]
+		route.RecentTraffic = view.recentTraffic
+		policy, configured := policyByGroup[route.Group]
+		route.MetricsUnavailable = !available && configured && (len(policy.Models) == 0 || slices.Contains(policy.Models, route.Model))
 	}
 	stabilityMetrics := make([]model.ChannelMonitorRouteStabilityMetric, 0, len(stabilityByRoute))
 	for _, metric := range stabilityByRoute {
@@ -259,7 +269,6 @@ func getChannelMonitorSmartScheduleRoutes(
 			responseRoutes,
 			policyByGroup,
 			generatedAt,
-			performanceStart,
 			metricViewsByRoute,
 		); err != nil {
 			common.ApiError(c, err)

@@ -997,9 +997,9 @@ func TestChannelSmartScheduleContextCurrentWindowAndRedisPreserveFairScores(t *t
 		assert.Equal(t, latency, *view.performance.AverageFirstTokenMs, "performance display remains raw")
 		views[channelSmartScheduleRouteKey{channelId: route.ChannelId, group: route.Group, model: route.Model}] = view
 	}
-	responses := channelSmartScheduleRouteResponses(routes)
+	responses := channelSmartScheduleRouteResponses(service.LoadChannelRateLimitMonitorSnapshot(t.Context()), routes)
 	require.NoError(t, channelSmartScheduleApplyCurrentWindowScores(responses,
-		map[string]channelSmartSchedulePolicy{"vip": policy}, 100, 50, views))
+		map[string]channelSmartSchedulePolicy{"vip": policy}, 100, views))
 	for _, response := range responses {
 		details := response.CurrentWindowScoreDetails
 		require.NotNil(t, details)

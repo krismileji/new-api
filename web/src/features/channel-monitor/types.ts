@@ -1111,6 +1111,7 @@ export type ChannelMonitorSmartScheduleRoute = {
   economic_role?: ChannelMonitorSmartScheduleEconomicRole
   current_window_score?: number | null
   current_window_score_details?: ChannelMonitorSmartScheduleScoreDetails | null
+  metrics_unavailable?: boolean
   /** Dispatched business attempts recorded in the five minutes before the query. */
   recent_traffic?: {
     first_count: number

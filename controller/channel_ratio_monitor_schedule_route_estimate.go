@@ -60,7 +60,6 @@ func channelSmartScheduleApplyCurrentWindowScores(
 	responses []channelSmartScheduleRouteResponse,
 	policyByGroup map[string]channelSmartSchedulePolicy,
 	now int64,
-	performanceStart int64,
 	metricViewsByRoute map[channelSmartScheduleRouteKey]channelSmartScheduleRealtimeRouteMetrics,
 ) error {
 	type scoreWindow struct {
@@ -89,45 +88,46 @@ func channelSmartScheduleApplyCurrentWindowScores(
 		}
 		window := scoreWindow{members: members}
 		var routeEvents []model.ChannelMonitorEvent
+		var healthMetric model.ChannelSmartScheduleAdaptiveHealthMetric
+		var performanceWindow, stabilityWindow channelSmartScheduleWindowScoreMetric
+		unavailable := false
 		for _, index := range members {
 			id := responses[index].ChannelId
 			metric, exists := metricViewsByRoute[channelSmartScheduleRouteKey{channelId: id, group: route.Group, model: route.Model}]
+			if !exists && responses[index].MetricsUnavailable {
+				unavailable = true
+				continue
+			}
 			if !exists && metricViewsByRoute != nil {
 				return fmt.Errorf("渠道 %d 分组 %s 模型 %s 缺少本次请求的指标窗口", id, route.Group, route.Model)
 			}
+			performanceWindow.merge(metric.scorePerformance)
+			stabilityWindow.merge(metric.scoreStability)
 			channelSmartScheduleMergeRealtimeSnapshot(&window.snapshot, metric.snapshot)
-			if len(members) == 1 {
-				routeEvents = metric.events
+			if route.LogicalChannelId > 0 {
+				routeEvents = append(routeEvents, metric.adaptiveEvents...)
 			} else {
-				routeEvents = append(routeEvents, metric.events...)
+				healthMetric = metric.adaptiveMetric
 			}
 		}
-		if len(members) > 1 {
-			sortChannelSmartScheduleWindowEvents(routeEvents)
+		if unavailable && (policy.needsPerformance() || policy.StabilityEnabled) {
+			continue
 		}
-		adaptiveWindowStart := now - int64(policy.AdaptiveSamplingWindowSeconds)
-		stabilityStart := now - int64(policy.StabilityWindowMinutes*60)
-		healthMetric := channelSmartScheduleRealtimeAdaptiveMetricFromEvents(
-			channelSmartScheduleEventsForWindow(
-				routeEvents, adaptiveWindowStart, policy.AdaptiveSamplingWindowRequests,
-			),
-			policy.AdaptiveSamplingFirstTokenWarningSeconds,
-			policy.AdaptiveSamplingFirstTokenCriticalSeconds,
-			policy.FirstTokenContext,
-		)
+		if len(routeEvents) > 0 {
+			sortChannelSmartScheduleWindowEvents(routeEvents)
+			adaptiveWindowStart := now - int64(policy.AdaptiveSamplingWindowSeconds)
+			healthMetric = channelSmartScheduleRealtimeAdaptiveMetricFromEvents(
+				channelSmartScheduleEventsForWindow(
+					routeEvents, adaptiveWindowStart, policy.AdaptiveSamplingWindowRequests,
+				),
+				policy.AdaptiveSamplingFirstTokenWarningSeconds,
+				policy.AdaptiveSamplingFirstTokenCriticalSeconds,
+				policy.FirstTokenContext,
+			)
+		}
 		health := channelSmartScheduleEvaluateHealth(route.State, healthMetric, policy)
-		performanceMetric := channelSmartScheduleRealtimeAdaptiveMetricFromEvents(
-			channelSmartScheduleEventsForWindow(routeEvents, performanceStart, 0),
-			policy.AdaptiveSamplingFirstTokenWarningSeconds,
-			policy.AdaptiveSamplingFirstTokenCriticalSeconds,
-			policy.FirstTokenContext,
-		)
-		stabilityMetric := channelSmartScheduleRealtimeAdaptiveMetricFromEvents(
-			channelSmartScheduleEventsForWindow(routeEvents, stabilityStart, 0),
-			policy.AdaptiveSamplingFirstTokenWarningSeconds,
-			policy.AdaptiveSamplingFirstTokenCriticalSeconds,
-			policy.FirstTokenContext,
-		)
+		performanceMetric := performanceWindow.combined()
+		stabilityMetric := stabilityWindow.combined()
 		firstTokenMs, tps := channelSmartScheduleRealtimeAverage(performanceMetric)
 		performance := &channelSmartSchedulePerformance{
 			FirstTokenSampleCount:                int(performanceMetric.FirstTokenCount),

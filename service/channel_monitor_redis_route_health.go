@@ -627,105 +627,12 @@ func (projection *ChannelMonitorRedisRouteHealthProjection) GetRouteHealthWindow
 	for _, command := range commands {
 		meta, _ := command.metaCommand.Result()
 		stored, _ := command.samplesCommand.Result()
-		if len(stored) == 0 && len(meta) == 0 {
-			continue
+		args, err := result.decodeWindow(command.key, meta, stored, now, projectionStartedAt, settings)
+		if err != nil {
+			return ChannelMonitorRedisRouteHealthWindowBatch{}, err
 		}
-		if meta["channel_id"] != strconv.Itoa(command.key.ChannelID) || meta["model_name"] != command.key.ModelName {
-			return ChannelMonitorRedisRouteHealthWindowBatch{}, errors.New("Redis 路由健康窗口标识无效")
-		}
-		routeProjectionStartedAt := projectionStartedAt
-		if routeProjectionStartedAt <= 0 {
-			routeProjectionStartedAt, _ = strconv.ParseInt(meta["projection_started_at"], 10, 64)
-			result.ProjectionStartedAt = max(result.ProjectionStartedAt, routeProjectionStartedAt)
-			result.CoverageStart = max(result.CoverageStart, routeProjectionStartedAt)
-		}
-		previousRetention, _ := strconv.Atoi(meta["retention_minutes"])
-		coverageFloor, _ := strconv.ParseInt(meta["coverage_floor"], 10, 64)
-		if previousRetention > 0 && settings.RetentionMinutes > previousRetention {
-			coverageFloor = max(coverageFloor, now.Add(-time.Duration(previousRetention)*time.Minute).Unix())
-		}
-		if coverageFloor < cutoff {
-			coverageFloor = 0
-		}
-		limitCutoffAt, _ := strconv.ParseInt(meta["limit_cutoff_at"], 10, 64)
-		if limitCutoffAt < cutoff {
-			limitCutoffAt = 0
-		}
-
-		type storedEvent struct {
-			index  int
-			member string
-		}
-		byEventID := make(map[string]storedEvent, len(stored))
-		var removeMembers []any
-		samples := make([]ChannelMonitorRedisRouteHealthSample, 0, len(stored))
-		for _, member := range stored {
-			index := len(samples)
-			samples = append(samples, ChannelMonitorRedisRouteHealthSample{})
-			sample := &samples[index]
-			if unmarshalErr := common.UnmarshalJsonStr(member, sample); unmarshalErr != nil {
-				return ChannelMonitorRedisRouteHealthWindowBatch{}, fmt.Errorf(
-					"解析 Redis 路由健康样本失败: %w", unmarshalErr,
-				)
-			}
-			if sample.OccurredAt < cutoff {
-				removeMembers = append(removeMembers, member)
-				samples = samples[:index]
-				continue
-			}
-			if existing, exists := byEventID[sample.EventID]; exists {
-				if channelMonitorRedisRouteHealthSampleCanonicalLess(*sample, samples[existing.index]) {
-					removeMembers = append(removeMembers, existing.member)
-					samples[existing.index] = *sample
-					byEventID[sample.EventID] = storedEvent{existing.index, member}
-				} else {
-					removeMembers = append(removeMembers, member)
-				}
-				samples = samples[:index]
-				continue
-			}
-			byEventID[sample.EventID] = storedEvent{index, member}
-		}
-		sort.SliceStable(samples, func(i, j int) bool {
-			return channelMonitorRedisRouteHealthSampleCanonicalLess(samples[i], samples[j])
-		})
-		if len(samples) > settings.SampleLimit {
-			excess := len(samples) - settings.SampleLimit
-			for _, sample := range samples[:excess] {
-				removeMembers = append(removeMembers, byEventID[sample.EventID].member)
-				limitCutoffAt = max(limitCutoffAt, sample.OccurredAt)
-			}
-			samples = samples[excess:]
-		}
-		if len(samples) == 0 || len(removeMembers) > 0 || previousRetention != settings.RetentionMinutes {
-			args := []any{meta["version"], cutoff, settings.RetentionMinutes, settings.SampleLimit,
-				coverageFloor, limitCutoffAt, common.GetUUID()}
-			cleanups = append(cleanups, routeCleanup{
-				windowKey: command.windowKey,
-				metaKey:   command.metaKey,
-				args:      append(args, removeMembers...),
-			})
-		}
-		if len(samples) == 0 {
-			continue
-		}
-		coverageStart := max(cutoff, routeProjectionStartedAt)
-		coverageStart = max(coverageStart, coverageFloor)
-		if limitCutoffAt >= cutoff {
-			coverageStart = max(coverageStart, limitCutoffAt+1)
-		}
-		result.Windows[command.key] = ChannelMonitorRedisRouteHealthWindow{
-			Samples: samples,
-			Snapshot: buildChannelMonitorRedisRouteHealthSnapshot(
-				command.key.ChannelID,
-				command.key.ModelName,
-				samples,
-				coverageStart,
-				now.Unix(),
-				routeProjectionStartedAt,
-				settings,
-				limitCutoffAt,
-			),
+		if len(args) > 0 {
+			cleanups = append(cleanups, routeCleanup{windowKey: command.windowKey, metaKey: command.metaKey, args: args})
 		}
 	}
 	if len(cleanups) > 0 {
@@ -742,6 +649,113 @@ func (projection *ChannelMonitorRedisRouteHealthProjection) GetRouteHealthWindow
 		}
 	}
 	return result, nil
+}
+
+// decodeWindow applies the same ordering, de-duplication and coverage rules
+// for a live projection read and a read-only dashboard snapshot.
+func (result *ChannelMonitorRedisRouteHealthWindowBatch) decodeWindow(
+	key ChannelMonitorRedisRouteHealthRouteKey, meta map[string]string, stored []string,
+	now time.Time, projectionStartedAt int64, settings model.ChannelMonitorSmartScheduleRealtimeSettings,
+) ([]any, error) {
+	cutoff := result.RetentionStart
+	if len(stored) == 0 && len(meta) == 0 {
+		return nil, nil
+	}
+	if meta["channel_id"] != strconv.Itoa(key.ChannelID) || meta["model_name"] != key.ModelName {
+		return nil, errors.New("Redis 路由健康窗口标识无效")
+	}
+	routeProjectionStartedAt := projectionStartedAt
+	if routeProjectionStartedAt <= 0 {
+		routeProjectionStartedAt, _ = strconv.ParseInt(meta["projection_started_at"], 10, 64)
+		result.ProjectionStartedAt = max(result.ProjectionStartedAt, routeProjectionStartedAt)
+		result.CoverageStart = max(result.CoverageStart, routeProjectionStartedAt)
+	}
+	previousRetention, _ := strconv.Atoi(meta["retention_minutes"])
+	coverageFloor, _ := strconv.ParseInt(meta["coverage_floor"], 10, 64)
+	if previousRetention > 0 && settings.RetentionMinutes > previousRetention {
+		coverageFloor = max(coverageFloor, now.Add(-time.Duration(previousRetention)*time.Minute).Unix())
+	}
+	if coverageFloor < cutoff {
+		coverageFloor = 0
+	}
+	limitCutoffAt, _ := strconv.ParseInt(meta["limit_cutoff_at"], 10, 64)
+	if limitCutoffAt < cutoff {
+		limitCutoffAt = 0
+	}
+
+	type storedEvent struct {
+		index  int
+		member string
+	}
+	byEventID := make(map[string]storedEvent, len(stored))
+	var removeMembers []any
+	samples := make([]ChannelMonitorRedisRouteHealthSample, 0, len(stored))
+	for _, member := range stored {
+		index := len(samples)
+		samples = append(samples, ChannelMonitorRedisRouteHealthSample{})
+		sample := &samples[index]
+		if unmarshalErr := common.UnmarshalJsonStr(member, sample); unmarshalErr != nil {
+			return nil, fmt.Errorf(
+				"解析 Redis 路由健康样本失败: %w", unmarshalErr,
+			)
+		}
+		if sample.OccurredAt < cutoff {
+			removeMembers = append(removeMembers, member)
+			samples = samples[:index]
+			continue
+		}
+		if existing, exists := byEventID[sample.EventID]; exists {
+			if channelMonitorRedisRouteHealthSampleCanonicalLess(*sample, samples[existing.index]) {
+				removeMembers = append(removeMembers, existing.member)
+				samples[existing.index] = *sample
+				byEventID[sample.EventID] = storedEvent{existing.index, member}
+			} else {
+				removeMembers = append(removeMembers, member)
+			}
+			samples = samples[:index]
+			continue
+		}
+		byEventID[sample.EventID] = storedEvent{index, member}
+	}
+	sort.SliceStable(samples, func(i, j int) bool {
+		return channelMonitorRedisRouteHealthSampleCanonicalLess(samples[i], samples[j])
+	})
+	if len(samples) > settings.SampleLimit {
+		excess := len(samples) - settings.SampleLimit
+		for _, sample := range samples[:excess] {
+			removeMembers = append(removeMembers, byEventID[sample.EventID].member)
+			limitCutoffAt = max(limitCutoffAt, sample.OccurredAt)
+		}
+		samples = samples[excess:]
+	}
+
+	var cleanup []any
+	if len(samples) == 0 || len(removeMembers) > 0 || previousRetention != settings.RetentionMinutes {
+		cleanup = append([]any{meta["version"], cutoff, settings.RetentionMinutes, settings.SampleLimit,
+			coverageFloor, limitCutoffAt, common.GetUUID()}, removeMembers...)
+	}
+	if len(samples) == 0 {
+		return cleanup, nil
+	}
+	coverageStart := max(cutoff, routeProjectionStartedAt)
+	coverageStart = max(coverageStart, coverageFloor)
+	if limitCutoffAt >= cutoff {
+		coverageStart = max(coverageStart, limitCutoffAt+1)
+	}
+	result.Windows[key] = ChannelMonitorRedisRouteHealthWindow{
+		Samples: samples,
+		Snapshot: buildChannelMonitorRedisRouteHealthSnapshot(
+			key.ChannelID,
+			key.ModelName,
+			samples,
+			coverageStart,
+			now.Unix(),
+			routeProjectionStartedAt,
+			settings,
+			limitCutoffAt,
+		),
+	}
+	return cleanup, nil
 }
 
 func (projection *ChannelMonitorRedisRouteHealthProjection) GetSnapshot(

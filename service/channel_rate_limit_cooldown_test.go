@@ -35,14 +35,16 @@ type channelRateLimitCooldownPipelineErrorHook struct {
 }
 
 type channelRateLimitBypassReadErrorHook struct {
-	err error
+	err   error
+	calls atomic.Int64
 }
 
 func (hook *channelRateLimitBypassReadErrorHook) BeforeProcess(
 	ctx context.Context,
 	command redis.Cmder,
 ) (context.Context, error) {
-	if command.Name() == "zrangebyscore" {
+	if command.Name() == "zrangebyscore" && command.Args()[1] == channelRateLimitBypassRedisKey {
+		hook.calls.Add(1)
 		return ctx, hook.err
 	}
 	return ctx, nil
@@ -514,6 +516,42 @@ func TestChannelRateLimitBypassConsumesGuardedCooldownEventSequence(t *testing.T
 	assert.Zero(t, ChannelRateLimitCooldownUntil(37, "model-a"))
 }
 
+func TestChannelRateLimitMonitorSnapshotReadsBypassesOnce(t *testing.T) {
+	useChannelRateLimitCooldownRedis(t)
+	ClearChannelRateLimitBypasses()
+	t.Cleanup(ClearChannelRateLimitBypasses)
+	StartChannelRateLimitCooldown(39, "model-a", 60)
+	StartChannelRateLimitCooldown(40, "model-b", 60)
+	routes := []model.ChannelSmartScheduleRoute{
+		{ChannelId: 39, Model: "model-a"},
+		{ChannelId: 40, Model: "model-b"},
+		{ChannelId: 39, Model: "model-*"},
+	}
+	until := common.GetTimestamp() + 120
+	require.NoError(t, common.RDB.ZAdd(t.Context(), channelRateLimitBypassRedisKey,
+		&redis.Z{Member: "39|model-*", Score: float64(until)},
+	).Err())
+	hook := &channelRateLimitBypassReadErrorHook{}
+	common.RDB.AddHook(hook)
+	view := LoadChannelRateLimitMonitorSnapshot(t.Context())
+	require.NoError(t, common.RDB.ZRem(t.Context(), channelRateLimitBypassRedisKey, "39|model-*").Err())
+	exclusions := view.CooldownExclusions(routes)
+	assert.Empty(t, exclusions["model-a"])
+	assert.Equal(t, []int{40}, exclusions["model-b"])
+	assert.Equal(t, []int{40}, exclusions["model-*"])
+	cooldown, bypass := view.RouteTimes(39, "model-a")
+	assert.Zero(t, cooldown)
+	assert.Equal(t, until, bypass)
+	cooldown, bypass = view.RouteTimes(40, "model-*")
+	assert.Positive(t, cooldown)
+	assert.Zero(t, bypass)
+	assert.Equal(t, int64(1), hook.calls.Load())
+
+	next := LoadChannelRateLimitMonitorSnapshot(t.Context())
+	assert.Equal(t, []int{39, 40}, next.CooldownExclusions(routes)["model-*"])
+	assert.Equal(t, int64(2), hook.calls.Load())
+}
+
 func TestChannelRateLimitBypassReadFailureFailsSafe(t *testing.T) {
 	useChannelRateLimitCooldownRedis(t)
 	ClearChannelRateLimitBypasses()
@@ -527,6 +565,10 @@ func TestChannelRateLimitBypassReadFailureFailsSafe(t *testing.T) {
 
 	assert.True(t, ChannelRateLimitBypassActive(context.Background(), 38, "model-a"))
 	assert.Zero(t, ChannelRateLimitCooldownUntilMatching(38, "model-a"))
+	view := LoadChannelRateLimitMonitorSnapshot(t.Context())
+	cooldown, _ := view.RouteTimes(38, "model-a")
+	assert.Zero(t, cooldown)
+	assert.Empty(t, view.CooldownExclusions([]model.ChannelSmartScheduleRoute{{ChannelId: 38, Model: "model-a"}})["model-a"])
 	assert.Empty(t, applyChannelRateLimitCooldowns(
 		"model-a", model.ChannelSelectionOptions{},
 	).ExcludedChannelIds)

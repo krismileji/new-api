@@ -260,7 +260,7 @@ function RouteSamples(props: {
   stability?: ChannelMonitorSmartScheduleRouteStability
   samples?: ChannelMonitorSmartScheduleSampleItem
 }): ReactElement {
-  if (props.metricsUnavailable) {
+  if (props.metricsUnavailable || props.route.metrics_unavailable) {
     return <span className='text-muted-foreground'>窗口统计暂不可用</span>
   }
   const runtimeState = channelMonitorSmartScheduleRouteRuntimeState(props.route)
@@ -338,7 +338,9 @@ function RouteAdaptiveHealthSummary(props: {
   const health = formatSmartScheduleWindowHealth(
     props.route.current_window_score_details?.health
   )
-  if (props.metricsUnavailable || !health) return null
+  if (props.metricsUnavailable || props.route.metrics_unavailable || !health) {
+    return null
+  }
   let contextLabel = '当前主渠道'
   if (props.placement.isScoringWinner && !props.placement.isActualPrimary) {
     contextLabel = '评分第一渠道'
@@ -1559,7 +1561,9 @@ export function ChannelMonitorSmartSchedulePool(
         poolRoutes={props.pool.routes}
         placement={detailPlacement}
         refreshFailed={props.refreshFailed}
-        metricsUnavailable={props.metricsUnavailable}
+        metricsUnavailable={
+          props.metricsUnavailable || detailRoute?.metrics_unavailable
+        }
         routingAvailable={props.routingAvailable}
         performance={detailPerformance}
         businessPerformance={detailBusinessPerformance}

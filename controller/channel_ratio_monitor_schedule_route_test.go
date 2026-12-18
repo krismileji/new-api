@@ -982,11 +982,7 @@ func TestGetChannelMonitorSmartScheduleRoutesLoadsMetricWindowsInOneBatch(t *tes
 		views := make(map[channelSmartScheduleRouteKey]channelSmartScheduleRealtimeRouteMetrics, len(routes))
 		for _, route := range routes {
 			key := channelSmartScheduleRouteKey{channelId: route.ChannelId, group: route.Group, model: route.Model}
-			views[key] = channelSmartScheduleRealtimeRouteMetrics{events: []model.ChannelMonitorEvent{{
-				ChannelId: route.ChannelId, GroupName: route.Group, ModelName: route.Model,
-				OccurredAt: performanceStart,
-				Outcome:    model.ChannelMonitorEventOutcomeSuccess,
-			}}}
+			views[key] = channelSmartScheduleRealtimeRouteMetrics{}
 		}
 		return views, nil
 	}

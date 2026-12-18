@@ -201,6 +201,21 @@ func ChannelRateLimitBypassActive(ctx context.Context, channelId int, modelName 
 	return channelRateLimitBypassUntilMatchingLocal(channelId, modelName) > 0
 }
 
+func activeChannelRateLimitBypassesFromRedis(ctx context.Context, now int64) ([]redis.Z, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	items, err := common.RDB.ZRangeByScoreWithScores(
+		ctx,
+		channelRateLimitBypassRedisKey,
+		&redis.ZRangeBy{Min: "(" + strconv.FormatInt(now, 10), Max: "+inf"},
+	).Result()
+	if errors.Is(err, redis.Nil) {
+		return nil, nil
+	}
+	return items, err
+}
+
 func ChannelRateLimitBypassUntilMatchingFromRedis(
 	ctx context.Context,
 	channelId int,
@@ -213,16 +228,9 @@ func ChannelRateLimitBypassUntilMatchingFromRedis(
 	if !common.RedisEnabled || common.RDB == nil {
 		return channelRateLimitBypassUntilMatchingLocal(channelId, modelName), nil
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	now := common.GetTimestamp()
-	items, err := common.RDB.ZRangeByScoreWithScores(
-		ctx,
-		channelRateLimitBypassRedisKey,
-		&redis.ZRangeBy{Min: "(" + strconv.FormatInt(now, 10), Max: "+inf"},
-	).Result()
-	if err != nil && !errors.Is(err, redis.Nil) {
+	items, err := activeChannelRateLimitBypassesFromRedis(ctx, now)
+	if err != nil {
 		return 0, err
 	}
 	latestUntil := int64(0)
@@ -255,16 +263,9 @@ func channelRateLimitBypassChannelIdsFromRedis(
 		}
 		return bypassed, nil
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	now := common.GetTimestamp()
-	items, err := common.RDB.ZRangeByScoreWithScores(
-		ctx,
-		channelRateLimitBypassRedisKey,
-		&redis.ZRangeBy{Min: "(" + strconv.FormatInt(now, 10), Max: "+inf"},
-	).Result()
-	if err != nil && !errors.Is(err, redis.Nil) {
+	items, err := activeChannelRateLimitBypassesFromRedis(ctx, now)
+	if err != nil {
 		return nil, err
 	}
 	for _, item := range items {

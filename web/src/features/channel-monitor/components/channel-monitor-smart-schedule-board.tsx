@@ -606,6 +606,12 @@ export function ChannelMonitorSmartScheduleBoard(
   const metricCoverage = props.result?.metric_coverage
   const incompleteMetricWindows: string[] = []
   if (metricCoverage?.aggregation_enabled) {
+    if (
+      !props.result?.metrics_error &&
+      routes.some((route) => route.metrics_unavailable)
+    ) {
+      incompleteMetricWindows.push('部分路由窗口统计暂不可用')
+    }
     if (!metricCoverage.performance_window_complete) {
       incompleteMetricWindows.push('性能窗口覆盖不足')
     }

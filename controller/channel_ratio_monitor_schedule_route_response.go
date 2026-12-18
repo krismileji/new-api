@@ -28,6 +28,7 @@ type channelSmartScheduleRouteResponse struct {
 	EconomicRole              string                                  `json:"economic_role,omitempty"`
 	CurrentWindowScore        *float64                                `json:"current_window_score"`
 	RecentTraffic             *channelSmartScheduleRecentTraffic      `json:"recent_traffic,omitempty"`
+	MetricsUnavailable        bool                                    `json:"metrics_unavailable,omitempty"`
 	CurrentWindowScoreDetails *model.ChannelSmartScheduleScoreDetails `json:"current_window_score_details,omitempty"`
 	State                     model.ChannelSmartScheduleRouteState    `json:"state"`
 	EffectivePriority         int64                                   `json:"effective_priority"`
@@ -50,6 +51,7 @@ type channelSmartScheduleSampleItem struct {
 }
 
 func channelSmartScheduleRouteResponses(
+	rateLimits service.ChannelRateLimitMonitorSnapshot,
 	routes []model.ChannelSmartScheduleRoute,
 	runtimeViews ...map[model.ChannelSmartScheduleRouteKey]model.ChannelSmartScheduleRouteRuntimeView,
 ) []channelSmartScheduleRouteResponse {
@@ -83,7 +85,7 @@ func channelSmartScheduleRouteResponses(
 			state := *runtimeView.State
 			effectiveState = &state
 		}
-		rateLimitUntil := service.ChannelUpstreamRateLimitCooldownUntilMatching(route.ChannelId, route.Model)
+		rateLimitUntil, bypassUntil := rateLimits.RouteTimes(route.ChannelId, route.Model)
 		rateLimitCoolingDown := runtimeView.RateLimitCoolingDown
 		if rateLimitCoolingDown != nil {
 			cooling := *rateLimitCoolingDown && rateLimitUntil > 0
@@ -98,7 +100,7 @@ func channelSmartScheduleRouteResponses(
 			TrafficPausedUntil:     runtimeView.TrafficPausedUntil,
 			RateLimitCooldownUntil: rateLimitUntil,
 			RateLimitCoolingDown:   rateLimitCoolingDown,
-			RateLimitBypassUntil:   service.ChannelRateLimitBypassUntilMatching(route.ChannelId, route.Model),
+			RateLimitBypassUntil:   bypassUntil,
 			CostRatio:              route.CostRatio, GroupRatio: route.GroupRatio,
 			GrossMargin: route.GrossMargin, EconomicRole: route.EconomicRole,
 			State: route.State, EffectivePriority: runtimeView.Priority,

@@ -18,7 +18,7 @@ func TestChannelSmartScheduleRouteResponsesExposeActiveRateLimitCooldown(t *test
 	now := common.GetTimestamp()
 	service.StartChannelRateLimitCooldown(11, "model-a", 60)
 
-	responses := channelSmartScheduleRouteResponses([]model.ChannelSmartScheduleRoute{
+	responses := channelSmartScheduleRouteResponses(service.LoadChannelRateLimitMonitorSnapshot(t.Context()), []model.ChannelSmartScheduleRoute{
 		{ChannelId: 11, Group: "vip", Model: "model-*"},
 	})
 
@@ -36,7 +36,7 @@ func TestChannelSmartScheduleRouteResponsesExposeRateLimitBypassBeforeCooldown(t
 	_, err := service.UpdateChannelRateLimitBypass(context.Background(), 12, "model-a", 120)
 	require.NoError(t, err)
 
-	responses := channelSmartScheduleRouteResponses([]model.ChannelSmartScheduleRoute{
+	responses := channelSmartScheduleRouteResponses(service.LoadChannelRateLimitMonitorSnapshot(t.Context()), []model.ChannelSmartScheduleRoute{
 		{ChannelId: 12, Group: "vip", Model: "model-*"},
 	})
 
@@ -101,7 +101,7 @@ func TestChannelSmartScheduleApplyCurrentWindowScoresKeepsHistoryAndCandidateBou
 			},
 		},
 	}
-	responses := channelSmartScheduleRouteResponses(routes)
+	responses := channelSmartScheduleRouteResponses(service.LoadChannelRateLimitMonitorSnapshot(t.Context()), routes)
 	policyByGroup := map[string]channelSmartSchedulePolicy{
 		"vip": {
 			Strategy:   channelMonitorSmartScheduleStrategyFirstToken,
@@ -127,7 +127,7 @@ func TestChannelSmartScheduleApplyCurrentWindowScoresKeepsHistoryAndCandidateBou
 	}
 	performanceStart := now - 60*60
 	require.NoError(t, channelSmartScheduleApplyCurrentWindowScores(
-		responses, policyByGroup, now, performanceStart,
+		responses, policyByGroup, now,
 		channelSmartScheduleMetricViewsForTest(t, routes, policyByGroup, performanceStart, now),
 	))
 
@@ -176,6 +176,8 @@ func TestChannelSmartScheduleApplyCurrentWindowScoresCombinesPublishedLogicalMem
 	policy := channelSmartSchedulePolicy{
 		Strategy: channelMonitorSmartScheduleStrategyFirstToken, ApplyMode: channelMonitorSmartScheduleApplyPriorityWeight,
 		MinSamples: 2, Scoring: defaultChannelSmartScheduleScoring(),
+		FirstTokenContext:              defaultChannelSmartScheduleFirstTokenContext(),
+		AdaptiveSamplingWindowRequests: 1, AdaptiveSamplingWindowSeconds: 60,
 	}
 	var routes []model.ChannelSmartScheduleRoute
 	views := make(map[channelSmartScheduleRouteKey]channelSmartScheduleRealtimeRouteMetrics)
@@ -196,19 +198,29 @@ func TestChannelSmartScheduleApplyCurrentWindowScoresCombinesPublishedLogicalMem
 			state.StabilityState = model.ChannelSmartScheduleStabilityDegraded
 		}
 		runtime[model.ChannelSmartScheduleRouteKey{ChannelId: id, Group: "vip", Model: "model-a"}] = view
-		metric := channelSmartScheduleRealtimeRouteMetrics{}
-		metric.snapshot.DataCutoffAt = int64(90 + id)
+		routes[i].LogicalChannelId = view.LogicalChannelId
+		snapshot := service.ChannelMonitorRedisRouteHealthSnapshot{DataCutoffAt: int64(90 + id)}
+		var events []model.ChannelMonitorEvent
+		if id == 1 {
+			// This probe must not enter the corrected score when another
+			// physical member supplies actual text traffic.
+			events = append(events, model.ChannelMonitorEvent{
+				ChannelId: id, OccurredAt: 89, FirstTokenMs: common.GetPointer(1000.0),
+				Source: model.ChannelMonitorEventSourceSmartProbe, Outcome: model.ChannelMonitorEventOutcomeSuccess,
+			})
+		}
 		for _, latency := range latencies {
-			metric.events = append(metric.events, model.ChannelMonitorEvent{
-				ChannelId: id, OccurredAt: metric.snapshot.DataCutoffAt, FirstTokenMs: &latency,
+			events = append(events, model.ChannelMonitorEvent{
+				ChannelId: id, OccurredAt: snapshot.DataCutoffAt, FirstTokenMs: &latency,
+				TextGeneration: id == 2, IsStream: true, ReliableInputTokens: common.GetPointer(int64(100)),
 				Source: model.ChannelMonitorEventSourceBusiness, Outcome: model.ChannelMonitorEventOutcomeSuccess,
 			})
 		}
-		views[channelSmartScheduleRouteKey{channelId: id, group: "vip", model: "model-a"}] = metric
+		views[channelSmartScheduleRouteKey{channelId: id, group: "vip", model: "model-a"}] = channelSmartScheduleRealtimeRouteMetricViewFromEvents(routes[i], policy, 50, 100, events, snapshot)
 	}
-	responses := channelSmartScheduleRouteResponses(routes, runtime)
+	responses := channelSmartScheduleRouteResponses(service.LoadChannelRateLimitMonitorSnapshot(t.Context()), routes, runtime)
 	require.NoError(t, channelSmartScheduleApplyCurrentWindowScores(
-		responses, map[string]channelSmartSchedulePolicy{"vip": policy}, 100, 50, views,
+		responses, map[string]channelSmartSchedulePolicy{"vip": policy}, 100, views,
 	))
 	for _, member := range responses[:2] {
 		details := member.CurrentWindowScoreDetails
@@ -218,6 +230,7 @@ func TestChannelSmartScheduleApplyCurrentWindowScoresCombinesPublishedLogicalMem
 		assert.Equal(t, 200.0, *details.Inputs.FirstTokenMs.Value)
 		assert.Equal(t, 2, details.Cohort.FirstTokenMs.AvailableCount)
 		assert.Equal(t, int64(92), details.DataCutoffAt)
+		assert.EqualValues(t, 1, details.Health.SampleCount)
 		assert.Equal(t, 1, details.Decision.RawWinnerChannelId)
 		require.NotNil(t, member.CurrentWindowScore)
 		assert.Equal(t, 1.0, *member.CurrentWindowScore)
@@ -227,12 +240,12 @@ func TestChannelSmartScheduleApplyCurrentWindowScoresCombinesPublishedLogicalMem
 	assert.Nil(t, responses[3].CurrentWindowScoreDetails)
 
 	// Cooling changes the routing representative, without splitting the group's samples.
-	responses = channelSmartScheduleRouteResponses(routes, runtime)
+	responses = channelSmartScheduleRouteResponses(service.LoadChannelRateLimitMonitorSnapshot(t.Context()), routes, runtime)
 	responses[0].RateLimitCoolingDown = new(true)
 	responses[1].RoutingCandidateChannelId = 2
 	responses[1].LogicalMemberIds = []int{2}
 	require.NoError(t, channelSmartScheduleApplyCurrentWindowScores(
-		responses, map[string]channelSmartSchedulePolicy{"vip": policy}, 100, 50, views,
+		responses, map[string]channelSmartSchedulePolicy{"vip": policy}, 100, views,
 	))
 	for _, member := range responses[:2] {
 		details := member.CurrentWindowScoreDetails
@@ -272,7 +285,7 @@ func TestChannelSmartScheduleApplyCurrentWindowScoresUsesSwitchConfirmation(t *t
 		"vip", channelMonitorSmartScheduleStrategyRatio, false,
 		channelMonitorSmartScheduleApplyPriorityWeight, []string{"model-a"}, 1, 80, 30,
 	).policy()
-	responses := channelSmartScheduleRouteResponses(routes)
+	responses := channelSmartScheduleRouteResponses(service.LoadChannelRateLimitMonitorSnapshot(t.Context()), routes)
 	firstTokenMs := 100.0
 	for _, channelId := range []int{21, 22} {
 		require.NoError(t, projectChannelSmartScheduleMetricEventForTest(
@@ -283,7 +296,7 @@ func TestChannelSmartScheduleApplyCurrentWindowScoresUsesSwitchConfirmation(t *t
 	policyByGroup := map[string]channelSmartSchedulePolicy{"vip": policy}
 	performanceStart := now - 60*60
 	require.NoError(t, channelSmartScheduleApplyCurrentWindowScores(
-		responses, policyByGroup, now, performanceStart,
+		responses, policyByGroup, now,
 		channelSmartScheduleMetricViewsForTest(t, routes, policyByGroup, performanceStart, now),
 	))
 
@@ -338,12 +351,12 @@ func TestChannelSmartScheduleApplyCurrentWindowScoresUsesMinimumComparableChanne
 	).policy()
 	policy.AdaptiveSamplingMinComparableChannels = 3
 	policy.AdaptiveSamplingEnabled = false
-	responses := channelSmartScheduleRouteResponses(routes)
+	responses := channelSmartScheduleRouteResponses(service.LoadChannelRateLimitMonitorSnapshot(t.Context()), routes)
 
 	policyByGroup := map[string]channelSmartSchedulePolicy{"vip": policy}
 	performanceStart := now - 60*60
 	require.NoError(t, channelSmartScheduleApplyCurrentWindowScores(
-		responses, policyByGroup, now, performanceStart,
+		responses, policyByGroup, now,
 		channelSmartScheduleMetricViewsForTest(t, routes, policyByGroup, performanceStart, now),
 	))
 
@@ -379,7 +392,7 @@ func TestChannelSmartScheduleApplyCurrentWindowScoresUsesWinsorizedFirstToken(t 
 		channelMonitorSmartScheduleApplyPriorityWeight, []string{"model-a"}, 20, 80, 30,
 	).policy()
 	policy.AdaptiveSamplingEnabled = false
-	responses := channelSmartScheduleRouteResponses(routes)
+	responses := channelSmartScheduleRouteResponses(service.LoadChannelRateLimitMonitorSnapshot(t.Context()), routes)
 	baselineFirstTokenMs := 300.0
 	for index := range 20 {
 		require.NoError(t, projectChannelSmartScheduleMetricEventForTest(
@@ -400,7 +413,7 @@ func TestChannelSmartScheduleApplyCurrentWindowScoresUsesWinsorizedFirstToken(t 
 	policyByGroup := map[string]channelSmartSchedulePolicy{"vip": policy}
 	performanceStart := now - 60*60
 	require.NoError(t, channelSmartScheduleApplyCurrentWindowScores(
-		responses, policyByGroup, now, performanceStart,
+		responses, policyByGroup, now,
 		channelSmartScheduleMetricViewsForTest(t, routes, policyByGroup, performanceStart, now),
 	))
 
@@ -472,8 +485,8 @@ func TestChannelSmartScheduleRealtimeRouteMetricViewCoversAdaptiveWindow(t *test
 		context.Background(), route, policy, now-5*60, now,
 	)
 	require.NoError(t, err)
-	require.Len(t, view.events, 1)
-	assert.Equal(t, now-10*60, view.events[0].OccurredAt)
+	require.EqualValues(t, 1, view.adaptiveMetric.RequestCount)
+	assert.Equal(t, now-10*60, view.adaptiveMetric.LastUsedTime)
 	assert.Nil(t, view.performance)
 	assert.Nil(t, view.stability)
 }

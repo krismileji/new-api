@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -774,6 +775,111 @@ func ChannelRateLimitCooldownUntilMatching(channelId int, modelName string) int6
 // so monitoring reports a 429 only for an actual rate-limit cooldown.
 func ChannelUpstreamRateLimitCooldownUntilMatching(channelId int, modelName string) int64 {
 	return channelRateLimitCooldownUntilMatching(channelId, modelName, false)
+}
+
+// ChannelRateLimitMonitorSnapshot shares one observation of the 429 switches
+// between the runtime candidate calculation and the rows returned to the UI.
+type ChannelRateLimitMonitorSnapshot struct {
+	cooldowns map[int][]channelRateLimitWindow
+	bypasses  map[int][]channelRateLimitWindow
+}
+
+type channelRateLimitWindow struct {
+	key   channelRateLimitCooldownKey
+	until int64
+}
+
+func LoadChannelRateLimitMonitorSnapshot(ctx context.Context) ChannelRateLimitMonitorSnapshot {
+	ensureChannelRateLimitCooldownRedisSync()
+	now := common.GetTimestamp()
+	revision := channelRateLimitCooldownControlRevision()
+	snapshot := ChannelRateLimitMonitorSnapshot{
+		bypasses:  make(map[int][]channelRateLimitWindow),
+		cooldowns: make(map[int][]channelRateLimitWindow),
+	}
+	shared := common.RedisEnabled && common.RDB != nil
+	var items []redis.Z
+	var err error
+	if shared {
+		items, err = activeChannelRateLimitBypassesFromRedis(ctx, now)
+		if err != nil {
+			logChannelRateLimitBypassRedisError(err)
+		}
+	}
+	if shared && err == nil {
+		for _, item := range items {
+			key, ok := parseChannelRateLimitCooldownRedisMember(item.Member)
+			if until := int64(item.Score); ok && until > now {
+				snapshot.bypasses[key.channelId] = append(snapshot.bypasses[key.channelId], channelRateLimitWindow{key, until})
+			}
+		}
+	} else {
+		channelRateLimitBypasses.RLock()
+		for key, until := range channelRateLimitBypasses.untilByRoute {
+			if until > now {
+				snapshot.bypasses[key.channelId] = append(snapshot.bypasses[key.channelId], channelRateLimitWindow{key, until})
+			}
+		}
+		channelRateLimitBypasses.RUnlock()
+		// Keep showing local bypasses on a Redis failure. Cooldowns cannot
+		// be applied until shared bypass state can be checked again.
+		if err != nil {
+			return snapshot
+		}
+	}
+	for key, entry := range loadChannelRateLimitCooldownSnapshot().untilByRoute {
+		if entry.revision == revision && entry.until > now {
+			snapshot.cooldowns[key.channelId] = append(snapshot.cooldowns[key.channelId], channelRateLimitWindow{key, entry.until})
+		}
+	}
+	return snapshot
+}
+
+func (snapshot ChannelRateLimitMonitorSnapshot) bypassUntil(channelID int, modelName string) int64 {
+	var until int64
+	for _, window := range snapshot.bypasses[channelID] {
+		if channelRateLimitCooldownModelMatches(modelName, window.key.modelName) {
+			until = max(until, window.until)
+		}
+	}
+	return until
+}
+
+// CooldownExclusions includes stability bridges for candidate selection.
+func (snapshot ChannelRateLimitMonitorSnapshot) CooldownExclusions(routes []model.ChannelSmartScheduleRoute) map[string][]int {
+	result := make(map[string][]int)
+	for _, route := range routes {
+		if _, seen := result[route.Model]; seen {
+			continue
+		}
+		modelName := ratio_setting.FormatMatchingModelName(strings.TrimSpace(route.Model))
+		var ids []int
+		for id, windows := range snapshot.cooldowns {
+			cooling := slices.ContainsFunc(windows, func(window channelRateLimitWindow) bool {
+				return channelRateLimitCooldownModelMatches(modelName, window.key.modelName)
+			})
+			if cooling && snapshot.bypassUntil(id, modelName) == 0 {
+				ids = append(ids, id)
+			}
+		}
+		slices.Sort(ids)
+		result[route.Model] = ids
+	}
+	return result
+}
+
+// RouteTimes shows only actual upstream cooldowns for the requested route.
+func (snapshot ChannelRateLimitMonitorSnapshot) RouteTimes(channelID int, modelName string) (cooldownUntil, bypassUntil int64) {
+	modelName = ratio_setting.FormatMatchingModelName(strings.TrimSpace(modelName))
+	if bypassUntil = snapshot.bypassUntil(channelID, modelName); bypassUntil > 0 {
+		return 0, bypassUntil
+	}
+	for _, window := range snapshot.cooldowns[channelID] {
+		if !window.key.stabilityBridge && channelRateLimitCooldownRouteMatches(channelID, modelName, window.key) {
+			cooldownUntil = max(cooldownUntil, window.until)
+		}
+	}
+	return cooldownUntil, 0
 }
 
 func channelRateLimitCooldownUntilMatching(channelId int, modelName string, includeStabilityBridge bool) int64 {

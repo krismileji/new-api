@@ -3,11 +3,13 @@ package service
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/go-redis/redis/v8"
@@ -586,4 +588,86 @@ func TestChannelMonitorRedisRouteHealthProjectionKeepsUnscoredBusinessOutsideHea
 	require.True(t, available)
 	assert.Zero(t, window.Snapshot.EventCount)
 	assert.Len(t, window.Samples, 1)
+}
+
+func TestChannelMonitorRedisRouteHealthDashboardWindowBudgets(t *testing.T) {
+	addr := os.Getenv("TEST_REDIS_ADDR")
+	if addr == "" {
+		addr = miniredis.RunT(t).Addr()
+	}
+	client := redis.NewClient(&redis.Options{Addr: addr})
+	t.Cleanup(func() { require.NoError(t, client.Close()) })
+	ctx := t.Context()
+	now := time.Unix(1_750_000_000, 0)
+	projection, err := newChannelMonitorRedisRouteHealthProjection(client, func(context.Context) (time.Time, error) { return now, nil })
+	require.NoError(t, err)
+	projection.settingsFn = func() model.ChannelMonitorSmartScheduleRealtimeSettings {
+		return model.ChannelMonitorSmartScheduleRealtimeSettings{RetentionMinutes: 60, SampleLimit: 1000}
+	}
+	limits := projection.batchLimitsFn()
+	limits.maxSamples = 2
+	limits.maxPayloadBytes = 2048
+	projection.batchLimitsFn = func() channelMonitorRedisRouteHealthBatchLimits { return limits }
+	modelName := "dashboard-" + common.GetUUID()
+	var targets []ChannelMonitorRedisRouteHealthRouteKey
+	// Two healthy windows exceed one batch together. Oversized, malformed
+	// and wrong-type windows in between must not hide the second one.
+	for _, tc := range []struct {
+		id    int
+		times []int64
+	}{
+		{1, []int64{-3601, -2, -1, 1}},
+		{2, []int64{-3, -2, -1}},
+		{3, []int64{0}},
+		{4, []int64{0}},
+		{5, nil},
+		{6, []int64{0}},
+		{7, nil},
+	} {
+		key := ChannelMonitorRedisRouteHealthRouteKey{ChannelID: tc.id, ModelName: modelName}
+		targets = append(targets, key)
+		if tc.id == 7 {
+			continue
+		}
+		name := ChannelMonitorRedisRouteHealthWindowKey(tc.id, modelName)
+		meta := channelMonitorRedisRouteHealthMetaKey(tc.id, modelName)
+		t.Cleanup(func() { require.NoError(t, client.Del(context.Background(), name, meta).Err()) })
+		require.NoError(t, client.HSet(ctx, meta, "channel_id", tc.id, "model_name", modelName, "retention_minutes", 60).Err())
+		if tc.id == 5 {
+			require.NoError(t, client.Set(ctx, name, "wrong type", time.Minute).Err())
+		}
+		for _, delta := range tc.times {
+			event := newChannelMonitorRedisRouteHealthTestEvent(fmt.Sprint(delta), tc.id, modelName, now.Unix()+delta, 1)
+			payload, err := common.Marshal(channelMonitorRedisRouteHealthSampleFromEvent(event))
+			require.NoError(t, err)
+			if tc.id == 3 {
+				payload = append(payload, strings.Repeat(" ", limits.maxPayloadBytes)...)
+			}
+			if tc.id == 4 {
+				payload = []byte("broken")
+			}
+			require.NoError(t, client.ZAdd(ctx, name, &redis.Z{Score: float64(event.OccurredAt), Member: string(payload)}).Err())
+		}
+	}
+	targets = append(targets, ChannelMonitorRedisRouteHealthRouteKey{ChannelID: 1, ModelName: " " + modelName + " "})
+	var visited []int
+	err = projection.VisitDashboardWindows(ctx, targets, now.Unix(), func(key ChannelMonitorRedisRouteHealthRouteKey, window ChannelMonitorRedisRouteHealthWindow) {
+		visited = append(visited, key.ChannelID)
+		switch key.ChannelID {
+		case 1:
+			require.Len(t, window.Samples, 2)
+			assert.Equal(t, "-2", window.Samples[0].EventID)
+			assert.Equal(t, "-1", window.Samples[1].EventID)
+		case 6:
+			require.Len(t, window.Samples, 1)
+			assert.Equal(t, "0", window.Samples[0].EventID)
+		case 7:
+			assert.Empty(t, window.Samples)
+		}
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []int{1, 6, 7}, visited)
+	count, err := client.ZCard(ctx, ChannelMonitorRedisRouteHealthWindowKey(1, modelName)).Result()
+	require.NoError(t, err)
+	assert.EqualValues(t, 4, count, "dashboard reads must not prune the live window")
 }

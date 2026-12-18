@@ -524,6 +524,36 @@ test('最新窗口高风险时列表和详情使用相同的健康状态、压�
   expect(view.container).not.toHaveTextContent('软健康 健康')
 })
 
+test('部分路由统计不可用时，标记对应窗口并保留同池其他渠道的统计', async () => {
+  const result = createResult()
+  result.routes[2].metrics_unavailable = true
+  result.routes[2].current_window_score = null
+  result.routes[0].recent_traffic = {
+    first_count: 8,
+    retry_count: 2,
+    complete: true,
+    last_request_at: 1_752_777_810,
+  }
+  render(createBoardElement({ result }))
+  expect(screen.getByText(/部分路由窗口统计暂不可用/)).toBeVisible()
+  const affected = screen.getByRole('row', { name: /备用渠道/ })
+  expect(affected).toHaveTextContent('窗口统计暂不可用')
+  expect(affected).not.toHaveTextContent('窗口内暂无样本')
+  const healthy = screen.getByRole('row', { name: /高速渠道/ })
+  expect(healthy).toHaveTextContent('性能 20 次')
+  expect(healthy).toHaveTextContent('首次 8 次 · 重试 2 次')
+  expect(screen.getByText('统计不完整，仅展示已记录的次数')).toBeVisible()
+  const user = userEvent.setup()
+  await user.click(
+    within(affected).getByRole('button', { name: '查看 备用渠道 的调度详情' })
+  )
+  const summary = await screen.findByRole('region', { name: '渠道调度摘要' })
+  expect(summary).toHaveTextContent('窗口统计暂不可用')
+  expect(
+    screen.queryByLabelText('渠道与模型共享窗口数据')
+  ).not.toBeInTheDocument()
+})
+
 test('调度详情打开时，新一轮查询会更新最近业务请求时间', async () => {
   const user = userEvent.setup()
   const result = createResult()

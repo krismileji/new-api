@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"slices"
 	"strings"
 
 	"github.com/QuantumNous/new-api/model"
@@ -15,7 +16,10 @@ type channelSmartScheduleRealtimeRouteMetrics struct {
 	businessPerformance *model.ChannelMonitorRoutePerformanceMetric
 	stability           *model.ChannelMonitorRouteStabilityMetric
 	sampleItem          channelSmartScheduleSampleItem
-	events              []model.ChannelMonitorEvent
+	scorePerformance    channelSmartScheduleWindowScoreMetric
+	scoreStability      channelSmartScheduleWindowScoreMetric
+	adaptiveEvents      []model.ChannelMonitorEvent
+	adaptiveMetric      model.ChannelSmartScheduleAdaptiveHealthMetric
 	snapshot            service.ChannelMonitorRedisRouteHealthSnapshot
 }
 
@@ -76,11 +80,13 @@ func channelSmartScheduleRealtimeRouteMetricViews(
 	// One channel/model window can feed several groups with different
 	// observation boundaries. Decode it once for the widest requested range.
 	starts := make(map[service.ChannelMonitorRedisRouteHealthRouteKey]int64)
-	for _, route := range routes {
+	routesByWindow := make(map[service.ChannelMonitorRedisRouteHealthRouteKey][]int)
+	for i, route := range routes {
 		key, valid := service.NewChannelMonitorRedisRouteHealthRouteKey(route.ChannelId, route.Model)
 		if !valid {
 			continue
 		}
+		routesByWindow[key] = append(routesByWindow[key], i)
 		policy := policyByGroup[route.Group]
 		start := min(performanceStart, generatedAt-int64(policy.StabilityWindowMinutes*60), generatedAt-int64(policy.AdaptiveSamplingWindowSeconds))
 		start = max(start, route.SharedSamples.ObservationSince)
@@ -91,42 +97,33 @@ func channelSmartScheduleRealtimeRouteMetricViews(
 			redisRoutes = append(redisRoutes, key)
 		}
 	}
-	batch, err := service.GetChannelMonitorRedisRouteHealthWindows(ctx, redisRoutes)
+
+	projection, err := service.NewChannelMonitorRedisRouteHealthProjection()
 	if err != nil {
 		return nil, err
 	}
-	trafficByRoute := channelSmartScheduleRecentTrafficByRoute(routes, batch, generatedAt)
-	eventsByRoute := make(map[service.ChannelMonitorRedisRouteHealthRouteKey][]model.ChannelMonitorEvent, len(batch.Windows))
-	for key, window := range batch.Windows {
-		eventsByRoute[key] = channelSmartScheduleRedisWindowEvents(window, key.ChannelID, key.ModelName, starts[key], 0, 0, 0)
-	}
-	for _, route := range routes {
-		policy := policyByGroup[route.Group]
-		routeStabilityStart := generatedAt - int64(policy.StabilityWindowMinutes*60)
-		if route.State.StabilityState == model.ChannelSmartScheduleStabilityProbing &&
-			route.State.StabilitySince > routeStabilityStart {
-			routeStabilityStart = route.State.StabilitySince
+	err = projection.VisitDashboardWindows(ctx, redisRoutes, generatedAt, func(
+		key service.ChannelMonitorRedisRouteHealthRouteKey, window service.ChannelMonitorRedisRouteHealthWindow,
+	) {
+		members := routesByWindow[key]
+		windowRoutes := make([]model.ChannelSmartScheduleRoute, 0, len(members))
+		for _, index := range members {
+			windowRoutes = append(windowRoutes, routes[index])
 		}
-		adaptiveWindowStart := generatedAt - int64(policy.AdaptiveSamplingWindowSeconds)
-		windowStart := min(performanceStart, routeStabilityStart, adaptiveWindowStart)
-		snapshot := service.ChannelMonitorRedisRouteHealthSnapshot{
-			CoverageStart:       batch.CoverageStart,
-			ProjectionStartedAt: batch.ProjectionStartedAt,
+		traffic := channelSmartScheduleRecentTrafficByRoute(windowRoutes, service.ChannelMonitorRedisRouteHealthWindowBatch{
+			Windows: map[service.ChannelMonitorRedisRouteHealthRouteKey]service.ChannelMonitorRedisRouteHealthWindow{key: window},
+		}, generatedAt)
+		events := channelSmartScheduleRedisWindowEvents(window, key.ChannelID, key.ModelName, starts[key], 0, 0, 0)
+		for _, route := range windowRoutes {
+			policy := policyByGroup[route.Group]
+			routeKey := channelSmartScheduleRouteKey{channelId: route.ChannelId, group: route.Group, model: route.Model}
+			view := channelSmartScheduleRealtimeRouteMetricViewFromEvents(route, policy, performanceStart, generatedAt,
+				channelSmartScheduleEventsForWindow(events, route.SharedSamples.ObservationSince, 0), window.Snapshot)
+			view.recentTraffic = traffic[routeKey]
+			views[routeKey] = view
 		}
-		var events []model.ChannelMonitorEvent
-		redisKey, _ := service.NewChannelMonitorRedisRouteHealthRouteKey(route.ChannelId, route.Model)
-		if window, available := batch.Windows[redisKey]; available {
-			snapshot = window.Snapshot
-			events = channelSmartScheduleEventsForWindow(eventsByRoute[redisKey], max(windowStart, route.SharedSamples.ObservationSince), 0)
-		}
-		key := channelSmartScheduleRouteKey{channelId: route.ChannelId, group: route.Group, model: route.Model}
-		view := channelSmartScheduleRealtimeRouteMetricViewFromEvents(
-			route, policy, performanceStart, generatedAt, events, snapshot,
-		)
-		view.recentTraffic = trafficByRoute[key]
-		views[key] = view
-	}
-	return views, nil
+	})
+	return views, err
 }
 
 type channelSmartScheduleRecentTraffic struct {
@@ -191,6 +188,47 @@ func channelSmartScheduleRecentTrafficByRoute(
 	return traffic
 }
 
+// A logical candidate uses business-only samples if any of its members
+// triggers context correction. Keep probe totals separate until the merge.
+type channelSmartScheduleWindowScoreMetric struct {
+	business model.ChannelSmartScheduleAdaptiveHealthMetric
+	probes   model.ChannelSmartScheduleAdaptiveHealthMetric
+}
+
+func (metric *channelSmartScheduleWindowScoreMetric) merge(other channelSmartScheduleWindowScoreMetric) {
+	adjusted := metric.business.ContextAdjusted || other.business.ContextAdjusted
+	metric.business = channelSmartScheduleMergeAdaptiveHealthMetric(metric.business, other.business)
+	metric.business.ContextAdjusted = adjusted
+	if !adjusted {
+		metric.probes = channelSmartScheduleMergeAdaptiveHealthMetric(metric.probes, other.probes)
+	}
+}
+
+func (metric channelSmartScheduleWindowScoreMetric) combined() model.ChannelSmartScheduleAdaptiveHealthMetric {
+	if metric.business.ContextAdjusted || metric.probes.RequestCount == 0 {
+		return metric.business
+	}
+	return channelSmartScheduleMergeAdaptiveHealthMetric(metric.business, metric.probes)
+}
+
+func channelSmartScheduleWindowScoreMetrics(
+	business, probes []model.ChannelMonitorEvent,
+	policy channelSmartSchedulePolicy,
+) channelSmartScheduleWindowScoreMetric {
+	metric := channelSmartScheduleWindowScoreMetric{}
+	if len(business) > 0 {
+		metric.business = channelSmartScheduleRealtimeAdaptiveMetricFromEvents(
+			business, policy.AdaptiveSamplingFirstTokenWarningSeconds, policy.AdaptiveSamplingFirstTokenCriticalSeconds, policy.FirstTokenContext,
+		)
+	}
+	if !metric.business.ContextAdjusted && len(probes) > 0 {
+		metric.probes = channelSmartScheduleRealtimeAdaptiveMetricFromEvents(
+			probes, policy.AdaptiveSamplingFirstTokenWarningSeconds, policy.AdaptiveSamplingFirstTokenCriticalSeconds,
+		)
+	}
+	return metric
+}
+
 func channelSmartScheduleRealtimeRouteMetricViewFromEvents(
 	route model.ChannelSmartScheduleRoute,
 	policy channelSmartSchedulePolicy,
@@ -205,7 +243,17 @@ func channelSmartScheduleRealtimeRouteMetricViewFromEvents(
 		routeStabilityStart = route.State.StabilitySince
 	}
 	performanceEvents := channelSmartScheduleEventsForWindow(events, performanceStart, 0)
-	view := channelSmartScheduleRealtimeRouteMetrics{events: events, snapshot: snapshot}
+	// Only the newest adaptive events are needed for a cross-member top-N.
+	// Clone the tail so the full window can be released after this callback.
+	adaptive := channelSmartScheduleEventsForWindow(events, generatedAt-int64(policy.AdaptiveSamplingWindowSeconds), policy.AdaptiveSamplingWindowRequests)
+	view := channelSmartScheduleRealtimeRouteMetrics{snapshot: snapshot}
+	if route.LogicalChannelId > 0 {
+		view.adaptiveEvents = slices.Clone(adaptive)
+	} else {
+		view.adaptiveMetric = channelSmartScheduleRealtimeAdaptiveMetricFromEvents(
+			adaptive, policy.AdaptiveSamplingFirstTokenWarningSeconds, policy.AdaptiveSamplingFirstTokenCriticalSeconds, policy.FirstTokenContext,
+		)
+	}
 	if metric, available := channelSmartScheduleRealtimePerformanceMetric(
 		route, performanceEvents, policy,
 	); available {
@@ -219,20 +267,31 @@ func channelSmartScheduleRealtimeRouteMetricViewFromEvents(
 			probes = append(probes, events[i])
 		}
 	}
-	performanceSampleEvents := channelSmartScheduleEventsForWindow(probes, performanceStart, 0)
-	if len(performanceSampleEvents) == 0 {
-		view.businessPerformance = view.performance
-	} else if len(performanceSampleEvents) < len(performanceEvents) {
-		businessEvents := make([]model.ChannelMonitorEvent, 0, len(performanceEvents)-len(performanceSampleEvents))
-		for i := range performanceEvents {
-			if performanceEvents[i].Source == model.ChannelMonitorEventSourceBusiness {
-				businessEvents = append(businessEvents, performanceEvents[i])
+
+	business := events
+	if len(probes) > 0 {
+		business = make([]model.ChannelMonitorEvent, 0, len(events)-len(probes))
+		for i := range events {
+			if events[i].Source == model.ChannelMonitorEventSourceBusiness {
+				business = append(business, events[i])
 			}
 		}
-		metric, _ := channelSmartScheduleRealtimePerformanceMetric(route, businessEvents, policy)
+	}
+	performanceSampleEvents := channelSmartScheduleEventsForWindow(probes, performanceStart, 0)
+	businessPerformanceEvents := channelSmartScheduleEventsForWindow(business, performanceStart, 0)
+	if len(performanceSampleEvents) == 0 {
+		view.businessPerformance = view.performance
+	} else if len(businessPerformanceEvents) > 0 {
+		metric, _ := channelSmartScheduleRealtimePerformanceMetric(route, businessPerformanceEvents, policy)
 		view.businessPerformance = &metric
 	}
 
+	view.scorePerformance = channelSmartScheduleWindowScoreMetrics(businessPerformanceEvents, performanceSampleEvents, policy)
+	scoreStabilityStart := generatedAt - int64(policy.StabilityWindowMinutes*60)
+	view.scoreStability = channelSmartScheduleWindowScoreMetrics(
+		channelSmartScheduleEventsForWindow(business, scoreStabilityStart, 0),
+		channelSmartScheduleEventsForWindow(probes, scoreStabilityStart, 0), policy,
+	)
 	stabilitySampleEvents := channelSmartScheduleEventsForWindow(probes, routeStabilityStart, 0)
 	if policy.StabilityEnabled {
 		stabilityEvents := channelSmartScheduleEventsForWindow(events, routeStabilityStart, 0)

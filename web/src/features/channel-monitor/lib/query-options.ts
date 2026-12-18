@@ -123,6 +123,9 @@ function getChannelMonitorManualRefreshTargets(
   ]
   if (scope.view === 'status-probe') {
     targets.push({ queryKey: ['channel-monitor', 'status-probe'] })
+    targets.push({ queryKey: ['channel-monitor', 'passive', 'status'] })
+  } else if (scope.view === 'groups') {
+    targets.push({ queryKey: ['channel-monitor', 'passive', 'group'] })
   }
   if (scope.taskHistoryOpen) {
     targets.push({ queryKey: CHANNEL_MONITOR_TASK_HISTORY_QUERY_KEY })

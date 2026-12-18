@@ -84,6 +84,62 @@ func TestGetChannelMonitorSmartScheduleRoutesRefreshesTrafficForRatioPool(t *tes
 	}
 }
 
+func TestSmartScheduleMetricsRetainHealthyRouteOnBrokenWindow(t *testing.T) {
+	db := setupChannelMonitorControllerTestDB(t)
+	policy := channelSmartScheduleTestGroupPolicy("vip", channelMonitorSmartScheduleStrategyFirstToken, true,
+		channelMonitorSmartScheduleApplyWeight, []string{"model-a"}, 1, 90, 30)
+	usePersistedChannelMonitorOptions(t, db, map[string]string{
+		channelMonitorSmartScheduleEnabledOption:       "true",
+		channelMonitorSmartScheduleGroupPoliciesOption: channelSmartScheduleTestGroupPoliciesJSON(t, policy),
+	})
+	for _, id := range []int{1, 2} {
+		require.NoError(t, db.Create(&model.Channel{Id: id, Name: "test", Group: "vip", Models: "model-a", Status: common.ChannelStatusEnabled}).Error)
+		require.NoError(t, db.Create(&model.Ability{ChannelId: id, Group: "vip", Model: "model-a", Enabled: true, Weight: 100}).Error)
+		require.NoError(t, db.Create(&model.ChannelSmartScheduleRouteState{ChannelId: id, GroupName: "vip", ModelName: "model-a", ParticipationSet: true}).Error)
+	}
+	firstToken := 123.0
+	require.NoError(t, projectChannelSmartScheduleMetricEventForTest(1, "vip", "model-a", common.GetTimestamp()-5, true, &firstToken, nil, nil, false))
+	require.NoError(t, common.RDB.Set(t.Context(), service.ChannelMonitorRedisRouteHealthWindowKey(2, "model-a"), "wrong type", 0).Err())
+	c, recorder := newChannelMonitorControllerContext(t, http.MethodGet, "/api/channel_monitor/schedule", nil)
+	GetChannelMonitorSmartScheduleRoutes(c)
+	var response struct {
+		Success bool
+		Data    struct {
+			Routes       []channelSmartScheduleRouteResponse
+			MetricsError string                                       `json:"metrics_error"`
+			Coverage     channelSmartScheduleMetricCoverageResponse   `json:"metric_coverage"`
+			Degraded     bool                                         `json:"realtime_degraded"`
+			Available    bool                                         `json:"performance_metrics_available"`
+			Performance  []model.ChannelMonitorRoutePerformanceMetric `json:"performance_items"`
+			Samples      []channelSmartScheduleSampleItem             `json:"sample_items"`
+		}
+	}
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+	require.True(t, response.Success)
+	data := response.Data
+	assert.True(t, data.Degraded)
+	assert.True(t, data.Available)
+	assert.Empty(t, data.MetricsError)
+	assert.False(t, data.Coverage.PerformanceWindowComplete)
+	assert.False(t, data.Coverage.StabilityWindowComplete)
+	require.Len(t, data.Performance, 1)
+	assert.Equal(t, 1, data.Performance[0].ChannelId)
+	require.Len(t, data.Samples, 1)
+	assert.Equal(t, 1, data.Samples[0].ChannelId)
+	require.Len(t, data.Routes, 2)
+	for _, route := range data.Routes {
+		if route.ChannelId == 1 {
+			assert.False(t, route.MetricsUnavailable)
+			require.NotNil(t, route.RecentTraffic)
+			assert.Equal(t, 1, route.RecentTraffic.FirstCount)
+		} else {
+			assert.True(t, route.MetricsUnavailable)
+			assert.Nil(t, route.RecentTraffic)
+			assert.Nil(t, route.CurrentWindowScoreDetails)
+		}
+	}
+}
+
 func TestSmartScheduleModifiedModelCountsOnlyMatchedRoute(t *testing.T) {
 	setupChannelMonitorControllerTestDB(t)
 	const base = "qwen3-max"
@@ -104,11 +160,12 @@ func TestSmartScheduleModifiedModelCountsOnlyMatchedRoute(t *testing.T) {
 	matched := views[channelSmartScheduleRouteKey{1, "vip", base}]
 	require.NotNil(t, matched.recentTraffic)
 	assert.Equal(t, 1, matched.recentTraffic.FirstCount)
-	assert.Len(t, matched.events, 1)
+	require.NotNil(t, matched.performance)
+	assert.Equal(t, 1, matched.performance.SampleCount)
 	unused := views[channelSmartScheduleRouteKey{1, "vip", modified}]
 	require.NotNil(t, unused.recentTraffic)
 	assert.Zero(t, unused.recentTraffic.FirstCount)
-	assert.Empty(t, unused.events)
+	assert.Nil(t, unused.performance)
 }
 
 func TestSmartScheduleSharedWindowsKeepPerGroupBoundariesAndWeightedTPS(t *testing.T) {
@@ -186,13 +243,15 @@ func TestSmartScheduleClearingProtectionResetsScoresButKeepsBusinessTraffic(t *t
 	require.NoError(t, err)
 	require.True(t, status.Available)
 	views, err := channelSmartScheduleRealtimeRouteMetricViews(ctx, routes,
-		map[string]channelSmartSchedulePolicy{"vip": {}}, now-600, cleared.ObservationSince)
+		map[string]channelSmartSchedulePolicy{"vip": {StabilityWindowMinutes: 5, StabilityEnabled: true}}, now-600, cleared.ObservationSince)
 	require.NoError(t, err)
 	view := views[channelSmartScheduleRouteKey{1, "vip", "model-a"}]
 	require.NotNil(t, view.recentTraffic)
 	assert.Equal(t, 2, view.recentTraffic.FirstCount)
-	require.Len(t, view.events, 1)
-	assert.Equal(t, model.ChannelMonitorEventOutcomeSuccess, view.events[0].Outcome)
+	require.NotNil(t, view.performance)
+	assert.Equal(t, 1, view.performance.SampleCount)
+	require.NotNil(t, view.stability)
+	assert.Equal(t, int64(1), view.stability.SuccessCount)
 }
 
 func TestGetChannelMonitorSmartScheduleRoutesScoresCostWithoutPerformance(t *testing.T) {

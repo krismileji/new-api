@@ -329,6 +329,14 @@ describe('channel monitor query policy', () => {
         queryKey: ['channel-monitor', 'status-probe', 'history', 1],
       },
       {
+        name: 'passive-status',
+        queryKey: ['channel-monitor', 'passive', 'status', 'model-a', 1],
+      },
+      {
+        name: 'passive-group',
+        queryKey: ['channel-monitor', 'passive', 'group', 'model-b', 2],
+      },
+      {
         name: 'task-history',
         queryKey: ['channel-monitor-task-history', 'ratio', 1],
       },
@@ -380,6 +388,8 @@ describe('channel monitor query policy', () => {
       assert.deepEqual(Object.fromEntries(requestCounts), {
         'status-overview': 1,
         'status-history': 1,
+        'passive-status': 1,
+        'passive-group': 0,
         'task-history': 1,
         'schedule-history': 0,
         overview: 1,
@@ -390,6 +400,11 @@ describe('channel monitor query policy', () => {
       })
 
       requestCounts.forEach((_, name) => requestCounts.set(name, 0))
+      await refetchChannelMonitorQueries(queryClient, { view: 'groups' })
+      expect(requestCounts.get('passive-group')).toBe(1)
+      expect(requestCounts.get('passive-status')).toBe(0)
+
+      requestCounts.forEach((_, name) => requestCounts.set(name, 0))
       await refetchChannelMonitorQueries(queryClient, {
         view: 'smart-schedule',
         smartScheduleHistoryOpen: true,
@@ -397,6 +412,8 @@ describe('channel monitor query policy', () => {
       assert.deepEqual(Object.fromEntries(requestCounts), {
         'status-overview': 0,
         'status-history': 0,
+        'passive-status': 0,
+        'passive-group': 0,
         'task-history': 0,
         'schedule-history': 1,
         overview: 1,

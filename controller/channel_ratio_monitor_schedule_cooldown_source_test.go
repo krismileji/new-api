@@ -77,7 +77,7 @@ func TestSmartScheduleCooldownResponseDistinguishesStabilityProtectionFrom429(t 
 					{ChannelId: 1904, Group: "vip", Model: "model-a"}: {RateLimitCoolingDown: &cooling},
 					{ChannelId: 1904, Group: "vip", Model: "model-*"}: {RateLimitCoolingDown: &cooling},
 				}
-				responses := channelSmartScheduleRouteResponses([]model.ChannelSmartScheduleRoute{
+				responses := channelSmartScheduleRouteResponses(service.LoadChannelRateLimitMonitorSnapshot(t.Context()), []model.ChannelSmartScheduleRoute{
 					{ChannelId: 1904, Group: "vip", Model: "model-a", State: state},
 					{ChannelId: 1904, Group: "vip", Model: "model-*", State: state},
 				}, runtimeViews)

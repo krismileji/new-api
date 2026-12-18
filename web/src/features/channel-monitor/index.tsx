@@ -1518,7 +1518,11 @@ function ChannelMonitorContent() {
             </div>
           </TabsContent>
           <TabsContent value='groups'>
-            {view === 'groups' && <ChannelPassiveMonitorPanel scope='group' />}
+            <ChannelMonitorPrivate fallback={null}>
+              {view === 'groups' && (
+                <ChannelPassiveMonitorPanel scope='group' />
+              )}
+            </ChannelMonitorPrivate>
             <ChannelMonitorGroupView
               groups={filteredGroups}
               successByGroup={successByGroup}
