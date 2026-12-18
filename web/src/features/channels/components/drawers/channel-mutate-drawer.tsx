@@ -344,6 +344,7 @@ const SENSITIVE_FORM_FIELDS = [
   'tls_insecure_skip_verify',
   'no_charge_empty_failure',
   'pass_through_body_enabled',
+  'disable_alpha_search',
   'responses_websocket_enabled',
   'system_prompt',
   'system_prompt_override',

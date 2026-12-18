@@ -46,6 +46,7 @@ import type { TaskPluginOption } from '../../api'
 import {
   CHANNEL_TYPE_OLLAMA,
   CHANNEL_TYPE_SGLANG,
+  CHANNEL_TYPE_SUB2API,
   CHANNEL_TYPE_VLLM,
 } from '../../constants'
 import { channelSchema, type Channel } from '../../types'
@@ -1411,7 +1412,12 @@ test('quick options show only applicable shortcuts when the provider changes', a
   render(<ConfigurationHarness />)
   await user.click(screen.getByRole('option', { name: 'OpenAI Built-in #1' }))
   let quick = within(screen.getByRole('group', { name: 'Quick options' }))
-  expect(quick.getAllByRole('switch')).toHaveLength(6)
+  expect(
+    quick.queryByRole('switch', { name: '支持 Codex 联网搜索' })
+  ).not.toBeInTheDocument()
+  expect(
+    quick.getByRole('switch', { name: 'Responses WebSocket' })
+  ).toBeVisible()
   expect(
     quick.queryByRole('switch', { name: 'Force Format' })
   ).not.toBeInTheDocument()
@@ -1429,7 +1435,9 @@ test('quick options show only applicable shortcuts when the provider changes', a
   await user.click(screen.getByRole('button', { name: 'Change provider' }))
   await user.click(screen.getByRole('option', { name: /^DeepSeek / }))
   quick = within(screen.getByRole('group', { name: 'Quick options' }))
-  expect(quick.getAllByRole('switch')).toHaveLength(5)
+  expect(
+    quick.queryByRole('switch', { name: '支持 Codex 联网搜索' })
+  ).not.toBeInTheDocument()
   expect(
     quick.queryByRole('switch', { name: 'Responses WebSocket' })
   ).not.toBeInTheDocument()
@@ -2999,12 +3007,15 @@ test('the redirect panel batch action starts empty and only applies explicitly s
 
 test('on wide screens the quick options move into the header as a compact toggle strip and leave the form', async () => {
   useWideScreen()
+  editingChannel.type = CHANNEL_TYPE_SUB2API
   const user = userEvent.setup()
   render(<ConfigurationHarness currentRow={editingChannel} />)
   await screen.findByDisplayValue('Existing channel')
   const quick = screen.getByRole('group', { name: 'Quick options' })
   expect(quick.closest('[data-slot="sheet-header"]')).not.toBeNull()
-  expect(within(quick).getAllByRole('switch')).toHaveLength(6)
+  expect(
+    within(quick).getByRole('switch', { name: '支持 Codex 联网搜索' })
+  ).toBeChecked()
   // Second header row: status badge and description on the left, toggles right.
   const statusRow = quick.parentElement
   if (!statusRow) throw new Error('status row missing')

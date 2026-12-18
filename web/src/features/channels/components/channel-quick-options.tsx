@@ -29,7 +29,11 @@ import { SettingsSwitchField } from '@/features/system-settings/components/setti
 import { ChannelHealthSource } from '@/features/system-settings/request-policies/related-policy-link'
 import { cn } from '@/lib/utils'
 
-import { CHANNEL_TYPE_TASK_PLUGIN, MODEL_FETCHABLE_TYPES } from '../constants'
+import {
+  CHANNEL_TYPE_TASK_PLUGIN,
+  MODEL_FETCHABLE_TYPES,
+  NATIVE_ALPHA_SEARCH_TYPES,
+} from '../constants'
 import type { ChannelFormValues } from '../lib/channel-form'
 import {
   getHeaderPassthroughState,
@@ -85,6 +89,7 @@ export function ChannelQuickOptions(props: ChannelQuickOptionsProps) {
     autoBan,
     modelCheck,
     websocket,
+    disableAlphaSearch,
     streamOnly,
     noChargeEmptyFailure,
   ] = useWatch({
@@ -95,6 +100,7 @@ export function ChannelQuickOptions(props: ChannelQuickOptionsProps) {
       'auto_ban',
       'upstream_model_update_check_enabled',
       'responses_websocket_enabled',
+      'disable_alpha_search',
       'stream_only',
       'no_charge_empty_failure',
     ],
@@ -106,6 +112,7 @@ export function ChannelQuickOptions(props: ChannelQuickOptionsProps) {
       | 'pass_through_body_enabled'
       | 'upstream_model_update_check_enabled'
       | 'responses_websocket_enabled'
+      | 'disable_alpha_search'
       | 'stream_only'
       | 'no_charge_empty_failure',
     value: boolean
@@ -244,6 +251,16 @@ export function ChannelQuickOptions(props: ChannelQuickOptionsProps) {
       checked: websocket === true,
       onCheckedChange: (value) =>
         setOption('responses_websocket_enabled', value),
+      disabled: sensitiveDisabled,
+    })
+  }
+  if (NATIVE_ALPHA_SEARCH_TYPES.has(props.channelType)) {
+    options.push({
+      key: 'alpha-search',
+      label: '支持 Codex 联网搜索',
+      description: '关闭后，仅 /v1/alpha/search 请求会跳过此渠道。',
+      checked: !disableAlphaSearch,
+      onCheckedChange: (value) => setOption('disable_alpha_search', !value),
       disabled: sensitiveDisabled,
     })
   }

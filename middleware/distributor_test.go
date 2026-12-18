@@ -12,10 +12,12 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	appdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -454,6 +456,69 @@ func TestDistributeModelAvailability(t *testing.T) {
 							assert.Contains(t, w.Body.String(), `"code":"model_not_found"`)
 							assert.Contains(t, w.Body.String(), "Model "+tc.model+" is not configured for any group available to this request")
 						}
+					})
+				}
+			}
+		})
+	}
+}
+
+func TestDistributeAlphaSearch(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			db := setupChannelRoutingTestDB(t, dialect)
+			disabled := `{"disable_alpha_search":true}`
+			primary := &model.Channel{Type: constant.ChannelTypeSub2API, Models: "shared,private", Setting: &disabled, Priority: common.GetPointer[int64](30)}
+			search := &model.Channel{Type: constant.ChannelTypeSub2API, Models: "shared", Priority: common.GetPointer[int64](20)}
+			backup := &model.Channel{Type: constant.ChannelTypeCodex, Models: "shared"}
+			for _, ch := range []*model.Channel{
+				primary, search, backup,
+				{Type: constant.ChannelTypeNewAPI, Models: "shared", Setting: &disabled, Priority: common.GetPointer[int64](10)},
+				{Type: constant.ChannelTypeCodex, Models: "private", Setting: &disabled},
+			} {
+				ch.Group, ch.Status, ch.Key = "default", common.ChannelStatusEnabled, "routing-test"
+				require.NoError(t, db.Create(ch).Error)
+				require.NoError(t, ch.AddAbilities(db))
+			}
+			for _, cache := range []bool{false, true} {
+				common.MemoryCacheEnabled = cache
+				model.InitChannelCache()
+				for _, tc := range []struct {
+					name, path, modelName string
+					pin                   bool
+					status, wantChannel   int
+				}{
+					{"search skips disabled channels", "/v1/alpha/search", "shared", false, http.StatusNoContent, search.Id},
+					{"responses keep original priority", "/v1/responses", "shared", false, http.StatusNoContent, primary.Id},
+					{"no eligible channel", "/v1/alpha/search", "private", false, http.StatusServiceUnavailable, 0},
+					{"pin cannot override disabled search", "/v1/alpha/search", "shared", true, http.StatusBadRequest, 0},
+				} {
+					t.Run(fmt.Sprintf("cache=%t/%s", cache, tc.name), func(t *testing.T) {
+						router := gin.New()
+						router.POST(tc.path, func(c *gin.Context) {
+							common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+							if tc.pin {
+								service.GetChannelConstraints(c).AddPin(appdto.ChannelPin{ChannelId: primary.Id, Source: appdto.PinSourceToken})
+							}
+						}, Distribute(), func(c *gin.Context) {
+							selected := common.GetContextKeyInt(c, constant.ContextKeyChannelId)
+							require.Equal(t, tc.wantChannel, selected)
+							if tc.path == "/v1/alpha/search" {
+								next, _, err := service.CacheGetRandomSatisfiedChannel(&service.RetryParam{
+									Ctx: c, TokenGroup: "default", ModelName: tc.modelName, IsRetry: true,
+								}, model.ChannelSelectionOptions{ExcludedChannelIds: []int{selected}})
+								require.NoError(t, err)
+								require.NotNil(t, next)
+								assert.Equal(t, backup.Id, next.Id)
+							}
+							c.Status(http.StatusNoContent)
+						})
+						req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(fmt.Sprintf(`{"model":%q}`, tc.modelName)))
+						req.Header.Set("Content-Type", "application/json")
+						w := httptest.NewRecorder()
+						router.ServeHTTP(w, req)
+						assert.Equal(t, tc.status, w.Code, w.Body.String())
 					})
 				}
 			}

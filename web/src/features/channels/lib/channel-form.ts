@@ -29,6 +29,7 @@ import {
   ERROR_MESSAGES,
   FIELD_PASSTHROUGH_TYPES,
   MODEL_FETCHABLE_TYPES,
+  NATIVE_ALPHA_SEARCH_TYPES,
   OPENAI_FIELD_PASSTHROUGH_TYPES,
 } from '../constants'
 import type { Channel } from '../types'
@@ -274,6 +275,7 @@ export const channelFormSchema = z
     no_charge_empty_failure: z.boolean().optional(),
     pass_through_body_enabled: z.boolean().optional(),
     stream_only: z.boolean().optional(),
+    disable_alpha_search: z.boolean().optional(),
     responses_websocket_enabled: z.boolean().optional(),
     system_prompt: z.string().optional(),
     system_prompt_override: z.boolean().optional(),
@@ -482,6 +484,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   no_charge_empty_failure: false,
   pass_through_body_enabled: false,
   stream_only: false,
+  disable_alpha_search: false,
   responses_websocket_enabled: false,
   system_prompt: '',
   system_prompt_override: false,
@@ -536,6 +539,7 @@ export function transformChannelToFormDefaults(
     no_charge_empty_failure: false,
     pass_through_body_enabled: false,
     stream_only: false,
+    disable_alpha_search: false,
     responses_websocket_enabled: false,
     system_prompt: '',
     system_prompt_override: false,
@@ -565,6 +569,7 @@ export function transformChannelToFormDefaults(
         no_charge_empty_failure: parsed.no_charge_empty_failure === true,
         pass_through_body_enabled: parsed.pass_through_body_enabled || false,
         stream_only: parsed.stream_only === true,
+        disable_alpha_search: parsed.disable_alpha_search === true,
         responses_websocket_enabled:
           parsed.responses_websocket_enabled === true,
         system_prompt: parsed.system_prompt || '',
@@ -751,6 +756,12 @@ export function buildSettingJSON(formData: ChannelFormValues): string {
   }
   if (formData.no_charge_empty_failure === true) {
     settingObj.no_charge_empty_failure = true
+  }
+  if (
+    formData.disable_alpha_search === true &&
+    NATIVE_ALPHA_SEARCH_TYPES.has(formData.type)
+  ) {
+    settingObj.disable_alpha_search = true
   }
 
   return JSON.stringify(settingObj)

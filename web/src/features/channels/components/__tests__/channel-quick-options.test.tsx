@@ -40,6 +40,7 @@ import {
 import { CHANNEL_TYPE_ADVANCED_CUSTOM } from '../../lib/advanced-custom'
 import {
   CHANNEL_FORM_DEFAULT_VALUES,
+  channelFormSchema,
   transformChannelToFormDefaults,
   transformFormDataToCreatePayload,
   transformFormDataToUpdatePayload,
@@ -51,6 +52,7 @@ import type { PassthroughKind } from '../dialogs/passthrough-warning-dialog'
 
 type HarnessProps = {
   channelType?: number
+  sensitiveLocked?: boolean
   layout?: 'stacked' | 'inline'
   values?: Partial<ChannelFormValues>
   confirm: (kind: PassthroughKind) => Promise<boolean>
@@ -84,7 +86,7 @@ function QuickOptionsHarness(props: HarnessProps) {
           >
             <ChannelQuickOptions
               channelType={channelType}
-              sensitiveLocked={false}
+              sensitiveLocked={props.sensitiveLocked ?? false}
               disabled={false}
               layout={props.layout}
               confirmEnablePassthrough={props.confirm}
@@ -451,6 +453,91 @@ describe('responses websocket quick option', () => {
       ).not.toBeInTheDocument()
     }
   )
+})
+
+describe('Codex web search quick option', () => {
+  const searchSwitch = { name: '支持 Codex 联网搜索' }
+
+  test.each([57, CHANNEL_TYPE_NEW_API, CHANNEL_TYPE_SUB2API])(
+    'defaults to enabled but requires sensitive write permission for type %s',
+    (channelType) => {
+      render(
+        <QuickOptionsHarness
+          channelType={channelType}
+          layout='inline'
+          sensitiveLocked
+          confirm={() => Promise.resolve(true)}
+        />
+      )
+      const toggle = screen.getByRole('switch', searchSwitch)
+      expect(toggle).toBeChecked()
+      expect(toggle).toHaveAttribute('aria-disabled', 'true')
+    }
+  )
+
+  test.each([true, false])(
+    'restores the saved setting and toggles search to %s',
+    async (enabled) => {
+      const user = userEvent.setup()
+      const channel = channelSchema.parse({
+        id: 1,
+        type: CHANNEL_TYPE_SUB2API,
+        name: 'Sub2API',
+        key: '',
+        models: 'gpt-5',
+        status: 1,
+        created_time: 0,
+        test_time: 0,
+        response_time: 0,
+        balance_updated_time: 0,
+        setting: enabled ? '{"disable_alpha_search":true}' : '{}',
+      })
+      const saved: ChannelFormValues[] = []
+      render(
+        <QuickOptionsHarness
+          channelType={channel.type}
+          values={transformChannelToFormDefaults(channel)}
+          confirm={() => Promise.resolve(true)}
+          onSave={(values) => saved.push(channelFormSchema.parse(values))}
+        />
+      )
+      const toggle = screen.getByRole('switch', searchSwitch)
+      expect(toggle).toHaveAttribute('aria-checked', String(!enabled))
+      expect(toggle).toHaveAccessibleDescription(/\/v1\/alpha\/search/)
+      toggle.focus()
+      await user.keyboard(' ')
+      expect(toggle).toHaveAttribute('aria-checked', String(enabled))
+      await user.click(screen.getByRole('button', { name: 'Save' }))
+      await waitFor(() => expect(saved).toHaveLength(1))
+      for (const payload of [
+        transformFormDataToCreatePayload(saved[0]).channel,
+        transformFormDataToUpdatePayload(saved[0], channel.id),
+      ]) {
+        const setting = JSON.parse(payload.setting ?? '{}')
+        expect(setting.disable_alpha_search).toBe(enabled ? undefined : true)
+      }
+    }
+  )
+
+  test('switching to a custom route hides and drops the override', () => {
+    const values = {
+      ...CHANNEL_FORM_DEFAULT_VALUES,
+      type: CHANNEL_TYPE_ADVANCED_CUSTOM,
+      disable_alpha_search: true,
+    }
+    render(
+      <QuickOptionsHarness
+        channelType={values.type}
+        values={values}
+        confirm={() => Promise.resolve(true)}
+      />
+    )
+    expect(screen.queryByRole('switch', searchSwitch)).not.toBeInTheDocument()
+    const payload = transformFormDataToUpdatePayload(values, 1)
+    expect(JSON.parse(payload.setting ?? '{}')).not.toHaveProperty(
+      'disable_alpha_search'
+    )
+  })
 })
 
 describe('stream-only quick option', () => {

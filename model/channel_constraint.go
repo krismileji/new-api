@@ -96,6 +96,12 @@ func channelMatchesFilter(ch *Channel, modelName string, filter dto.ChannelFilte
 		if filter.RequestPath == "" {
 			return true
 		}
+		if filter.RequestPath == "/v1/alpha/search" {
+			switch ch.Type {
+			case constant.ChannelTypeSub2API, constant.ChannelTypeNewAPI, constant.ChannelTypeCodex:
+				return !ch.GetSetting().DisableAlphaSearch
+			}
+		}
 		if !constant.IsAdvancedCustomChannel(ch.Type) {
 			return true
 		}

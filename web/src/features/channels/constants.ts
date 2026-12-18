@@ -502,6 +502,12 @@ export const FIELD_DESCRIPTIONS = {
 // Channel Type Specific Configurations
 // ============================================================================
 
+export const NATIVE_ALPHA_SEARCH_TYPES = new Set([
+  57, // Codex
+  CHANNEL_TYPE_SUB2API,
+  CHANNEL_TYPE_NEW_API,
+])
+
 export const MODEL_FETCHABLE_TYPES = new Set([
   1,
   4,
