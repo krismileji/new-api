@@ -3,6 +3,7 @@ package service
 import (
 	"fmt"
 	"html"
+	"slices"
 	"strings"
 	"time"
 
@@ -10,8 +11,8 @@ import (
 )
 
 const (
-	channelMonitorPoolCongestionAlertSeconds   = 60
-	channelMonitorConsumerDeadlineAlertSeconds = 120
+	channelMonitorPoolCongestionAlertSeconds = 60
+	channelMonitorDeadlineAlertSeconds       = 120
 )
 
 // Diagnostics use the health worker's samples, not page refreshes. Counters
@@ -39,9 +40,9 @@ type ChannelMonitorRecoveryRedisPool struct {
 	ContextDeadlineDelta uint64 `json:"context_deadline_delta"`
 }
 
-// The aggregate deadline reason has no role. Only suppress it when the
-// affected client is unambiguously the dedicated background consumer.
-func (diagnostics *ChannelMonitorRecoveryDiagnostics) transientConsumerDeadline() bool {
+// The aggregate deadline reason has no role. A timeout in multiple pools
+// can signal a wider outage, even when each pool is below its own threshold.
+func (diagnostics *ChannelMonitorRecoveryDiagnostics) transientMonitorDeadline() bool {
 	if !diagnostics.ObservationComplete || diagnostics.PoolCongestionConfirmed {
 		return false
 	}
@@ -50,13 +51,19 @@ func (diagnostics *ChannelMonitorRecoveryDiagnostics) transientConsumerDeadline(
 		if pool.DegradedReason != common.RedisClientPoolDegradedReasonContextDeadline {
 			continue
 		}
-		if pool.Role != common.RedisClientRoleMonitorConsumer || pool.Shared || pool.Unavailable ||
-			pool.ContextDeadlineBurst || pool.ContextDeadlineSeconds >= channelMonitorConsumerDeadlineAlertSeconds {
+		if pool.Role != common.RedisClientRoleMonitorConsumer && pool.Role != common.RedisClientRoleMonitorRead {
+			return false
+		}
+		if found || pool.Shared || pool.Unavailable || pool.ContextDeadlineBurst || pool.ContextDeadlineSeconds >= channelMonitorDeadlineAlertSeconds {
 			return false
 		}
 		found = true
 	}
 	return found
+}
+
+func (diagnostics *ChannelMonitorRecoveryDiagnostics) pendingEvents() int64 {
+	return diagnostics.EventPendingCount + int64(diagnostics.WriterQueueDepth) + diagnostics.EventOutboxPendingCount
 }
 
 func deriveChannelMonitorRecoveryDiagnostics(input channelMonitorRecoveryInput, previous ChannelMonitorRecovery) *ChannelMonitorRecoveryDiagnostics {
@@ -137,6 +144,9 @@ func writeChannelMonitorRecoveryDiagnostics(content *strings.Builder, snapshot C
 		fmt.Fprintf(content, "<p><strong>待处理明细：</strong>事件消费 %d 条，监控采集 %d 条，事件补偿 %d 条；成本待记账 %d 条，成本待确认 %d 条，成本未读取 %d 条。各处理阶段合计不代表失败请求数。</p>",
 			diagnostics.EventPendingCount, diagnostics.WriterQueueDepth, diagnostics.EventOutboxPendingCount,
 			diagnostics.CostOutboxPendingCount, diagnostics.CostStreamPendingCount, diagnostics.CostStreamUnreadCount)
+		if diagnostics.CostOutboxPendingCount > 0 && !slices.Contains(snapshot.DegradedReasons, ChannelMonitorRedisDegradedReasonCostOutboxBacklog) {
+			content.WriteString("<p>待记账成本已计入合计。后台按分钟批量记账，当前未达到积压条件。</p>")
+		}
 		for _, oldest := range []struct {
 			label string
 			at    int64

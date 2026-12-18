@@ -68,7 +68,7 @@ func deriveChannelMonitorRecovery(input channelMonitorRecoveryInput, previous ch
 	reasons := append([]string{}, input.ExtraReasons...)
 	gaps := append([]string{}, previous.Snapshot.DataGapReasons...)
 	gaps = append(gaps, input.DataGapReasons...)
-	transientDeadline := diagnostics.transientConsumerDeadline()
+	transientDeadline := diagnostics.transientMonitorDeadline()
 	for _, reason := range raw.DegradedReasons {
 		switch reason {
 		case ChannelMonitorRedisDegradedReasonWriterQueueFull, ChannelMonitorRedisDegradedReasonCostPublishFailure, ChannelMonitorRedisDegradedReasonCostDeadLetter, "samples_dropped", "daily_replay_incomplete":
@@ -146,12 +146,23 @@ func deriveChannelMonitorRecovery(input channelMonitorRecoveryInput, previous ch
 		projectionSince = 0
 	}
 
-	pending := max(0, raw.PendingCount) + int64(max(0, raw.WriterQueueDepth)) + max(0, input.EventOutboxPending) + max(0, raw.CostOutboxPendingCount) + max(0, raw.CostStreamPendingCount) + max(0, raw.CostStreamUnreadCount)
+	// Minute ledger batches must not restart the stall timer for other queues.
+	events := diagnostics.pendingEvents()
+	costStream := diagnostics.CostStreamPendingCount + diagnostics.CostStreamUnreadCount
+	pending := events + costStream + diagnostics.CostOutboxPendingCount
+	eventProgress := raw.LastProcessedAt > previous.LastProcessedAt
+	ledgerProgress := input.CostLedgerApplied > previous.CostLedgerApplied
+	streamProgress := false
+	prior := previous.Snapshot.Diagnostics
+	if prior != nil && prior.ObservationComplete && diagnostics.ObservationComplete && previous.Snapshot.NodeID == input.NodeID {
+		eventProgress = eventProgress || events < prior.pendingEvents()
+		streamProgress = costStream < prior.CostStreamPendingCount+prior.CostStreamUnreadCount
+		ledgerProgress = ledgerProgress || diagnostics.CostOutboxPendingCount < prior.CostOutboxPendingCount
+	}
 	backlogSince := previous.BacklogSince
-	progress := raw.LastProcessedAt > previous.LastProcessedAt || input.CostLedgerApplied > previous.CostLedgerApplied || pending < previous.Snapshot.PendingCount
-	backlog := raw.PendingCount > 0 || raw.OldestPendingAt > 0 || raw.WriterQueueDepth > 0 || input.EventOutboxPending > 0 || raw.CostStreamPendingCount+raw.CostStreamUnreadCount > 0
+	backlog := events > 0 || raw.OldestPendingAt > 0 || costStream > 0
 	if backlog {
-		if backlogSince == 0 || progress {
+		if backlogSince == 0 || eventProgress || streamProgress {
 			backlogSince = input.Now
 		}
 		if input.Now-backlogSince >= 30 || raw.ConsumerLagSeconds >= 30 || input.EventOutboxOldest > 0 && input.Now-input.EventOutboxOldest >= 30 {
@@ -183,7 +194,7 @@ func deriveChannelMonitorRecovery(input channelMonitorRecoveryInput, previous ch
 		ProjectionPendingSince: projectionSince,
 		EventCountsObserved:    countsObserved,
 	}
-	if progress {
+	if eventProgress || streamProgress || ledgerProgress {
 		state.LastProgressAt = input.Now
 	}
 	state.Snapshot.LastProgressAt = state.LastProgressAt
@@ -201,14 +212,26 @@ func deriveChannelMonitorRecovery(input channelMonitorRecoveryInput, previous ch
 			if newQuarantine {
 				state.Snapshot.Action = "新增事件进入隔离队列，后台无法自动修复；请检查对应隔离原因。"
 			}
-		} else if input.ObservationComplete && raw.RedisAvailable && raw.RedisConsumerRunning && progress && pending > 0 {
-			state.Snapshot.RecoveryStatus = "recovering"
-			state.Snapshot.Message = "正在自动恢复"
-			state.Snapshot.Action = "后台正在处理积压事件，请留意待处理数量和最近进展。"
+			return state
 		}
+		if !raw.RedisAvailable || !raw.RedisConsumerRunning || pending == 0 {
+			return state
+		}
+		switch {
+		case ledgerProgress && slices.Contains(health.DegradedReasons, ChannelMonitorRedisDegradedReasonCostOutboxBacklog):
+			state.Snapshot.Action = "成本记账已有进展，请留意最早待记账时间和待记账数量。"
+		case streamProgress && slices.Contains(health.DegradedReasons, ChannelMonitorRedisDegradedReasonCostStreamBacklog):
+			state.Snapshot.Action = "成本事件处理已有进展，请留意待确认和未读取的数量。"
+		case eventProgress && slices.Contains(health.DegradedReasons, ChannelMonitorRedisDegradedReasonEventBacklog):
+			state.Snapshot.Action = "后台正在处理积压事件，请留意待处理数量和最近进展。"
+		default:
+			return state
+		}
+		state.Snapshot.RecoveryStatus = "recovering"
+		state.Snapshot.Message = "正在自动恢复"
 		return state
 	}
-	// A single consumer timeout need not start an incident, but it is not
+	// A transient monitor timeout need not start an incident, but it is not
 	// evidence of stable recovery from an existing one.
 	if transientDeadline {
 		state.HealthySince = 0

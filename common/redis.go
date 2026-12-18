@@ -179,8 +179,8 @@ func (hook *redisClientCommandMetricsHook) AfterProcessPipeline(ctx context.Cont
 		}
 		hook.metrics.recordError(err)
 	}
-	if firstTimeout != nil && hook.metrics.role == RedisClientRoleMonitorConsumer {
-		logRedisConsumerTimeout(firstTimeout, elapsed, len(cmds))
+	if firstTimeout != nil {
+		logRedisMonitorTimeout(hook.metrics.role, firstTimeout, elapsed, len(cmds))
 	}
 	return nil
 }
@@ -214,8 +214,8 @@ func (metrics *redisClientCommandMetrics) record(ctx context.Context, cmd redis.
 		err = cmd.Err()
 	}
 	metrics.recordError(err)
-	if err != nil && metrics.role == RedisClientRoleMonitorConsumer && errors.Is(err, context.DeadlineExceeded) {
-		logRedisConsumerTimeout(cmd, elapsed, 1)
+	if errors.Is(err, context.DeadlineExceeded) {
+		logRedisMonitorTimeout(metrics.role, cmd, elapsed, 1)
 	}
 }
 
@@ -223,7 +223,12 @@ func (metrics *redisClientCommandMetrics) recordError(err error) {
 	if metrics == nil {
 		return
 	}
-	metrics.health.observe(err, time.Now())
+	// A WATCH conflict in a monitor projection is retried by the caller.
+	// It neither extends the failure window nor confirms recovery.
+	monitor := metrics.role == RedisClientRoleMonitorConsumer || metrics.role == RedisClientRoleMonitorRead
+	if !monitor || !errors.Is(err, redis.TxFailedErr) {
+		metrics.health.observe(err, time.Now())
+	}
 	metrics.countError(err)
 }
 

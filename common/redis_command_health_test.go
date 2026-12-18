@@ -30,6 +30,8 @@ func TestRedisConsumerTimeoutLog(t *testing.T) {
 	})
 
 	consumer := &redisClientCommandMetricsHook{metrics: &redisClientCommandMetrics{role: RedisClientRoleMonitorConsumer}}
+	reader := &redisClientCommandMetricsHook{metrics: &redisClientCommandMetrics{role: RedisClientRoleMonitorRead}}
+	writer := &redisClientCommandMetricsHook{metrics: &redisClientCommandMetrics{role: RedisClientRoleMonitorWrite}}
 	user := &redisClientCommandMetricsHook{metrics: &redisClientCommandMetrics{role: RedisClientRoleUser}}
 	ctx, err := consumer.BeforeProcess(t.Context(), nil)
 	require.NoError(t, err)
@@ -37,6 +39,7 @@ func TestRedisConsumerTimeoutLog(t *testing.T) {
 	require.NoError(t, consumer.AfterProcess(ctx, cmd))
 	cmd.SetErr(fmt.Errorf("private-error: %w", context.DeadlineExceeded))
 	require.NoError(t, user.AfterProcess(ctx, cmd))
+	require.NoError(t, writer.AfterProcess(ctx, cmd))
 	assert.Empty(t, output.String())
 
 	require.NoError(t, consumer.AfterProcess(ctx, cmd))
@@ -59,6 +62,29 @@ func TestRedisConsumerTimeoutLog(t *testing.T) {
 	require.NoError(t, consumer.AfterProcess(ctx, cmd))
 	consumer.metrics.health.applyToPoolStats(&stats, time.Now())
 	assert.True(t, stats.ContextDeadlineBurst, "three separate operations timed out")
+
+	output.Reset()
+	read := redis.NewCmd(ctx, "hget", "private-key", "private-field")
+	read.SetErr(fmt.Errorf("private-error: %w", context.DeadlineExceeded))
+	require.NoError(t, reader.AfterProcess(ctx, read))
+	assert.Contains(t, output.String(), "监控读取 Redis 操作超时，任务=")
+	assert.Contains(t, output.String(), "命令=HGET，耗时=")
+	assert.Contains(t, output.String(), "批次命令数=1")
+	assert.NotContains(t, output.String(), "private-")
+
+	output.Reset()
+	second := redis.NewCmd(ctx, "get", "private-key")
+	second.SetErr(context.DeadlineExceeded)
+	batch := []redis.Cmder{redis.NewCmd(ctx, "ping"), read, second}
+	require.NoError(t, writer.AfterProcessPipeline(ctx, batch))
+	require.NoError(t, user.AfterProcessPipeline(ctx, batch))
+	assert.Empty(t, output.String())
+	require.NoError(t, reader.AfterProcessPipeline(ctx, batch))
+	assert.Equal(t, 1, strings.Count(output.String(), "监控读取 Redis 操作超时"))
+	assert.Contains(t, output.String(), "命令=HGET，耗时=")
+	assert.Contains(t, output.String(), "批次命令数=3")
+	assert.NotContains(t, output.String(), "private-")
+	assert.Equal(t, uint64(3), reader.metrics.contextDeadlineCount.Load())
 }
 
 func (health *redisCommandHealth) degradedReason() string {
@@ -104,6 +130,41 @@ func TestRedisCommandHealthDoesNotRecoverDuringOtherFailures(t *testing.T) {
 	assert.Equal(t, RedisClientPoolDegradedReasonContextDeadline, health.degradedReason())
 	health.observe(nil, now.Add(90*time.Second))
 	assert.Empty(t, health.degradedReason())
+}
+
+func TestRedisMonitorTransactionConflictDoesNotExtendTimeout(t *testing.T) {
+	server := miniredis.RunT(t)
+	for _, tt := range []struct {
+		role         RedisClientRole
+		afterSuccess string
+	}{
+		{RedisClientRoleMonitorConsumer, ""},
+		{RedisClientRoleMonitorRead, ""},
+		{RedisClientRoleUser, RedisClientPoolDegradedReasonContextDeadline},
+		{RedisClientRoleMonitorWrite, RedisClientPoolDegradedReasonContextDeadline},
+	} {
+		t.Run(string(tt.role), func(t *testing.T) {
+			metrics := &redisClientCommandMetrics{role: tt.role}
+			client := newRedisClientWithMetrics(&redis.Options{Addr: server.Addr()}, metrics)
+			t.Cleanup(func() { assert.NoError(t, client.Close()) })
+			ctx := t.Context()
+			err := client.Watch(ctx, func(tx *redis.Tx) error {
+				require.NoError(t, server.Set("watched", "concurrent write"))
+				metrics.health.observe(context.DeadlineExceeded, time.Now().Add(-126*time.Second))
+				_, err := tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+					pipe.Set(ctx, "watched", "stale value", 0)
+					return nil
+				})
+				assert.Equal(t, RedisClientPoolDegradedReasonContextDeadline, metrics.health.degradedReason(), "an aborted transaction cannot confirm recovery")
+				return err
+			}, "watched")
+			require.ErrorIs(t, err, redis.TxFailedErr)
+			require.NoError(t, client.Ping(ctx).Err())
+			stats := redisClientPoolStats(tt.role, client, 4, metrics)
+			assert.Equal(t, tt.afterSuccess, stats.DegradedReason)
+			assert.Positive(t, stats.CommandErrorCount)
+		})
+	}
 }
 
 func TestRedisPoolRecoveryPreservesCumulativeCounters(t *testing.T) {

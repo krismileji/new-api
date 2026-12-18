@@ -170,20 +170,45 @@ func TestChannelMonitorRecoveryIsolatedConsumerDeadline(t *testing.T) {
 	assert.Equal(t, ChannelMonitorHealthHealthy, state.Snapshot.Status)
 }
 
-func TestChannelMonitorRecoveryConsumerDeadlineEscalation(t *testing.T) {
+func TestChannelMonitorRecoveryIsolatedReadDeadline(t *testing.T) {
+	input := monitoringRecoveryFixture(100)
+	input.Realtime.DegradedReasons = []string{ChannelMonitorRedisDegradedReasonContextDeadline}
+	input.Realtime.CostOutboxPendingCount, input.Realtime.CostOutboxOldestPendingAt = 74, 71
+	input.Realtime.LastProcessedAt = input.Now
+	pool := common.RedisClientPoolStats{
+		PoolSize: 8, DegradedReason: common.RedisClientPoolDegradedReasonContextDeadline,
+		ContextDeadlineCount: 2, ContextDeadlineSeconds: 5,
+	}
+	input.Realtime.RedisPoolStats = map[common.RedisClientRole]common.RedisClientPoolStats{common.RedisClientRoleMonitorRead: pool}
+	state := deriveChannelMonitorRecovery(input, channelMonitorRecoveryState{})
+	require.Empty(t, channelMonitorRecoveryNoticeKind(state.Snapshot, channelMonitorRecoveryNotice{}, input.Now))
+	assert.Equal(t, uint64(2), state.Snapshot.Diagnostics.RedisPools[0].ContextDeadlineCount)
+	assert.False(t, state.Snapshot.RecoveryConfirmed)
+
+	// A shared pool cannot attribute the timeout to a background read.
+	pool.Shared, pool.SharedWith = true, common.RedisClientRoleUser
+	input.Realtime.RedisPoolStats[common.RedisClientRoleMonitorRead] = pool
+	state = deriveChannelMonitorRecovery(input, channelMonitorRecoveryState{})
+	assert.Equal(t, "alert", channelMonitorRecoveryNoticeKind(state.Snapshot, channelMonitorRecoveryNotice{}, input.Now))
+}
+
+func TestChannelMonitorRecoveryDeadlineEscalation(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
+		role    common.RedisClientRole
 		burst   bool
 		seconds int64
 		detail  string
 	}{
-		{"three in a minute", true, 15, "60 秒内至少 3 次操作超时"},
-		{"two minutes", false, 120, "操作超时状态持续 120 秒"},
+		{"consumer three in a minute", common.RedisClientRoleMonitorConsumer, true, 15, "60 秒内至少 3 次操作超时"},
+		{"consumer two minutes", common.RedisClientRoleMonitorConsumer, false, 120, "操作超时状态持续 120 秒"},
+		{"read three in a minute", common.RedisClientRoleMonitorRead, true, 15, "60 秒内至少 3 次操作超时"},
+		{"read two minutes", common.RedisClientRoleMonitorRead, false, 120, "操作超时状态持续 120 秒"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			input := monitoringRecoveryFixture(220)
 			input.Realtime.DegradedReasons = []string{ChannelMonitorRedisDegradedReasonContextDeadline}
-			role := common.RedisClientRoleMonitorConsumer
+			role := tc.role
 			pool := common.RedisClientPoolStats{
 				PoolSize: 4, DegradedReason: common.RedisClientPoolDegradedReasonContextDeadline,
 				ContextDeadlineCount: 3, ContextDeadlineBurst: tc.burst, ContextDeadlineSeconds: tc.seconds,
@@ -326,4 +351,70 @@ func TestBuildChannelMonitorRecoveryEmailDoesNotPresentMissingQueueDataAsZero(t 
 	assert.NotContains(t, body, "队列待处理合计：0 条")
 	assert.NotContains(t, body, "事件处理延迟：0 秒")
 	assert.NotContains(t, body, "成本待记账 0 条")
+}
+
+func TestChannelMonitorRecoveryCostBatchDuringRedisIncident(t *testing.T) {
+	input := monitoringRecoveryFixture(200)
+	input.Realtime.LastProcessedAt = input.Now
+	input.Realtime.CostOutboxPendingCount, input.Realtime.CostOutboxOldestPendingAt = 53, 171
+	input.Realtime.DegradedReasons = []string{ChannelMonitorRedisDegradedReasonContextDeadline}
+	input.Realtime.RedisPoolStats = map[common.RedisClientRole]common.RedisClientPoolStats{
+		common.RedisClientRoleMonitorConsumer: {
+			PoolSize: 4, InUse: 3, ContextDeadlineCount: 109, ContextDeadlineSeconds: 126,
+			DegradedReason: common.RedisClientPoolDegradedReasonContextDeadline,
+		},
+	}
+	state := deriveChannelMonitorRecovery(input, channelMonitorRecoveryState{})
+	require.Equal(t, "alert", channelMonitorRecoveryNoticeKind(state.Snapshot, channelMonitorRecoveryNotice{}, input.Now))
+	_, body := BuildChannelMonitorRecoveryEmail(state.Snapshot, "alert", time.Unix(input.Now, 0))
+	assert.Equal(t, "retrying", state.Snapshot.RecoveryStatus)
+	assert.Contains(t, body, "成本待记账 53 条")
+	assert.Contains(t, body, "按分钟批量记账，当前未达到积压条件")
+	assert.NotContains(t, body, "正在处理积压")
+
+	input.Now = 210
+	input.Realtime.LastProcessedAt = input.Now
+	input.Realtime.CostOutboxRetryCount = 1
+	input.ExtraReasons = []string{ChannelMonitorRedisDegradedReasonCostOutboxBacklog}
+	state = deriveChannelMonitorRecovery(input, state)
+	_, body = BuildChannelMonitorRecoveryEmail(state.Snapshot, "alert", time.Unix(input.Now, 0))
+	assert.Equal(t, "retrying", state.Snapshot.RecoveryStatus, "event processing does not prove ledger progress")
+	assert.Contains(t, body, "成本记录保存延迟")
+	assert.NotContains(t, body, "未达到积压条件")
+
+	input.Now = 220
+	input.Realtime.CostOutboxPendingCount--
+	state = deriveChannelMonitorRecovery(input, state)
+	assert.Equal(t, "recovering", state.Snapshot.RecoveryStatus)
+	assert.Contains(t, state.Snapshot.Action, "记账")
+}
+
+func TestChannelMonitorRecoveryCostStreamProgress(t *testing.T) {
+	input := monitoringRecoveryFixture(100)
+	input.CostStreamOldest = 60
+	input.Realtime.CostStreamUnreadCount = 3
+	input.Realtime.LastProcessedAt = input.Now
+	state := deriveChannelMonitorRecovery(input, channelMonitorRecoveryState{})
+	require.Equal(t, "retrying", state.Snapshot.RecoveryStatus)
+
+	input.Now = 110
+	input.Realtime.CostStreamUnreadCount = 1
+	input.Realtime.CostStreamPendingCount = 1
+	state = deriveChannelMonitorRecovery(input, state)
+	assert.Equal(t, "recovering", state.Snapshot.RecoveryStatus)
+	assert.Contains(t, state.Snapshot.Action, "成本事件")
+}
+
+func TestChannelMonitorRecoveryCostBatchCannotMaskStalledEvents(t *testing.T) {
+	input := monitoringRecoveryFixture(100)
+	input.Realtime.PendingCount = 3
+	input.Realtime.CostOutboxPendingCount = 53
+	state := deriveChannelMonitorRecovery(input, channelMonitorRecoveryState{})
+	input.Now = 130
+	input.CostLedgerApplied = 53
+	input.Realtime.CostOutboxPendingCount = 0
+	state = deriveChannelMonitorRecovery(input, state)
+	assert.Contains(t, state.Snapshot.DegradedReasons, ChannelMonitorRedisDegradedReasonEventBacklog)
+	assert.Equal(t, "retrying", state.Snapshot.RecoveryStatus)
+	assert.Equal(t, input.Now, state.Snapshot.LastProgressAt)
 }
