@@ -22,6 +22,8 @@
 
 ## 环境变量
 
+下表列出程序默认值。仓库的 `docker-compose.yml` 和 `docker-compose.dev.yml` 默认开启 Redis 连接池隔离，业务、监控写入、监控读取、监控消费池的大小依次为 `50`、`16`、`8`、`8`，监控消费者标识默认为 `new-api-node-1`。在项目根目录的 `.env` 中设置对应变量，重新创建 `new-api` 容器后生效。多个实例共用 Redis 时，请为每个实例设置不同的 `CHANNEL_MONITOR_CONSUMER_ID`。
+
 | 变量 | 默认 | 范围/说明 | 变更影响 |
 | --- | --- | --- | --- |
 | `CHANNEL_LOGICAL_GROUP_ENABLED` | `true` | 全局逻辑归组开关 | `false` 时新请求走物理渠道路径，关系和历史保留 |
@@ -52,6 +54,7 @@
 | `GPT56_DETECTOR_PROXY_TOKEN` | 空 | 检测器代理 Token | 不写入管理响应 |
 | `RELAY_RESPONSE_HEADER_TIMEOUT` | `1800` | 进程启动时的传输层响应头超时（秒） | 管理端 Option `RelayResponseHeaderTimeoutSeconds` 可再覆盖为 `0..600`，`0` 表示不额外限制 |
 | `CHANNEL_MONITOR_REPLAY_RETENTION_SECONDS` | `600` | `120..86400` 秒 | 监控 Stream 已确认尾部的恢复保留期，仍保护 pending 和未读消息 |
+| `REDIS_POOL_SIZE` | `10` | 正整数，非正值用默认 | 业务连接池，关闭隔离时由所有角色共用 |
 | `REDIS_CLIENT_POOL_ISOLATION` | `true` | 业务、监控写、读、消费连接池隔离 | 仍连接同一 Redis；关闭后共享业务池 |
 | `REDIS_MONITOR_WRITE_POOL_SIZE` | `4` | 正整数，非正值用默认 | 监控发布连接池 |
 | `REDIS_MONITOR_READ_POOL_SIZE` | `8` | 正整数，非正值用默认 | 监控查询连接池 |

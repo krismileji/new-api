@@ -29,6 +29,12 @@ services:
     environment:
       - SQL_DSN=postgresql://root:123456@postgres:5432/new-api
       - REDIS_CONN_STRING=redis://redis
+      - REDIS_POOL_SIZE=${REDIS_POOL_SIZE:-50}
+      - REDIS_CLIENT_POOL_ISOLATION=${REDIS_CLIENT_POOL_ISOLATION:-true}
+      - REDIS_MONITOR_WRITE_POOL_SIZE=${REDIS_MONITOR_WRITE_POOL_SIZE:-16}
+      - REDIS_MONITOR_READ_POOL_SIZE=${REDIS_MONITOR_READ_POOL_SIZE:-8}
+      - REDIS_MONITOR_CONSUMER_POOL_SIZE=${REDIS_MONITOR_CONSUMER_POOL_SIZE:-8}
+      - CHANNEL_MONITOR_CONSUMER_ID=${CHANNEL_MONITOR_CONSUMER_ID:-new-api-node-1}
       - TZ=Asia/Shanghai
       - BATCH_UPDATE_ENABLED=true
       # Local HTTP dev mode: keep Secure=false and leave TRUSTED_URL unset. This disables the refresh/logout OriginGuard so the :5173 -> :3000 dev proxy works.
