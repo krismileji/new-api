@@ -1413,6 +1413,9 @@ test('quick options show only applicable shortcuts when the provider changes', a
   await user.click(screen.getByRole('option', { name: 'OpenAI Built-in #1' }))
   let quick = within(screen.getByRole('group', { name: 'Quick options' }))
   expect(
+    quick.getByRole('switch', { name: "Don't charge failures without output" })
+  ).toBeVisible()
+  expect(
     quick.queryByRole('switch', { name: '支持 Codex 联网搜索' })
   ).not.toBeInTheDocument()
   expect(
@@ -1435,6 +1438,9 @@ test('quick options show only applicable shortcuts when the provider changes', a
   await user.click(screen.getByRole('button', { name: 'Change provider' }))
   await user.click(screen.getByRole('option', { name: /^DeepSeek / }))
   quick = within(screen.getByRole('group', { name: 'Quick options' }))
+  expect(
+    quick.getByRole('switch', { name: "Don't charge failures without output" })
+  ).toBeVisible()
   expect(
     quick.queryByRole('switch', { name: '支持 Codex 联网搜索' })
   ).not.toBeInTheDocument()
@@ -3013,6 +3019,11 @@ test('on wide screens the quick options move into the header as a compact toggle
   await screen.findByDisplayValue('Existing channel')
   const quick = screen.getByRole('group', { name: 'Quick options' })
   expect(quick.closest('[data-slot="sheet-header"]')).not.toBeNull()
+  expect(
+    within(quick).getByRole('switch', {
+      name: "Don't charge failures without output",
+    })
+  ).toBeVisible()
   expect(
     within(quick).getByRole('switch', { name: '支持 Codex 联网搜索' })
   ).toBeChecked()
