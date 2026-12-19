@@ -499,7 +499,8 @@ func TestGetChannelMonitorCostOverviewGroupsAPIKeysAcrossChannelsWithoutSecrets(
 		{Id: 22, Name: "渠道乙", Key: "sk-channel-beta", Remark: &channelBetaRemark},
 	}).Error)
 
-	now := time.Date(2026, 7, 22, 4, 0, 0, 0, time.UTC).Unix()
+	// Exercise the historical SQL ledger inside the HTTP window. Today uses Redis.
+	now := common.GetTimestamp() - channelMonitorCostDaySeconds
 	keyA, displayA := model.ChannelDailyCostAPIKeyIdentityForToken(101, "sk-channel-alpha")
 	keyB, displayB := model.ChannelDailyCostAPIKeyIdentityForToken(102, "sk-channel-beta")
 	require.NoError(t, model.AddChannelDailyCostWithAPIKeyAndToken(context.Background(), 21, now, 1_500_000_000, 1, 0, 101, "生产 Key", keyA, displayA))

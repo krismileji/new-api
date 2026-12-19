@@ -84,6 +84,7 @@ type responsesWSControl struct {
 // Only the request worker reads or changes billing state. Socket readers pass
 // bounded messages to it; cancellation never performs an independent refund.
 type responsesWSCallState struct {
+	stages   *service.RelayStages
 	inbox    chan responsesWSMessage
 	controls chan responsesWSControl
 	done     chan struct{}
@@ -113,6 +114,7 @@ type responsesWSSession struct {
 	unregister         func()
 	stateMu            sync.Mutex
 	current            *responsesWSCallState
+	idleSince          time.Time
 	channelDrainReason string
 
 	// Both fields are guarded by clientWriteMu. The reader can forward
@@ -158,6 +160,7 @@ func ResponsesWebSocketHelper(c *gin.Context, client *websocket.Conn, runner Res
 		if err != nil {
 			return nil
 		}
+		received := time.Now()
 		envelope, streamID, err := parseResponsesWSEnvelope(message)
 		eventType := envelope.Type
 		if err != nil {
@@ -189,11 +192,11 @@ func ResponsesWebSocketHelper(c *gin.Context, client *websocket.Conn, runner Res
 		}
 		requestID := fmt.Sprintf("%s-ws-%d", s.requestID, s.nextEventIndex)
 		s.nextEventIndex++
-		s.workers.Go(func() { s.runRequest(state, message, envelope, streamID, requestID) })
+		s.workers.Go(func() { s.runRequest(state, message, envelope, streamID, requestID, received) })
 	}
 }
 
-func (s *responsesWSSession) runRequest(state *responsesWSCallState, message []byte, envelope responsesWSCreateEvent, streamID string, requestID string) {
+func (s *responsesWSSession) runRequest(state *responsesWSCallState, message []byte, envelope responsesWSCreateEvent, streamID string, requestID string, received time.Time) {
 	create, parseErr := normalizeResponsesWSCreateEvent(message, envelope, streamID)
 	var apiErr *types.NewAPIError
 	var upstreamURLs []string
@@ -220,6 +223,7 @@ func (s *responsesWSSession) runRequest(state *responsesWSCallState, message []b
 		if outgoing != nil {
 			outgoing.body = helper.MaskUpstreamErrorEvent(outgoing.body, upstreamURLs)
 		}
+		writeFailed := false
 		s.clientWriteMu.Lock()
 		s.stateMu.Lock()
 		if outgoing != nil {
@@ -228,14 +232,20 @@ func (s *responsesWSSession) runRequest(state *responsesWSCallState, message []b
 				deadline = time.Now().Add(time.Second)
 			}
 			if err := s.client.SetWriteDeadline(deadline); err != nil {
+				writeFailed = true
 				state.closeCode = websocket.CloseInternalServerErr
 			} else if err := s.client.WriteMessage(outgoing.kind, outgoing.body); err != nil {
+				writeFailed = true
 				state.closeCode = websocket.CloseInternalServerErr
+			} else if apiErr == nil {
+				state.stages.SocketFrame(outgoing.body, false)
 			}
 		}
+		state.stages.FinishSocket(writeFailed)
 		if state.closeCode != 0 {
 			s.shutdown(state.closeCode, state.closeReason)
 		}
+		s.idleSince = time.Now()
 		s.current = nil
 		close(state.done)
 		drainReason := s.channelDrainReason
@@ -255,6 +265,8 @@ func (s *responsesWSSession) runRequest(state *responsesWSCallState, message []b
 		}
 		c.Request.Body = io.NopCloser(bytes.NewReader(create.Body))
 		c.Request.ContentLength = int64(len(create.Body))
+		state.stages = service.StartRelayStages(c, "responses_ws", received, int64(len(message)))
+		state.stages.SocketReady(s.idleSince)
 		service.SetTokenProtectionSocketInput(c.Request.Context(), create.Body)
 		callErr := s.runCall(c, state, create)
 		upstreamURLs = common.UpstreamAddresses(c)
@@ -267,6 +279,7 @@ func (s *responsesWSSession) runRequest(state *responsesWSCallState, message []b
 
 func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState, create responsesWSCreateRequest) (apiErr *types.NewAPIError) {
 	defer service.EndChannelContextCheck(c)
+	stages := service.RelayStagesFor(c)
 	policy := service.RequestPolicy(c)
 	modelName := create.Request.Model
 	started := time.Now()
@@ -295,6 +308,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 		if info != nil && billingPrepared {
 			apiErr = RefundFailedRequestBilling(c, info, apiErr)
 		}
+		stages.Finish(c, info, cmp.Or(apiErr, stopErr))
 		// The request plugins' report hooks get the response once it settled.
 		requestplugin.Report(c, types.RelayFormatOpenAIResponses, info, ingressRecord, cmp.Or(apiErr, stopErr))
 	}()
@@ -358,6 +372,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 		attempt.begin(info)
 		service.MarkChannelDailyCostRequestDispatched(c)
 		service.BeginChannelContextCheck(c, info, nil, payload)
+		stages.Dispatch()
 		if err := s.writeTarget(websocket.TextMessage, payload); err != nil {
 			state.closeCode = websocket.CloseInternalServerErr
 			return types.NewError(err, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
@@ -370,7 +385,9 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 		}
 		for ; retry.GetRetry() <= common.RetryTimes; retry.IncreaseRetry() {
 			var channel *appmodel.Channel
+			selectionStarted := time.Now()
 			channel, apiErr = selectResponsesWSChannel(c, modelName, retry)
+			stages.Since("selection", selectionStarted)
 			if apiErr != nil {
 				return apiErr
 			}
@@ -431,6 +448,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			}
 			service.MarkChannelDailyCostRequestDispatched(c)
 			service.BeginChannelContextCheck(c, info, nil, payload)
+			stages.Dispatch()
 			if err := s.writeTarget(websocket.TextMessage, payload); err != nil {
 				state.closeCode = websocket.CloseInternalServerErr
 				return types.NewError(err, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
@@ -470,6 +488,8 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 	socket := requestplugin.ResponsesSocket(c, info, func(message []byte) {
 		if err := s.writeClient(websocket.TextMessage, message); err != nil {
 			s.shutdown(websocket.CloseInternalServerErr, "")
+		} else {
+			stages.SocketFrame(message, false)
 		}
 	})
 	// terminalOf is the event that ends the response for the client: the
@@ -606,6 +626,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 					}
 					return rejected
 				}
+				stages.SocketFrame(incoming.body, true)
 				if strings.HasPrefix(event.Type, "response.") {
 					if !accepted {
 						// Like HTTP, bind the session only once upstream accepted the request.
@@ -630,6 +651,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			}
 			switch event.Type {
 			case "response.completed", "response.done", "response.incomplete", "response.failed", "response.cancelled", "response.canceled":
+				stages.StreamEnded()
 				if event.Response != nil {
 					s.lastResponseID = event.Response.ID
 				}
@@ -644,6 +666,8 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 					stopErr = socket.Stopped()
 				} else if err := s.writeClient(incoming.kind, incoming.body); err != nil {
 					s.shutdown(websocket.CloseInternalServerErr, "")
+				} else {
+					stages.SocketFrame(incoming.body, false)
 				}
 			}
 			if accepted && pendingControl != nil {

@@ -304,6 +304,81 @@ func TestSharedLimitSingleChannelAndProbeRespectReservations(t *testing.T) {
 	}
 }
 
+func TestSharedLimitRedisAdmissionRoundTrips(t *testing.T) {
+	useSharedLimitFixture(t, "redis")
+	client := common.RDB
+	// A cold admission must rebuild both configuration records before it
+	// can admit the first member and charge its group exactly once.
+	require.NoError(t, client.Del(t.Context(), channelLimitRegistryKey, channelConcurrencyRedisConfigKey).Err())
+	first, ok, status, err := AcquireChannelConcurrency(t.Context(), 1)
+	require.NoError(t, err)
+	require.True(t, ok)
+	t.Cleanup(first.Release)
+	require.NotNil(t, status.Shared)
+	assert.Equal(t, 1, status.Shared.RPM)
+
+	for _, test := range []struct {
+		flush bool
+		want  uint32
+	}{{false, 1}, {true, 2}, {false, 1}} {
+		if test.flush {
+			require.NoError(t, client.ScriptFlush(t.Context()).Err())
+		}
+		ctx, admission := NewChannelAdmission(t.Context(), time.Now().Add(time.Minute))
+		before := client.PoolStats()
+		lease, acquired, status, err := AcquireChannelConcurrency(ctx, 2)
+		admission.Close()
+		after := client.PoolStats()
+		require.NoError(t, err)
+		require.True(t, acquired)
+		lease.Release()
+		require.NotNil(t, status.Shared)
+		assert.Equal(t, 2, status.Shared.Active)
+		assert.Equal(t, test.want, after.Hits+after.Misses-before.Hits-before.Misses)
+	}
+}
+
+func TestSharedLimitRedisExpiryDuringRegistryRecovery(t *testing.T) {
+	for _, backend := range []string{"redis", "real"} {
+		t.Run(backend, func(t *testing.T) {
+			group := useSharedLimitFixture(t, backend)
+			group.ConcurrencyLimit = 1
+			group.Tiers[0].ReservedConcurrency = 0
+			require.NoError(t, SaveChannelLimitGroup(t.Context(), group, false))
+			held, ok, _, err := AcquireChannelConcurrency(t.Context(), 1)
+			require.NoError(t, err)
+			require.True(t, ok)
+			t.Cleanup(held.Release)
+			ctx, admission := NewChannelAdmission(t.Context(), time.Now().Add(time.Minute))
+			t.Cleanup(admission.Close)
+			admission.Waiting = true
+			_, ok, status, err := AcquireChannelConcurrency(ctx, 2)
+			require.NoError(t, err)
+			require.False(t, ok)
+			require.Equal(t, 1, status.Shared.Waiting)
+			held.Release()
+
+			// Expire this waiter during the cold read, with capacity now free.
+			require.NoError(t, common.RDB.Del(ctx, channelLimitRegistryKey).Err())
+			require.NoError(t, model.DB.Callback().Query().After("gorm:query").Register("test:expire_admission", func(*gorm.DB) {
+				admission.Deadline = time.Now().Add(-time.Second)
+			}))
+			lease, ok, status, err := AcquireChannelConcurrency(ctx, 2)
+			require.NoError(t, err)
+			t.Cleanup(lease.Release)
+			assert.False(t, ok)
+			require.NotNil(t, status.Shared)
+			assert.Equal(t, "wait_timeout", status.Shared.Reason)
+			views, err := ListChannelLimitGroupViews(t.Context())
+			require.NoError(t, err)
+			require.Len(t, views, 1)
+			assert.Zero(t, views[0].Runtime.Waiting)
+			assert.Zero(t, views[0].Runtime.Active)
+			assert.Equal(t, 1, views[0].Runtime.RPM)
+		})
+	}
+}
+
 func TestSharedLimitAdmissionRetryIsIdempotent(t *testing.T) {
 	for _, backend := range []string{"local", "redis", "real"} {
 		t.Run(backend, func(t *testing.T) {

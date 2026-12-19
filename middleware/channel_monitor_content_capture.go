@@ -29,9 +29,14 @@ var contentCaptureWarningAt atomic.Int64
 type captureBudget struct {
 	used, reserved int64
 	dropped        bool
+	request        captureRequestSnapshot
 }
 
-func (b *captureBudget) reserve(n int) bool {
+func (w *capturedResponseWriter) reserve(n int) bool {
+	b := w.budget
+	if b == nil {
+		return true
+	}
 	if b.dropped {
 		return false
 	}
@@ -43,7 +48,13 @@ func (b *captureBudget) reserve(n int) bool {
 	add := (b.used - b.reserved + chunk - 1) / chunk * chunk
 	if contentCaptureReserved.Add(add) > 16<<20 {
 		contentCaptureReserved.Add(-add)
+		// No worker will consume this snapshot. Let another request use
+		// the slot immediately, even if the client streams for minutes.
 		b.dropped = true
+		w.body = captureBuffer{}
+		b.request.close()
+		b.request.body = nil
+		b.release()
 		service.RecordContentCaptureSkipped()
 		return false
 	}
@@ -81,12 +92,11 @@ func ChannelMonitorContentCapture() gin.HandlerFunc {
 			c.Next()
 			return
 		}
-		var budget captureBudget
-		request := captureRequestSnapshot{size: -1}
+		budget := captureBudget{request: captureRequestSnapshot{size: -1}}
 		handedOff := false
 		defer func() {
-			if !handedOff {
-				request.close()
+			if !handedOff && !budget.dropped {
+				budget.request.close()
 				budget.release()
 			}
 		}()
@@ -99,13 +109,14 @@ func ChannelMonitorContentCapture() gin.HandlerFunc {
 		if !captureJSON(mediaType) && !strings.HasPrefix(mediaType, "text/") {
 			record.RequestText = "（非文本请求，仅记录大小）"
 		}
-		common.ObserveInitialBodyStorage(c, func(storage common.BodyStorage) {
-			request.observe(storage, mediaType, limit, config.CaptureRaw)
-			if !budget.reserve(len(request.body)) {
-				request.body = nil
-			}
-		})
 		writer := &capturedResponseWriter{ResponseWriter: c.Writer, limit: limit, rawEnabled: config.CaptureRaw, budget: &budget}
+		common.ObserveInitialBodyStorage(c, func(storage common.BodyStorage) {
+			if budget.dropped {
+				return
+			}
+			budget.request.observe(storage, mediaType, limit, config.CaptureRaw)
+			writer.reserve(len(budget.request.body))
+		})
 		c.Writer = writer
 		startedAt := time.Now()
 		c.Next()
@@ -154,7 +165,7 @@ func ChannelMonitorContentCapture() gin.HandlerFunc {
 			defer budget.release()
 			contentCaptureWorkers <- struct{}{}
 			defer func() { <-contentCaptureWorkers }()
-			input := request.extract(&record, limit, config.CaptureRaw)
+			input := budget.request.extract(&record, limit, config.CaptureRaw)
 			output := response.recordResponse(&record)
 			record.HasDialogue = complete && input && output
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)

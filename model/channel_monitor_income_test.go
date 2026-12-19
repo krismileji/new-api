@@ -213,6 +213,17 @@ func TestChannelMonitorIncomeReservationDatabase(t *testing.T) {
 				require.NoError(t, db.First(&record, record.ID).Error)
 				assert.EqualValues(t, 150, record.Quota)
 				assert.Equal(t, "reserved", record.Status)
+				final := ChannelMonitorIncome{SettlementKey: record.SettlementKey, ChannelID: id + 1, UserID: id, BillingSource: source,
+					FundingTokenID: id, FundingSubscriptionID: record.FundingSubscriptionID, Status: "funding_pending",
+					Quota: 200, QuotaPerUnit: "100", FundingDelta: 50}
+				missing := ChannelMonitorIncomeKey(requestID+"-missing", "request")
+				require.Error(t, PrepareChannelMonitorIncomeWithReservation(t.Context(), &final, missing))
+				final.SettlementKey = missing
+				require.ErrorIs(t, PrepareChannelMonitorIncomeWithReservation(t.Context(), &final, missing), gorm.ErrRecordNotFound)
+				require.NoError(t, db.Model(&ChannelMonitorIncome{}).Where("settlement_key = ?", missing).Count(&count).Error)
+				assert.Zero(t, count, "a missing reservation must not be recreated as an unbacked settlement")
+				final.SettlementKey, final.FundingTokenID = record.SettlementKey, id+1
+				require.Error(t, PrepareChannelMonitorIncomeWithReservation(t.Context(), &final, record.SettlementKey))
 				completed, err := RecoverChannelMonitorIncomeFunding(t.Context(), 100)
 				require.NoError(t, err)
 				assert.Zero(t, completed)
@@ -302,13 +313,22 @@ func TestChannelMonitorIncomeReservationDatabase(t *testing.T) {
 }
 
 func TestChannelMonitorIncomeIndependentReservationsDoNotWaitForBatchLocks(t *testing.T) {
-	for _, engine := range []string{"sqlite", "mysql", "postgres"} {
-		t.Run(engine, func(t *testing.T) {
-			db := setupChannelDailyCostBatchDatabase(t, engine)
+	for _, tc := range []struct {
+		engine string
+		batch  bool
+	}{
+		{"sqlite", false}, {"mysql", false}, {"postgres", false},
+		// SQLite has a single writer. Only row-locking databases can
+		// admit independent reservations concurrently in batch mode.
+		{"mysql", true}, {"postgres", true},
+	} {
+		t.Run(fmt.Sprintf("%s/batch=%t", tc.engine, tc.batch), func(t *testing.T) {
+			db := setupChannelDailyCostBatchDatabase(t, tc.engine)
+			resetBatchUpdateTestState(t)
 			tables := []any{&ChannelMonitorIncome{}, &User{}, &Token{}}
 			require.NoError(t, db.AutoMigrate(tables...))
 			oldBatch, oldRedis := common.BatchUpdateEnabled, common.RedisEnabled
-			common.BatchUpdateEnabled, common.RedisEnabled = false, false
+			common.BatchUpdateEnabled, common.RedisEnabled = tc.batch, false
 			t.Cleanup(func() {
 				common.BatchUpdateEnabled, common.RedisEnabled = oldBatch, oldRedis
 				assert.NoError(t, db.Migrator().DropTable(tables...))
@@ -333,7 +353,7 @@ func TestChannelMonitorIncomeIndependentReservationsDoNotWaitForBatchLocks(t *te
 			select {
 			case <-entered:
 			case err := <-firstDone:
-				t.Fatalf("first reservation did not reach the held transaction: %v", err)
+				require.FailNowf(t, "first reservation did not reach the held transaction", "%v", err)
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 			defer cancel()
@@ -348,8 +368,8 @@ func TestChannelMonitorIncomeIndependentReservationsDoNotWaitForBatchLocks(t *te
 				close(release)
 			case <-ctx.Done():
 				close(release)
-				assert.NoError(t, <-secondDone, "batching disabled: another account must not consume this request's deadline")
-				t.Error("independent reservation waited for the first account")
+				assert.NoError(t, <-secondDone, "another account must not consume this request's deadline")
+				assert.Fail(t, "independent reservation waited for the first account")
 			}
 			require.NoError(t, <-firstDone)
 			require.NoError(t, db.Callback().Create().Remove("hold-first-reservation"))
@@ -377,6 +397,124 @@ func TestChannelMonitorIncomeIndependentReservationsDoNotWaitForBatchLocks(t *te
 			assert.Equal(t, 790, user.Quota)
 			assert.Equal(t, 790, token.RemainQuota)
 			assert.Equal(t, 210, token.UsedQuota)
+			if !tc.batch {
+				return
+			}
+			// A stats-only batch has already relinquished its in-memory
+			// counters. Slow writes must not stall another wallet's admission.
+			addNewRecord(BatchUpdateTypeUsedQuota, 98901, 7)
+			paused, resume, flushed := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			require.NoError(t, db.Callback().Update().Before("gorm:update").Register("hold-stats-update", func(tx *gorm.DB) {
+				if updates, ok := tx.Statement.Dest.(map[string]any); ok && updates["request_count"] != nil {
+					close(paused)
+					<-resume
+				}
+			}))
+			go func() {
+				batchUpdate()
+				close(flushed)
+			}()
+			select {
+			case <-paused:
+			case <-flushed:
+				require.FailNow(t, "usage batch did not reach the database")
+			}
+			timeout, stop := context.WithTimeout(t.Context(), 2*time.Second)
+			defer stop()
+			go func() {
+				next := ChannelMonitorIncome{SettlementKey: ChannelMonitorIncomeKey("during-stats", "request"), UserID: 98902, ChannelID: 1, FundingTokenID: 98902, BillingSource: "wallet", Quota: 100, QuotaPerUnit: "100"}
+				_, err := ReserveChannelMonitorIncome(timeout, &next, "during-stats")
+				secondDone <- err
+			}()
+			select {
+			case err := <-secondDone:
+				assert.NoError(t, err)
+				close(resume)
+			case <-timeout.Done():
+				close(resume)
+				assert.NoError(t, <-secondDone)
+				assert.Fail(t, "independent reservation waited for a stats-only flush")
+			}
+			<-flushed
+			require.NoError(t, db.Callback().Update().Remove("hold-stats-update"))
+			var statsUser User
+			require.NoError(t, db.First(&statsUser, 98901).Error)
+			require.NoError(t, db.First(&user, 98902).Error)
+			assert.Equal(t, 7, statsUser.UsedQuota)
+			assert.Equal(t, 690, user.Quota)
+		})
+	}
+}
+
+func TestChannelMonitorIncomeBatchReservationsCannotOverspend(t *testing.T) {
+	for _, engine := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(engine, func(t *testing.T) {
+			db := setupChannelDailyCostBatchDatabase(t, engine)
+			resetBatchUpdateTestState(t)
+			tables := []any{&ChannelMonitorIncome{}, &User{}, &Token{}}
+			require.NoError(t, db.AutoMigrate(tables...))
+			oldBatch, oldRedis := common.BatchUpdateEnabled, common.RedisEnabled
+			common.BatchUpdateEnabled, common.RedisEnabled = true, false
+			t.Cleanup(func() {
+				common.BatchUpdateEnabled, common.RedisEnabled = oldBatch, oldRedis
+				assert.NoError(t, db.Migrator().DropTable(tables...))
+			})
+			for index, tc := range []struct {
+				name         string
+				wallet       int
+				tokenCount   int
+				insufficient error
+			}{
+				{"same_token", 200, 1, ErrChannelMonitorTokenInsufficient},
+				{"different_tokens", 100, 2, ErrChannelMonitorWalletInsufficient},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					id := 98910 + 2*index
+					require.NoError(t, db.Create(&User{Id: id, Username: tc.name, AffCode: fmt.Sprint(id), Quota: tc.wallet}).Error)
+					for offset := range tc.tokenCount {
+						require.NoError(t, db.Create(&Token{Id: id + offset, UserId: id, Key: fmt.Sprint(id + offset), RemainQuota: 100}).Error)
+					}
+					start := make(chan struct{})
+					results := make(chan error, 2)
+					for i := range 2 {
+						go func() {
+							requestID := fmt.Sprintf("batch-%d-%d", id, i)
+							record := ChannelMonitorIncome{SettlementKey: ChannelMonitorIncomeKey(requestID, "request"), ChannelID: 1,
+								UserID: id, FundingTokenID: id + i%tc.tokenCount, BillingSource: "wallet", Quota: 80, QuotaPerUnit: "100"}
+							<-start
+							_, err := ReserveChannelMonitorIncome(t.Context(), &record, requestID)
+							results <- err
+						}()
+					}
+					close(start)
+					first, second := <-results, <-results
+					if first != nil {
+						first, second = second, first
+					}
+					require.NoError(t, first)
+					require.ErrorIs(t, second, tc.insufficient)
+					var user User
+					var income ChannelMonitorIncome
+					var count int64
+					require.NoError(t, db.First(&user, id).Error)
+					require.NoError(t, db.Model(&income).Where("user_id = ?", id).Count(&count).Error)
+					require.EqualValues(t, 1, count)
+					require.NoError(t, db.Where("user_id = ?", id).First(&income).Error)
+					assert.Equal(t, tc.wallet-80, user.Quota)
+					assert.EqualValues(t, 80, income.Quota)
+					assert.Equal(t, "reserved", income.Status)
+					for offset := range tc.tokenCount {
+						var token Token
+						require.NoError(t, db.First(&token, id+offset).Error)
+						used := 0
+						if token.Id == income.FundingTokenID {
+							used = 80
+						}
+						assert.Equal(t, used, token.UsedQuota)
+						assert.Equal(t, 100-used, token.RemainQuota)
+					}
+				})
+			}
 		})
 	}
 }
@@ -1555,6 +1693,13 @@ func runChannelMonitorIncomeLedgerCases(t *testing.T, db *gorm.DB) {
 	require.NoError(t, db.Callback().Query().Remove("income-cost-read-failure"))
 	assert.Zero(t, lateIncome.CostRecorded, "a failed cost read must not imply confirmed cost")
 	require.NoError(t, ConfirmChannelMonitorIncome(context.Background(), lateIncome.SettlementKey))
+	notReady := ChannelDailyCostOutbox{EventId: "pending-cost", ChannelId: 9, OccurredAt: lateCostEvent.OccurredAt}
+	require.NoError(t, db.Create(&notReady).Error)
+	waiting := ChannelMonitorIncome{
+		SettlementKey: ChannelMonitorIncomeKey("pending-cost", "request"), UserID: 17, ChannelID: 9,
+		CostEventID: notReady.EventId, Status: "settled", Quota: 100,
+	}
+	require.NoError(t, db.Create(&waiting).Error)
 	_, err = DeleteProcessedChannelDailyCostOutboxEvents(context.Background(), time.Now().Unix(), 100)
 	require.NoError(t, err)
 	var retainedCost ChannelDailyCostOutbox
@@ -1569,6 +1714,15 @@ func runChannelMonitorIncomeLedgerCases(t *testing.T, db *gorm.DB) {
 	recovered, err = RecoverChannelMonitorIncomeCosts(context.Background(), 100)
 	require.NoError(t, err)
 	assert.Zero(t, recovered)
+	require.NoError(t, db.First(&waiting, waiting.ID).Error)
+	assert.Zero(t, waiting.CostRecorded, "pending costs are not eligible for attribution")
+	require.NoError(t, db.Model(&notReady).Update("processed_at", now).Error)
+	recovered, err = RecoverChannelMonitorIncomeCosts(t.Context(), 1)
+	require.NoError(t, err)
+	require.Equal(t, 1, recovered)
+	require.NoError(t, db.First(&waiting, waiting.ID).Error)
+	assert.Equal(t, 1, waiting.CostRecorded)
+	assert.EqualValues(t, 100, waiting.Quota)
 	found, changed, err := MarkChannelMonitorIncomeRefundPending(context.Background(), lateIncome.SettlementKey)
 	require.NoError(t, err)
 	assert.True(t, found)
@@ -2230,6 +2384,8 @@ func TestChannelMonitorIncomePeriodUpgradePreservesLegacyEvidence(t *testing.T) 
 				assert.EqualValues(t, 100, refund.SubscriptionQuota)
 				assert.False(t, refund.Applied)
 				assert.True(t, db.Migrator().HasIndex(&ChannelMonitorIncome{}, "idx_channel_monitor_incomes_settlement_key"))
+				assert.True(t, db.Migrator().HasIndex(&ChannelMonitorIncome{}, "idx_channel_monitor_incomes_cost_event_id"))
+				assert.True(t, db.Migrator().HasIndex(&ChannelMonitorIncome{}, "idx_cm_income_cost_recovery"))
 				assert.True(t, db.Migrator().HasIndex(&ChannelLocalResponseRefund{}, "idx_channel_local_response_refunds_request_id"))
 				assert.Error(t, db.Create(&ChannelMonitorIncome{SettlementKey: "legacy-period"}).Error)
 				assert.Error(t, db.Create(&ChannelLocalResponseRefund{RequestID: "legacy-period"}).Error)

@@ -163,6 +163,13 @@ func applyTaskTokenDelta(tx *gorm.DB, tokenID, delta int) (string, error) {
 	if err := lockForUpdate(tx).First(&token, tokenID).Error; err != nil {
 		return "", err
 	}
+	return applyLockedTokenDelta(tx, &token, delta)
+}
+
+func applyLockedTokenDelta(tx *gorm.DB, token *Token, delta int) (string, error) {
+	if delta == 0 {
+		return "", nil
+	}
 	remain, ok := addTaskBillingQuota(int64(token.RemainQuota), -int64(delta))
 	if !ok {
 		return "", errors.New("令牌剩余额度超出范围")
@@ -171,7 +178,7 @@ func applyTaskTokenDelta(tx *gorm.DB, tokenID, delta int) (string, error) {
 	if !ok {
 		return "", errors.New("令牌已用额度超出范围")
 	}
-	err := tx.Model(&Token{}).Where("id = ?", tokenID).Updates(map[string]any{
+	err := tx.Model(&Token{}).Where("id = ?", token.Id).Updates(map[string]any{
 		"remain_quota": remain, "used_quota": used, "accessed_time": common.GetTimestamp(),
 	}).Error
 	if err == nil {
@@ -478,6 +485,13 @@ func applyTaskFundingDelta(tx *gorm.DB, task *Task, delta int) error {
 	if err := lockForUpdate(tx).Where("id = ?", task.UserId).First(&user).Error; err != nil {
 		return err
 	}
+	return applyLockedWalletDelta(tx, &user, delta)
+}
+
+func applyLockedWalletDelta(tx *gorm.DB, user *User, delta int) error {
+	if delta == 0 {
+		return nil
+	}
 	newQuota, ok := addTaskBillingQuota(int64(user.Quota), -int64(delta))
 	if !ok {
 		return errors.New("user quota overflow")
@@ -489,7 +503,7 @@ func applyTaskFundingDelta(tx *gorm.DB, task *Task, delta int) error {
 	if result.RowsAffected != 1 {
 		return gorm.ErrRecordNotFound
 	}
-	return queueChannelMonitorFundingCacheRepair(tx, getUserCacheKey(task.UserId))
+	return queueChannelMonitorFundingCacheRepair(tx, getUserCacheKey(user.Id))
 }
 
 func updateTaskUsageInTx(tx *gorm.DB, userID, channelID, delta int) error {

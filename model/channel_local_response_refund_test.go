@@ -52,13 +52,13 @@ func TestChannelSmallInputResponseRefundDatabase(t *testing.T) {
 				require.NoError(t, err)
 				require.NoError(t, sqlDB.Close())
 			})
-			require.NoError(t, db.Migrator().DropTable(&ChannelLocalResponseRefund{}, &SubscriptionPreConsumeRecord{}, &UserSubscription{}, &Token{}, &User{}))
+			require.NoError(t, db.Migrator().DropTable(&ChannelLocalResponseRefund{}, &ChannelMonitorFundingCacheRepair{}, &SubscriptionPreConsumeRecord{}, &UserSubscription{}, &Token{}, &User{}))
 			// Existing account data is created before adding the new outbox table.
 			require.NoError(t, db.AutoMigrate(&channelProbeReleasedUser{}, &channelProbeReleasedToken{}, &channelProbeReleasedUserSubscription{}, &channelProbeReleasedSubscriptionPreConsumeRecord{}))
 			require.NoError(t, db.Create(&channelProbeReleasedUser{Id: 17, Username: "local-refund", Quota: 1000}).Error)
 			require.NoError(t, db.Create(&channelProbeReleasedToken{Id: 18, UserId: 17, Key: "local-refund-test", RemainQuota: 1000}).Error)
 			for range 2 {
-				require.NoError(t, db.AutoMigrate(&User{}, &Token{}, &UserSubscription{}, &SubscriptionPreConsumeRecord{}, &ChannelLocalResponseRefund{}))
+				require.NoError(t, db.AutoMigrate(&User{}, &Token{}, &UserSubscription{}, &SubscriptionPreConsumeRecord{}, &ChannelLocalResponseRefund{}, &ChannelMonitorFundingCacheRepair{}))
 			}
 			for _, batch := range []bool{false, true} {
 				t.Run(map[bool]string{false: "direct", true: "pending batch"}[batch], func(t *testing.T) {

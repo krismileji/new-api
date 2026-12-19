@@ -176,6 +176,36 @@ func TestStreamScannerHandler_EmptyBody(t *testing.T) {
 	assert.False(t, called.Load(), "handler should not be called for empty body")
 }
 
+func TestStreamRetrySnapshotFollowsDownstreamCommit(t *testing.T) {
+	c, resp, info := setupStreamTest(t, strings.NewReader(buildSSEBody(1)))
+	info.IsStream = true
+	request := &dto.OpenAIResponsesRequest{Model: "original", Input: []byte(`"message"`)}
+	info.Request = request
+	state, err := relaycommon.NewRelayAttemptState(c, info)
+	require.NoError(t, err)
+
+	// The first attempt writes into an attempt-local buffer only.
+	outer := c.Writer
+	buffered, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Writer = buffered.Writer
+	request.Input[1] = 'X'
+	StreamScannerHandler(c, resp, info, func(data string, _ *StreamResult) {
+		assert.NoError(t, StringData(c, data))
+	})
+	assert.True(t, c.Writer.Written())
+	assert.False(t, outer.Written())
+	c.Writer = outer
+	require.NoError(t, state.Reset(c, info))
+	assert.Equal(t, `"message"`, string(request.Input))
+
+	resp.Body = io.NopCloser(strings.NewReader(buildSSEBody(2)))
+	StreamScannerHandler(c, resp, info, func(data string, _ *StreamResult) {
+		assert.NoError(t, StringData(c, data))
+	})
+	require.True(t, outer.Written())
+	require.Error(t, state.Reset(c, info))
+}
+
 func TestStreamScannerHandler_1000Chunks(t *testing.T) {
 	t.Parallel()
 

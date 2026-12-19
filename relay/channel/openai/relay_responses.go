@@ -111,7 +111,7 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 			sr.Error(err)
 			return
 		}
-		normalizedData, normalizeErr := dto.NormalizeResponsesJSON([]byte(data))
+		normalizedData, normalizeErr := dto.NormalizeResponsesJSON(common.StringToByteSlice(data))
 		if normalizeErr != nil {
 			logger.LogWarn(c, "responses compatibility normalization skipped: "+normalizeErr.Error())
 		} else if string(normalizedData) != data {
@@ -134,7 +134,7 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 				}
 			}
 		}
-		if streamResponse.Response != nil {
+		if streamResponse.Response != nil && info.GetChannelType() == constant.ChannelTypeSGLang {
 			data = string(rewriteSGLangResponsesCreatedAt(info, []byte(data), "response.created_at", streamResponse.Response.CreatedAt))
 		}
 		payload := common.StringToByteSlice(data)

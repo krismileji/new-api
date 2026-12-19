@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -171,6 +172,66 @@ func TestRelayStreamFirstResponsePrefetchPreservesStream(t *testing.T) {
 	}
 	require.NoError(t, response.Body.Close())
 	assert.ErrorIs(t, context.Cause(upstreamContext), context.Canceled)
+}
+
+func TestRelayStreamFirstResponseWithBodyObservers(t *testing.T) {
+	const ping = "event: ping\ndata: {\"type\":\"ping\"}\n\n"
+	const event = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n"
+	for _, tc := range []struct {
+		name          string
+		clientTimeout time.Duration
+		observe       bool
+		onlyPing      bool
+	}{
+		{"observe upstream", 0, true, false},
+		{"client deadline", time.Hour, false, false},
+		{"both observers", time.Hour, true, false},
+		{"heartbeats only", time.Hour, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var upstream context.Context
+				client := &http.Client{Timeout: tc.clientTimeout, Transport: &relayResponseHeaderTimeoutTransport{
+					timeoutProvider: func() time.Duration { return time.Second },
+					base: relayRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+						upstream = req.Context()
+						reader := &relayBlockingResponseBody{reader: strings.NewReader(ping), context: upstream}
+						if !tc.onlyPing {
+							reader.reader = strings.NewReader(ping + event)
+						}
+						return &http.Response{Request: req, StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: reader}, nil
+					}),
+				}}
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://example.com/v1/responses", nil)
+				require.NoError(t, err)
+				resp, err := client.Do(WithRelayStreamFirstResponseTimeout(req))
+				require.NoError(t, err)
+				defer resp.Body.Close()
+				output := &tokenProtectionStream{limit: 1024}
+				if tc.observe {
+					resp.Body = &tokenProtectionResponseBody{ReadCloser: resp.Body, ctx: req.Context(), stream: true, output: output}
+				}
+				err = WaitForRelayStreamFirstResponse(resp)
+				if tc.onlyPing {
+					require.ErrorIs(t, err, errRelayStreamFirstResponseTimeout)
+					return
+				}
+				require.NoError(t, err)
+				time.Sleep(2 * time.Second) // Advance virtual time beyond the first-event deadline.
+				synctest.Wait()
+				require.NoError(t, context.Cause(upstream), "a stream already returning data must stay open")
+				buf := make([]byte, len(ping+event))
+				_, err = io.ReadFull(resp.Body, buf)
+				require.NoError(t, err)
+				assert.Equal(t, ping+event, string(buf))
+				if tc.observe {
+					assert.Equal(t, strings.TrimPrefix(ping, "event: ping\n")+event, string(output.Data))
+				}
+				require.NoError(t, resp.Body.Close())
+				assert.ErrorIs(t, context.Cause(upstream), context.Canceled)
+			})
+		})
+	}
 }
 
 func TestRelayResponseHeaderTimeoutTransportPreservesClientCancellation(t *testing.T) {

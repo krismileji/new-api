@@ -3,6 +3,7 @@ package relay
 import (
 	"errors"
 	"net/http"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -21,6 +22,8 @@ import (
 // provide the current request body through BodyStorage or BillingRequestInput;
 // channel retries retain the resulting billing session and pricing snapshot.
 func PrepareRequestBilling(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {
+	stages := service.RelayStagesFor(c)
+	started := time.Now()
 	meta := &types.TokenCountMeta{TokenType: types.TokenTypeTokenizer}
 	if info.Request != nil && constant.CountToken {
 		meta = info.Request.GetTokenCountMeta()
@@ -39,12 +42,15 @@ func PrepareRequestBilling(c *gin.Context, info *relaycommon.RelayInfo) *types.N
 	}
 
 	tokens, err := service.EstimateRequestToken(c, meta, info)
+	stages.Since("token_estimate", started)
 	if err != nil {
 		return types.NewError(err, types.ErrorCodeCountTokenFailed)
 	}
 	info.SetEstimatePromptTokens(tokens)
 
+	started = time.Now()
 	priceData, err := helper.ModelPriceHelper(c, info, tokens, meta)
+	stages.Since("pricing", started)
 	if err != nil {
 		return types.NewError(err, types.ErrorCodeModelPriceError, types.ErrOptionWithStatusCode(http.StatusBadRequest))
 	}
@@ -52,6 +58,7 @@ func PrepareRequestBilling(c *gin.Context, info *relaycommon.RelayInfo) *types.N
 		logger.LogInfo(c, common.LogText("model %s is free, skipping pre-consume", info.OriginModelName))
 		return nil
 	}
+	defer stages.Since("reserve", time.Now())
 	return service.PreConsumeBilling(c, priceData.QuotaToPreConsume, info)
 }
 

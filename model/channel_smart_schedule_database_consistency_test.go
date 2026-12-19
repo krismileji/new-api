@@ -248,6 +248,47 @@ func TestSmartScheduleRoutingDatabaseMatrix(t *testing.T) {
 			views, err = GetChannelSmartScheduleRouteRuntimeViewsWithContext(context.Background(), rows)
 			require.NoError(t, err)
 			assert.Equal(t, int64(100), views[channelSmartScheduleRouteKey(channels[0].Id, "vip", "model-a")].Priority)
+			t.Run("rolling refresh preserves quiet peers and fences older samples", func(t *testing.T) {
+				updates := make([]ChannelSmartScheduleRouteResultUpdate, len(rows))
+				for i, row := range rows {
+					updates[i] = ChannelSmartScheduleRouteResultUpdate{
+						ChannelId: row.ChannelId, Group: row.Group, Model: row.Model,
+						GuardCurrent: true, ExpectedParticipationSet: true, ExpectedAbilityEnabled: true,
+						ExpectedChannelStatus: row.ChannelStatus, ExpectedPriority: row.Priority, ExpectedWeight: row.Weight,
+						AdaptiveOverlayOnly: true, RollingStabilitySet: true, RollingStabilityUpdatedAt: 100,
+						RollingStabilityScore: &score, RollingStabilitySampleCount: 5,
+					}
+				}
+				first, err := ApplyChannelSmartScheduleRouteResults(updates)
+				require.NoError(t, err)
+				for i, outcome := range first {
+					require.True(t, outcome.Applied, outcome.ConflictReason)
+					updates[i].ExpectedRevision++
+					updates[i].RollingStabilityUpdatedAt++
+				}
+				updates[2].RollingStabilitySampleCount++
+				updates[2].RollingStabilityScore = nil
+				results, err := ApplyChannelSmartScheduleRouteResults(updates)
+				require.NoError(t, err)
+				require.Len(t, results, len(rows))
+				for i, outcome := range results {
+					assert.True(t, outcome.Applied, outcome.ConflictReason)
+					assert.False(t, outcome.RoutingChanged)
+					var current ChannelSmartScheduleRouteState
+					require.NoError(t, db.First(&current, rows[i].State.Id).Error)
+					assert.Equal(t, int64(2), current.Revision)
+					assert.Equal(t, int64(101), current.RollingStabilityUpdatedAt)
+					assert.Equal(t, updates[i].RollingStabilityScore, current.RollingStabilityScore)
+					assert.Equal(t, updates[i].RollingStabilitySampleCount, current.RollingStabilitySampleCount)
+					assert.Equal(t, encodedDetails, current.LastScheduleScoreDetails)
+				}
+				stale, err := ApplyChannelSmartScheduleRouteResults(updates)
+				require.NoError(t, err)
+				for _, outcome := range stale {
+					assert.False(t, outcome.Applied)
+					assert.NotEmpty(t, outcome.ConflictReason)
+				}
+			})
 			versionQuery := "SELECT version()"
 			if engine == "sqlite" {
 				versionQuery = "SELECT sqlite_version()"

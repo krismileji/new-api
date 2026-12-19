@@ -1,6 +1,7 @@
 package dto
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
 
@@ -8,6 +9,13 @@ import (
 )
 
 const responsesCustomToolCallType = "custom_tool_call"
+
+// Both a tool type (or its stream event name) and a function-prefixed ID
+// must be present. Unicode escapes can hide either spelling.
+func mayNeedCustomToolIDFix(raw []byte) bool {
+	return bytes.Contains(raw, []byte(`\u`)) ||
+		bytes.Contains(raw, []byte(responsesCustomToolCallType)) && bytes.Contains(raw, []byte("fc_"))
+}
 
 // NormalizeResponsesInput fixes custom tool item IDs emitted by compatible
 // upstreams that incorrectly use the function-call prefix. Call IDs are
@@ -23,6 +31,9 @@ func NormalizeResponsesJSON(raw []byte) ([]byte, error) {
 	if kitutil.GetJsonType(raw) != "object" {
 		return raw, nil
 	}
+	if !mayNeedCustomToolIDFix(raw) && kitutil.Valid(raw) {
+		return raw, nil
+	}
 	normalized, changed, err := normalizeResponsesEnvelope(raw)
 	if err != nil {
 		return nil, err
@@ -35,7 +46,7 @@ func NormalizeResponsesJSON(raw []byte) ([]byte, error) {
 
 func normalizeResponsesEnvelope(raw []byte) ([]byte, bool, error) {
 	var envelope map[string]json.RawMessage
-	if err := kitutil.Unmarshal(raw, &envelope); err != nil {
+	if err := kitutil.UnmarshalNoCopy(raw, &envelope); err != nil {
 		return nil, false, err
 	}
 	changed := false
@@ -108,8 +119,11 @@ func normalizeResponsesArray(raw []byte) ([]byte, bool, error) {
 	if kitutil.GetJsonType(raw) != "array" {
 		return raw, false, nil
 	}
+	if !mayNeedCustomToolIDFix(raw) && kitutil.Valid(raw) {
+		return raw, false, nil
+	}
 	var items []json.RawMessage
-	if err := kitutil.Unmarshal(raw, &items); err != nil {
+	if err := kitutil.UnmarshalNoCopy(raw, &items); err != nil {
 		return nil, false, err
 	}
 	changed := false
@@ -131,11 +145,11 @@ func normalizeResponsesArray(raw []byte) ([]byte, bool, error) {
 }
 
 func normalizeCustomToolItem(raw []byte) ([]byte, bool, string, error) {
-	if kitutil.GetJsonType(raw) != "object" {
+	if kitutil.GetJsonType(raw) != "object" || !mayNeedCustomToolIDFix(raw) {
 		return raw, false, "", nil
 	}
 	var item map[string]json.RawMessage
-	if err := kitutil.Unmarshal(raw, &item); err != nil {
+	if err := kitutil.UnmarshalNoCopy(raw, &item); err != nil {
 		return nil, false, "", err
 	}
 	typeName, _ := rawString(item["type"])

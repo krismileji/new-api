@@ -66,14 +66,14 @@ func GetChannelProbePolicyWithDB(ctx context.Context, db *gorm.DB, channelID int
 	if db == nil {
 		return policy, errors.New("渠道探测策略数据库不可用")
 	}
-	var channel Channel
-	if err := db.WithContext(ctx).Select("id").First(&channel, channelID).Error; err != nil {
-		return policy, err
-	}
-	err := db.WithContext(ctx).Model(&ChannelRatioMonitor{}).Where("channel_id = ?", channelID).Take(&policy).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		err = nil
-	}
+	// A channel without a monitor row has the zero policy. A deleted channel
+	// must still produce ErrRecordNotFound and prevent automatic dispatch.
+	err := db.WithContext(ctx).Model(&Channel{}).
+		Select("m.auto_probe_disabled, m.small_input_response_enabled, m.small_input_threshold_tokens, "+
+			"m.small_input_response_text, m.probe_policy_revision, m.probe_policy_updated_at").
+		Joins("LEFT JOIN channel_ratio_monitors AS m ON m.channel_id = channels.id").
+		Where("channels.id = ?", channelID).
+		Take(&policy).Error
 	return policy, err
 }
 

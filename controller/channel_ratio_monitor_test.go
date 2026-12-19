@@ -212,6 +212,7 @@ func setupChannelMonitorControllerTestDB(t *testing.T) *gorm.DB {
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), time.Second)
 		require.NoError(t, redisRuntime.Stop(stopCtx))
 		stopCancel()
+		service.StopChannelRateLimitCooldownRedisSync()
 		model.DB = originalDB
 		model.LOG_DB = originalLogDB
 		common.SetDatabaseTypes(originalMainDatabaseType, originalLogDatabaseType)

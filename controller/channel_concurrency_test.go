@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -260,23 +261,29 @@ func TestAcquireRelayChannelConcurrencyReturns429WhenAllChannelsAreSaturated(t *
 }
 
 func TestChannelMonitorSettingsParsesChannelConcurrencyWaitSeconds(t *testing.T) {
+	useChannelMonitorOptionMap(t, nil)
+	assert.Equal(t, time.Second, channelConcurrencyWaitDuration())
 	tests := []struct {
 		name string
 		raw  string
 		want int
 	}{
 		{name: "default", want: defaultChannelMonitorChannelConcurrencyWaitSeconds},
-		{name: "configured", raw: "17", want: 17},
+		{name: "no wait", raw: "0", want: 0},
+		{name: "configured", raw: "60", want: 60},
+		{name: "maximum", raw: "600", want: 600},
 		{name: "negative uses default", raw: "-1", want: defaultChannelMonitorChannelConcurrencyWaitSeconds},
 		{name: "above maximum uses default", raw: "601", want: defaultChannelMonitorChannelConcurrencyWaitSeconds},
 		{name: "invalid uses default", raw: "invalid", want: defaultChannelMonitorChannelConcurrencyWaitSeconds},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			settings := channelMonitorSettingsFromOptions(map[string]string{
-				channelMonitorChannelConcurrencyWaitSecondsOption: test.raw,
-			})
+			common.OptionMapRWMutex.Lock()
+			common.OptionMap[channelMonitorChannelConcurrencyWaitSecondsOption] = test.raw
+			common.OptionMapRWMutex.Unlock()
+			settings := getChannelMonitorSettings()
 			assert.Equal(t, test.want, settings.ChannelConcurrencyWaitSeconds)
+			assert.Equal(t, time.Duration(test.want)*time.Second, channelConcurrencyWaitDuration())
 		})
 	}
 }

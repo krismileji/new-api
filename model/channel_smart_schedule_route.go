@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 
@@ -2122,6 +2123,8 @@ func ApplyChannelSmartScheduleRouteResults(results []ChannelSmartScheduleRouteRe
 			abilities[index] = ability
 		}
 
+		var refreshedIDs []int64
+		var refreshedAt int64
 		for index, result := range results {
 			if result.ObservationOnly {
 				outcomes[index].Applied = true
@@ -2228,8 +2231,9 @@ func ApplyChannelSmartScheduleRouteResults(results []ChannelSmartScheduleRouteRe
 				state.AdaptiveHealthLastSampleAt = result.AdaptiveHealthLastSampleAt
 			}
 			if result.RollingStabilitySet {
-				state.RollingStabilityScore = nil
-				if result.RollingStabilityScore != nil {
+				if result.RollingStabilityScore == nil {
+					state.RollingStabilityScore = nil
+				} else if state.RollingStabilityScore == nil || *result.RollingStabilityScore != *state.RollingStabilityScore {
 					value := *result.RollingStabilityScore
 					state.RollingStabilityScore = &value
 				}
@@ -2299,14 +2303,28 @@ func ApplyChannelSmartScheduleRouteResults(results []ChannelSmartScheduleRouteRe
 				outcomes[index].Applied = true
 				continue
 			}
-			if applyPriorityWeight {
+			if applyPriorityWeight && (ability.Priority == nil || result.Priority != *ability.Priority || result.Weight != ability.Weight) {
 				priority := result.Priority
 				weight := result.Weight
 				if err := updateAbilitySmartSchedulePriorityWeightTx(tx, key, &priority, &weight); err != nil {
 					return err
 				}
-				outcomes[index].RoutingChanged = ability.Priority == nil ||
-					priority != abilityPriority(ability) || weight != ability.Weight
+				outcomes[index].RoutingChanged = true
+			}
+			// Even quiet routes advance their sample timestamp and revision.
+			// The pool rows are already locked. Group these refreshes without
+			// rewriting every score, protection and primary-setting column.
+			if adaptiveOverlayOnly && result.RollingStabilitySet && !result.RuntimeStabilityRecovery &&
+				state.Id != 0 && (len(refreshedIDs) == 0 || refreshedAt == state.RollingStabilityUpdatedAt) {
+				refreshed := states[index]
+				refreshed.Revision = state.Revision
+				refreshed.RollingStabilityUpdatedAt = state.RollingStabilityUpdatedAt
+				if state == refreshed {
+					refreshedAt = state.RollingStabilityUpdatedAt
+					refreshedIDs = append(refreshedIDs, state.Id)
+					outcomes[index].Applied = true
+					continue
+				}
 			}
 			if state.Id == 0 {
 				if err := tx.Create(&state).Error; err != nil {
@@ -2317,6 +2335,19 @@ func ApplyChannelSmartScheduleRouteResults(results []ChannelSmartScheduleRouteRe
 			}
 			states[index] = state
 			outcomes[index].Applied = true
+		}
+		for ids := range slices.Chunk(refreshedIDs, 500) {
+			updated := tx.Model(&ChannelSmartScheduleRouteState{}).Where("id IN ?", ids).
+				Updates(map[string]any{
+					"revision":                     gorm.Expr("COALESCE(revision, 0) + 1"),
+					"rolling_stability_updated_at": refreshedAt,
+				})
+			if updated.Error != nil {
+				return updated.Error
+			}
+			if updated.RowsAffected != int64(len(ids)) {
+				return &channelSmartScheduleRouteConflict{reason: "刷新滚动稳定性时路由数量已变化"}
+			}
 		}
 		if poolGuarded && !adaptiveOverlayOnly && len(logicalRoutes) == 0 {
 			changedKeys, reapplyErr := reapplyChannelSmartScheduleRoutePrimariesTxWithChanges(

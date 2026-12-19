@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/gin-gonic/gin"
 	"github.com/go-redis/redis/v8"
+	"github.com/samber/lo"
 )
 
 const channelBalanceRelayInfoContextKey = "channel_balance_relay_info"
@@ -126,6 +127,35 @@ func startChannelBalanceAttempt(ctx *gin.Context, state *channelDailyCostAttempt
 	notifyChannelBalancePolicy(attempt.Config, raw)
 }
 
+func channelBalanceCompletionLimit(info *relaycommon.RelayInfo) uint {
+	if info.RelayMode == relayconstant.RelayModeEmbeddings || info.RelayMode == relayconstant.RelayModeRerank {
+		return 0
+	}
+	// Read the current attempt's output limit without rebuilding message
+	// text and media metadata, even when prompt estimation is disabled.
+	var limit uint
+	switch request := info.Request.(type) {
+	case *dto.GeneralOpenAIRequest:
+		limit = max(lo.FromPtr(request.MaxTokens), lo.FromPtr(request.MaxCompletionTokens))
+	case *dto.OpenAIResponsesRequest:
+		limit = lo.FromPtr(request.MaxOutputTokens)
+	case *dto.ClaudeRequest:
+		limit = lo.FromPtr(request.MaxTokens)
+	case *dto.GeminiChatRequest:
+		limit = lo.FromPtr(request.GenerationConfig.MaxOutputTokens)
+	case *dto.OpenAIResponsesCompactionRequest, nil:
+		// No output limit.
+	default:
+		if meta := request.GetTokenCountMeta(); meta != nil && meta.MaxTokens > 0 {
+			limit = uint(meta.MaxTokens)
+		}
+	}
+	if limit == 0 {
+		return 8192
+	}
+	return limit
+}
+
 func channelBalanceRequestBudget(ctx *gin.Context, info *relaycommon.RelayInfo, snapshot channelDailyCostSnapshot) (int64, string, bool) {
 	if info.AudioUsage || info.ClientWs != nil || info.TaskRelayInfo != nil {
 		return -1, "", false
@@ -139,20 +169,13 @@ func channelBalanceRequestBudget(ctx *gin.Context, info *relaycommon.RelayInfo, 
 	if tiered := info.TieredBillingSnapshot; tiered != nil {
 		prompt = tiered.EstimatedPromptTokens
 	}
-	completion := 8192
-	if info.Request != nil {
-		if meta := info.Request.GetTokenCountMeta(); meta != nil && meta.MaxTokens > 0 {
-			completion = meta.MaxTokens
-		}
-	}
-	if info.RelayMode == relayconstant.RelayModeEmbeddings || info.RelayMode == relayconstant.RelayModeRerank {
-		completion = 0
-	}
+	limit := channelBalanceCompletionLimit(info)
 	// Request validators impose tighter protocol bounds. This check also
 	// protects internal/probe callers before forming the synthetic usage.
-	if prompt < 0 || prompt > common.MaxQuota/2 || completion > common.MaxQuota/2 {
+	if prompt < 0 || prompt > common.MaxQuota/2 || limit > common.MaxQuota/2 {
 		return -1, "", false
 	}
+	completion := int(limit)
 	var tier string
 	var expression string
 	var rules []billingexpr.RequestRuleTrace

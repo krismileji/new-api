@@ -151,7 +151,7 @@ func (hook *blockingCooldownPipelineHook) AfterProcessPipeline(context.Context, 
 
 func useChannelRateLimitCooldownRedis(t *testing.T) {
 	t.Helper()
-	stopChannelRateLimitCooldownRedisSync()
+	StopChannelRateLimitCooldownRedisSync()
 	server := miniredis.RunT(t)
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
 	originalEnabled := common.RedisEnabled
@@ -160,7 +160,7 @@ func useChannelRateLimitCooldownRedis(t *testing.T) {
 	common.RDB = client
 	ClearChannelRateLimitCooldowns()
 	t.Cleanup(func() {
-		stopChannelRateLimitCooldownRedisSync()
+		StopChannelRateLimitCooldownRedisSync()
 		ClearChannelRateLimitCooldowns()
 		require.NoError(t, client.Close())
 		common.RedisEnabled = originalEnabled
@@ -234,7 +234,7 @@ func TestChannelRateLimitCooldownExpiresAndCannotBeShortened(t *testing.T) {
 }
 
 func TestUpdateChannelRateLimitCooldownAllowsManualPauseAndRouteClear(t *testing.T) {
-	stopChannelRateLimitCooldownRedisSync()
+	StopChannelRateLimitCooldownRedisSync()
 	resetChannelRateLimitCooldownLocalState()
 	setChannelRateLimitCooldownControlRevision(t, "revision-manual")
 	originalEnabled := common.RedisEnabled
@@ -265,7 +265,7 @@ func TestUpdateChannelRateLimitCooldownAllowsManualPauseAndRouteClear(t *testing
 }
 
 func TestChannelRateLimitBypassClearsAndPreventsCooldown(t *testing.T) {
-	stopChannelRateLimitCooldownRedisSync()
+	StopChannelRateLimitCooldownRedisSync()
 	resetChannelRateLimitCooldownLocalState()
 	ClearChannelRateLimitBypasses()
 	originalEnabled := common.RedisEnabled
@@ -292,7 +292,7 @@ func TestChannelRateLimitBypassClearsAndPreventsCooldown(t *testing.T) {
 }
 
 func TestChannelRateLimitBypassSupportsPermanentDuration(t *testing.T) {
-	stopChannelRateLimitCooldownRedisSync()
+	StopChannelRateLimitCooldownRedisSync()
 	resetChannelRateLimitCooldownLocalState()
 	ClearChannelRateLimitBypasses()
 	originalEnabled := common.RedisEnabled
@@ -345,7 +345,7 @@ func TestChannelRateLimitBypassPermanentDurationSurvivesRedisSync(t *testing.T) 
 	_, err := UpdateChannelRateLimitBypass(context.Background(), 36, "model-a",
 		ChannelRateLimitBypassPermanentDurationSeconds)
 	require.NoError(t, err)
-	stopChannelRateLimitCooldownRedisSync()
+	StopChannelRateLimitCooldownRedisSync()
 	channelRateLimitBypasses.Lock()
 	channelRateLimitBypasses.untilByRoute = make(map[channelRateLimitCooldownKey]int64)
 	channelRateLimitBypassGeneration.Add(1)
@@ -369,7 +369,7 @@ func TestChannelRateLimitBypassUpdateFailurePreservesExistingCooldown(t *testing
 	t.Cleanup(ClearChannelRateLimitBypasses)
 	StartChannelRateLimitCooldown(35, "model-a", 60)
 	require.Positive(t, ChannelRateLimitCooldownUntilMatching(35, "model-a"))
-	stopChannelRateLimitCooldownRedisSync()
+	StopChannelRateLimitCooldownRedisSync()
 
 	writeErr := errors.New("redis bypass update failed")
 	hook := &channelRateLimitCooldownEvalErrorHook{
@@ -558,7 +558,7 @@ func TestChannelRateLimitBypassReadFailureFailsSafe(t *testing.T) {
 	t.Cleanup(ClearChannelRateLimitBypasses)
 	StartChannelRateLimitCooldown(38, "model-a", 60)
 	require.Positive(t, ChannelRateLimitCooldownUntilMatching(38, "model-a"))
-	stopChannelRateLimitCooldownRedisSync()
+	StopChannelRateLimitCooldownRedisSync()
 
 	readErr := errors.New("redis bypass read failed")
 	common.RDB.AddHook(&channelRateLimitBypassReadErrorHook{err: readErr})
@@ -597,7 +597,7 @@ func TestChannelRateLimitCooldownMatchesAndClearsWildcardRoutes(t *testing.T) {
 }
 
 func TestPruneExpiredChannelRateLimitCooldownsPublishesBoundedSnapshot(t *testing.T) {
-	stopChannelRateLimitCooldownRedisSync()
+	StopChannelRateLimitCooldownRedisSync()
 	setChannelRateLimitCooldownControlRevision(t, "revision-prune")
 	expiredEvents := make([]channelRateLimitCooldownKey, 0)
 	RegisterChannelRateLimitCooldownExpiredHandler(func(channelId int, modelName string) {
@@ -608,7 +608,7 @@ func TestPruneExpiredChannelRateLimitCooldownsPublishesBoundedSnapshot(t *testin
 	})
 	t.Cleanup(func() {
 		RegisterChannelRateLimitCooldownExpiredHandler(nil)
-		stopChannelRateLimitCooldownRedisSync()
+		StopChannelRateLimitCooldownRedisSync()
 		resetChannelRateLimitCooldownLocalState()
 	})
 
@@ -1005,7 +1005,7 @@ func TestChannelRateLimitCooldownStrictRedisReaderReturnsReadErrors(t *testing.T
 }
 
 func TestChannelRateLimitCooldownStrictRedisReaderRequiresRedis(t *testing.T) {
-	stopChannelRateLimitCooldownRedisSync()
+	StopChannelRateLimitCooldownRedisSync()
 	originalEnabled := common.RedisEnabled
 	originalClient := common.RDB
 	common.RedisEnabled = false
@@ -1013,7 +1013,7 @@ func TestChannelRateLimitCooldownStrictRedisReaderRequiresRedis(t *testing.T) {
 	ClearChannelRateLimitCooldowns()
 	StartChannelRateLimitCooldown(54, "model-a", 60)
 	t.Cleanup(func() {
-		stopChannelRateLimitCooldownRedisSync()
+		StopChannelRateLimitCooldownRedisSync()
 		ClearChannelRateLimitCooldowns()
 		common.RedisEnabled = originalEnabled
 		common.RDB = originalClient

@@ -38,8 +38,11 @@ func lockUpstreamAccountRequest(ctx context.Context, config ChannelMonitorUpstre
 	token := common.GetUUID()
 	leaseDuration := max(channelMonitorUpstreamRequestTimeout(config.RequestTimeout), upstreamGroupApplyTimeout) + 15*time.Second
 	waiting := false
+	const initialPoll = 50 * time.Millisecond
+	pollDelay := initialPoll
+	deadline, _ := requestCtx.Deadline()
 	for {
-		account, err := model.GetChannelMonitorUpstreamAccount(requestCtx, config.AccountID)
+		account, err := model.GetUpstreamAccountLease(requestCtx, config.AccountID)
 		if err != nil {
 			if waiting && maxWait > 0 && errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
 				return "", nil, ErrUpstreamAccountBusy
@@ -71,7 +74,10 @@ func lockUpstreamAccountRequest(ctx context.Context, config ChannelMonitorUpstre
 			}
 		}
 		waiting = true
-		timer := time.NewTimer(50 * time.Millisecond)
+		// Back off during long contention, but retain a final polling window
+		// for a lease that becomes available close to the caller's deadline.
+		delay := min(pollDelay, max(initialPoll, time.Until(deadline)-initialPoll))
+		timer := time.NewTimer(delay)
 		select {
 		case <-requestCtx.Done():
 			timer.Stop()
@@ -80,6 +86,7 @@ func lockUpstreamAccountRequest(ctx context.Context, config ChannelMonitorUpstre
 			}
 			return "", nil, requestCtx.Err()
 		case <-timer.C:
+			pollDelay = min(2*pollDelay, 400*time.Millisecond)
 		}
 	}
 }

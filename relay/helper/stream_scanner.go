@@ -162,6 +162,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 	// never produces one. Only the scanner goroutine writes it, and it is read
 	// after that goroutine has exited.
 	receivedBefore := info.ReceivedResponseCount
+	stages := service.RelayStagesFor(c)
 	var nonEventText strings.Builder
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -298,6 +299,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 				writeMutex.Lock()
 				defer writeMutex.Unlock()
 				dataHandler(data, sr)
+				info.ReleaseCommittedRetrySnapshot()
 			}()
 			if sr.IsStopped() {
 				return
@@ -350,6 +352,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 				continue
 			}
 			if data != "[DONE]" {
+				stages.FirstEvent(data)
 				if info.IsFirstResponsePending() && (cfg.isFirstResponse == nil || cfg.isFirstResponse(data)) {
 					info.SetFirstResponseTime()
 				}
@@ -400,6 +403,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 	}
 
 	cleanup()
+	stages.StreamEnded()
 	if info.ReceivedResponseCount == receivedBefore {
 		info.StreamStatus.MarkNoEvent(strings.ToValidUTF8(nonEventText.String(), ""), c.Writer.Size())
 	}

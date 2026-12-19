@@ -12,11 +12,13 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 )
 
 // PerformanceStats 性能统计信息
 type PerformanceStats struct {
+	RelayStages map[string]any `json:"relay_stages,omitempty"`
 	// 缓存统计
 	CacheStats common.DiskCacheStats `json:"cache_stats"`
 	// 系统内存统计
@@ -132,6 +134,9 @@ func GetPerformanceStats(c *gin.Context) {
 		Config:        config,
 	}
 
+	if c.Query("relay") == "1" {
+		stats.RelayStages = service.RelayStageStats()
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"data":    stats,

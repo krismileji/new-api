@@ -37,6 +37,8 @@ var relayRequestSnapshotCopyOptions = copier.Option{
 // converting a request or parsing a response, so retries must not reuse that
 // attempt-local state on another channel.
 type RelayAttemptState struct {
+	responseWriter          gin.ResponseWriter
+	responseCommitted       bool
 	originModelName         string
 	channelMeta             *ChannelMeta
 	requestURLPath          string
@@ -165,13 +167,32 @@ func NewRelayAttemptState(c *gin.Context, info *RelayInfo) (*RelayAttemptState, 
 	state.requestInfoHeaders = cloneStringMap(info.RequestHeaders)
 	if info.TaskRelayInfo != nil {
 		state.taskAction = info.Action
+	} else if info.IsStream && info.RelayFormat != types.RelayFormatOpenAIRealtime && c != nil && c.Writer != nil {
+		// Observe the same HTTP writer the controller checks for retry eligibility.
+		// Attempt-local writers may report buffered bytes before actually sending them.
+		state.responseWriter = c.Writer
+		info.httpRetryState = state
 	}
 	return state, nil
+}
+
+// ReleaseCommittedRetrySnapshot runs under the stream write lock. The controller
+// only calls Reset after the scanner and its writers have exited. A received
+// frame alone is insufficient: an empty or failed stream may still be retried.
+func (info *RelayInfo) ReleaseCommittedRetrySnapshot() {
+	state := info.httpRetryState
+	if state == nil || state.responseWriter == nil || !state.responseWriter.Written() {
+		return
+	}
+	*state = RelayAttemptState{responseCommitted: true}
 }
 
 func (state *RelayAttemptState) Reset(c *gin.Context, info *RelayInfo) error {
 	if state == nil || info == nil {
 		return nil
+	}
+	if state.responseCommitted {
+		return fmt.Errorf("响应已写出，无法恢复重试请求")
 	}
 
 	if state.request != nil {

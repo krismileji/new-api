@@ -20,7 +20,7 @@ import (
 // Income is independent of optional consume logs. A pending row is written
 // before settlement so a crash between funding and monitoring remains visible.
 type ChannelMonitorIncome struct {
-	ID            int64  `gorm:"primaryKey"`
+	ID            int64  `gorm:"primaryKey;index:idx_cm_income_cost_recovery,priority:2"`
 	SettlementKey string `gorm:"size:64;not null;uniqueIndex"`
 	DayStart      int64  `gorm:"not null;index:idx_cm_income_day_channel,priority:1"`
 	ChannelID     int    `gorm:"not null;index:idx_cm_income_day_channel,priority:2"`
@@ -37,8 +37,8 @@ type ChannelMonitorIncome struct {
 	Quota         int64  `gorm:"not null"`
 	IncomeNanoCNY int64  `gorm:"not null"`
 	Status        string `gorm:"size:16;not null;index"`
-	CostEventID   string `gorm:"size:64;not null;index"`
-	CostRecorded  int    `gorm:"not null"`
+	CostEventID   string `gorm:"size:64;not null;index;index:idx_cm_income_cost_recovery,priority:3"`
+	CostRecorded  int    `gorm:"not null;index:idx_cm_income_cost_recovery,priority:1"`
 	CreatedAt     int64  `gorm:"not null"`
 	UpdatedAt     int64  `gorm:"not null"`
 	// Only funding_pending rows carry replayable final-settlement intent.
@@ -137,10 +137,20 @@ func MarkChannelMonitorIncomeGap(ctx context.Context) {
 func ChannelMonitorIncomeGapSince() int64 { return channelMonitorIncomeGap.Load() }
 
 func PrepareChannelMonitorIncome(ctx context.Context, record *ChannelMonitorIncome) error {
+	return PrepareChannelMonitorIncomeWithReservation(ctx, record, "")
+}
+
+// PrepareChannelMonitorIncomeWithReservation binds the final attribution to
+// the billing session's durable reservation. A missing reservation must not
+// be replaced with a fresh income row that assumes the debit took place.
+func PrepareChannelMonitorIncomeWithReservation(ctx context.Context, record *ChannelMonitorIncome, reservationKey string) error {
 	if record == nil || record.ChannelID <= 0 || record.UserID < 0 || len(record.SettlementKey) != 64 ||
 		len(record.APIKeyKey) > 64 || len(record.APIKeyName) > 255 || len(record.ModelName) > 255 || len(record.GroupName) > 255 ||
 		(record.BillingSource != "wallet" && record.BillingSource != "subscription") {
 		return errors.New("收入结算记录无效")
+	}
+	if reservationKey != "" && reservationKey != record.SettlementKey {
+		return errors.New("收入结算标识与预扣不匹配")
 	}
 	// Platform credits are sold 1:1 with CNY. Display currency settings must
 	// never inflate the income used for channel profit.
@@ -163,30 +173,39 @@ func PrepareChannelMonitorIncome(ctx context.Context, record *ChannelMonitorInco
 	record.CreatedAt = time.Now().Unix()
 	record.UpdatedAt = record.CreatedAt
 	record.DayStart = ChannelDailyCostDayStart(record.CreatedAt)
-	// Use an actual INSERT: MySQL clientFoundRows can report one affected row
-	// for ON DUPLICATE KEY DO NOTHING, which is not evidence of a new record.
-	created := DB.WithContext(ctx).Create(record)
 	var saved ChannelMonitorIncome
-	if err = DB.WithContext(ctx).Where("settlement_key = ?", record.SettlementKey).First(&saved).Error; err != nil {
-		if created.Error == nil && created.RowsAffected == 1 && record.ID > 0 {
-			// A successful INSERT is already durable evidence. A subsequent
-			// read failure cannot turn this new income into a missing record.
-			common.SysError("收入已保存，确认读取等待后台恢复: " + err.Error())
-			return nil
+	if reservationKey == "" {
+		// Use an actual INSERT: MySQL clientFoundRows can report one affected row
+		// for ON DUPLICATE KEY DO NOTHING, which is not evidence of a new record.
+		created := DB.WithContext(ctx).Create(record)
+		if err = DB.WithContext(ctx).Where("settlement_key = ?", record.SettlementKey).First(&saved).Error; err != nil {
+			if created.Error == nil && created.RowsAffected == 1 && record.ID > 0 {
+				// A successful INSERT is already durable evidence. A subsequent
+				// read failure cannot turn this new income into a missing record.
+				common.SysError("收入已保存，确认读取等待后台恢复: " + err.Error())
+				return nil
+			}
+			return errors.Join(created.Error, err)
 		}
-		return errors.Join(created.Error, err)
-	}
-	if saved.UserID != record.UserID || saved.ChannelID != record.ChannelID || saved.BillingSource != record.BillingSource {
-		if saved.Status != "reserved" || saved.UserID != record.UserID || saved.BillingSource != record.BillingSource {
+		if saved.UserID != record.UserID || saved.BillingSource != record.BillingSource ||
+			saved.Status != "reserved" && saved.ChannelID != record.ChannelID {
 			return errors.New("收入结算标识冲突")
 		}
 	}
-	if saved.Status == "reserved" {
+	if reservationKey != "" || saved.Status == "reserved" {
 		if err := DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			if err := lockForUpdate(tx).Where("settlement_key = ?", record.SettlementKey).First(&saved).Error; err != nil {
 				return err
 			}
+			if saved.UserID != record.UserID || saved.BillingSource != record.BillingSource {
+				return errors.New("收入结算标识冲突")
+			}
 			if saved.Status != "reserved" {
+				if reservationKey != "" && saved.ChannelID == record.ChannelID && record.Status == "funding_pending" &&
+					(saved.Status == "funding_pending" || saved.Status == "settled") &&
+					saved.FundingTokenID == record.FundingTokenID && saved.FundingSubscriptionID == record.FundingSubscriptionID {
+					return nil // A replay must keep the previously persisted settlement.
+				}
 				return errors.New("预扣记录状态已改变，请重新核对")
 			}
 			updates := map[string]any{"channel_id": record.ChannelID, "cost_event_id": record.CostEventID,
@@ -289,7 +308,15 @@ func RecoverChannelMonitorIncomeCosts(ctx context.Context, limit int) (int, erro
 		return 0, errors.New("收入成本恢复批次大小无效")
 	}
 	processed := DB.Model(&ChannelDailyCostOutbox{}).Select("event_id").Where("processed_at > 0")
-	records, cursor, err := loadChannelMonitorRecoveryBatch[ChannelMonitorIncome](ctx, "cost", DB.Where("cost_recorded = 0 AND cost_event_id IN (?)", processed), limit)
+	query := DB.Where("cost_recorded = 0")
+	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+		// SQLite materializes the whole IN list before applying the batch
+		// limit. Only probe the unique outbox key of unrecorded incomes.
+		query = query.Where("EXISTS (?)", processed.Where("event_id = cost_event_id"))
+	} else {
+		query = query.Where("cost_event_id IN (?)", processed)
+	}
+	records, cursor, err := loadChannelMonitorRecoveryBatch[ChannelMonitorIncome](ctx, "cost", query, limit)
 	if err != nil {
 		return 0, err
 	}

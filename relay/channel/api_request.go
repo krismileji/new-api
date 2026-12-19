@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/MoeForge/moego/regexp"
 	common2 "github.com/QuantumNous/new-api/common"
@@ -665,17 +666,22 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 		req = service.WithRelayStreamFirstResponseTimeout(req)
 	}
 	var requestWritten atomic.Bool
-	req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+	trace := &httptrace.ClientTrace{
 		WroteRequest: func(info httptrace.WroteRequestInfo) {
 			if info.Err == nil {
 				requestWritten.Store(true)
 			}
 		},
-	}))
+	}
 	// Mark the exact upstream transport boundary for channel cost accounting
 	// and channel-test probes. Setup failures return before this point.
+	stages := service.RelayStagesFor(c)
+	costStarted := time.Now()
 	service.MarkChannelDailyCostRequestDispatched(c)
 	service.BeginChannelContextCheck(c, info, req, nil)
+	stages.Since("dispatch_accounting", costStarted)
+	stages.TraceHTTP(trace)
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
 	resp, err := relayClient.Do(req)
 	service.ProtectTokenUpstreamResponse(c.Request.Context(), info.ChannelId, resp)
 	common2.SetContextKey(c, service.UpstreamRequestWrittenContextKey, requestWritten.Load())

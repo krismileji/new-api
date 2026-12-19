@@ -229,7 +229,9 @@ func logChannelRateLimitCooldownRedisSyncError(err error) {
 	common.SysError("后台同步 Redis 429 冷却失败: " + err.Error())
 }
 
-func stopChannelRateLimitCooldownRedisSync() {
+// StopChannelRateLimitCooldownRedisSync waits for the background reader to
+// exit. Stop routing first, since a new selection can start it again.
+func StopChannelRateLimitCooldownRedisSync() {
 	channelRateLimitCooldownRedisSync.Lock()
 	cancel := channelRateLimitCooldownRedisSync.cancel
 	done := channelRateLimitCooldownRedisSync.done

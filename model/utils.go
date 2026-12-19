@@ -23,8 +23,8 @@ const (
 
 var batchUpdateStores []map[int]int
 var batchUpdateLocks []sync.Mutex
-var userQuotaBatchMutationLock sync.Mutex
-var tokenQuotaBatchMutationLock sync.Mutex
+var userQuotaBatchMutationLock sync.RWMutex
+var tokenQuotaBatchMutationLock sync.RWMutex
 
 func init() {
 	for range BatchUpdateTypeCount {
@@ -115,6 +115,14 @@ func batchUpdate() {
 	userQuotaStore := stores[BatchUpdateTypeUserQuota]
 	usedQuotaStore := stores[BatchUpdateTypeUsedQuota]
 	requestCountStore := stores[BatchUpdateTypeRequestCount]
+	// A stats-only flush has no pending balance deltas to protect. Let
+	// row-locking databases serialize updates to individual accounts.
+	holdQuotaLocks := len(userQuotaStore) > 0 || len(stores[BatchUpdateTypeTokenQuota]) > 0 ||
+		common.UsingMainDatabase(common.DatabaseTypeSQLite)
+	if !holdQuotaLocks {
+		tokenQuotaBatchMutationLock.Unlock()
+		userQuotaBatchMutationLock.Unlock()
+	}
 
 	userIDs := make(map[int]struct{}, len(userQuotaStore)+len(usedQuotaStore)+len(requestCountStore))
 	for key := range userQuotaStore {
@@ -129,7 +137,9 @@ func batchUpdate() {
 	for key := range userIDs {
 		updateUserQuotaUsedQuotaAndRequestCount(key, userQuotaStore[key], usedQuotaStore[key], requestCountStore[key])
 	}
-	userQuotaBatchMutationLock.Unlock()
+	if holdQuotaLocks {
+		userQuotaBatchMutationLock.Unlock()
+	}
 
 	for i, store := range stores {
 		if i == BatchUpdateTypeUserQuota || i == BatchUpdateTypeUsedQuota || i == BatchUpdateTypeRequestCount {
@@ -147,7 +157,9 @@ func batchUpdate() {
 			}
 		}
 	}
-	tokenQuotaBatchMutationLock.Unlock()
+	if holdQuotaLocks {
+		tokenQuotaBatchMutationLock.Unlock()
+	}
 	common.SysLog(common.LogText("batch update finished"))
 }
 

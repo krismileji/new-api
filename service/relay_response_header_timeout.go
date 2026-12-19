@@ -22,6 +22,7 @@ var (
 )
 
 type relayStreamFirstResponseTimeoutContextKey struct{}
+type relayStreamDeadlineKey struct{}
 
 type relayResponseHeaderTimeoutTransport struct {
 	base            http.RoundTripper
@@ -122,7 +123,7 @@ func (transport *relayResponseHeaderTimeoutTransport) RoundTrip(request *http.Re
 		timerDone = nil
 	}
 
-	response.Body = &relayResponseBody{
+	body := &relayResponseBody{
 		ReadCloser:                 response.Body,
 		cancel:                     cancel,
 		requestContext:             requestContext,
@@ -131,6 +132,16 @@ func (transport *relayResponseHeaderTimeoutTransport) RoundTrip(request *http.Re
 		timer:                      timer,
 		timerDone:                  timerDone,
 		waitForStreamFirstResponse: keepTimerUntilFirstResponse,
+	}
+	response.Body = body
+	if keepTimerUntilFirstResponse {
+		// Client.Timeout and upstream observation can each wrap response.Body.
+		// Keep the timer reachable independently of the outer reader.
+		sent := response.Request
+		if sent == nil {
+			sent = request
+		}
+		response.Request = sent.WithContext(context.WithValue(sent.Context(), relayStreamDeadlineKey{}, body))
 	}
 	return response, nil
 }
@@ -144,12 +155,19 @@ func WaitForRelayStreamFirstResponse(response *http.Response) error {
 	if response == nil || response.Body == nil {
 		return errors.New("上游流式响应体为空")
 	}
-	body, ok := response.Body.(*relayResponseBody)
-	if !ok || !body.waitForStreamFirstResponse {
+	body, _ := response.Body.(*relayResponseBody)
+	if body == nil && response.Request != nil {
+		body, _ = response.Request.Context().Value(relayStreamDeadlineKey{}).(*relayResponseBody)
+	}
+	if body == nil || !body.waitForStreamFirstResponse {
 		return nil
 	}
+	body.waitForStreamFirstResponse = false
 
-	reader := bufio.NewReader(body)
+	// Read and close through the original outer chain. The observer must
+	// see each prefetched byte once, including an early upstream error.
+	outer := response.Body
+	reader := bufio.NewReader(outer)
 	contentType, _, _ := mime.ParseMediaType(response.Header.Get("Content-Type"))
 	contentType = strings.ToLower(contentType)
 	if contentType != "text/event-stream" &&
@@ -157,13 +175,13 @@ func WaitForRelayStreamFirstResponse(response *http.Response) error {
 		contentType != "application/json-seq" &&
 		contentType != "application/stream+json" {
 		if _, err := reader.Peek(1); err != nil {
-			return body.firstResponseError(err)
+			return body.firstResponseError(outer, err)
 		}
 		if errors.Is(context.Cause(body.requestContext), body.timeoutError) {
-			return body.firstResponseError(body.timeoutError)
+			return body.firstResponseError(outer, body.timeoutError)
 		}
 		body.stopTimer()
-		response.Body = &relayPrefetchedResponseBody{Reader: reader, Closer: body}
+		response.Body = &relayPrefetchedResponseBody{Reader: reader, Closer: outer}
 		return nil
 	}
 
@@ -187,18 +205,18 @@ func WaitForRelayStreamFirstResponse(response *http.Response) error {
 			}
 		}
 		if errors.Is(context.Cause(body.requestContext), body.timeoutError) {
-			return body.firstResponseError(body.timeoutError)
+			return body.firstResponseError(outer, body.timeoutError)
 		}
 		if meaningful {
 			body.stopTimer()
 			response.Body = &relayPrefetchedResponseBody{
 				Reader: io.MultiReader(bytes.NewReader(prefix.Bytes()), reader),
-				Closer: body,
+				Closer: outer,
 			}
 			return nil
 		}
 		if err != nil {
-			return body.firstResponseError(err)
+			return body.firstResponseError(outer, err)
 		}
 	}
 }
@@ -241,10 +259,10 @@ func (body *relayResponseBody) stopTimer() {
 	})
 }
 
-func (body *relayResponseBody) firstResponseError(readErr error) error {
+func (body *relayResponseBody) firstResponseError(outer io.Closer, readErr error) error {
 	body.stopTimer()
 	cause := context.Cause(body.requestContext)
-	_ = body.Close()
+	_ = outer.Close()
 	if errors.Is(cause, body.timeoutError) {
 		return fmt.Errorf("%w（%s）", body.timeoutError, body.timeout)
 	}

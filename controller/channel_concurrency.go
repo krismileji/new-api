@@ -123,6 +123,13 @@ func UpdateChannelMonitorConcurrencyLimit(c *gin.Context) {
 	})
 }
 
+func channelConcurrencyWaitDuration() time.Duration {
+	common.OptionMapRWMutex.RLock()
+	raw := common.OptionMap[channelMonitorChannelConcurrencyWaitSecondsOption]
+	common.OptionMapRWMutex.RUnlock()
+	return time.Duration(parseChannelConcurrencyWaitSeconds(raw)) * time.Second
+}
+
 func acquireRelayChannelConcurrency(
 	c *gin.Context,
 	info *relaycommon.RelayInfo,
@@ -131,13 +138,15 @@ func acquireRelayChannelConcurrency(
 	channel *model.Channel,
 	allowAlternative bool,
 ) (*model.Channel, *service.ChannelConcurrencyLease, *types.NewAPIError) {
+	stages := service.RelayStagesFor(c)
+	defer stages.Since("admission", time.Now())
 	if retryRouting == nil {
 		retryRouting = newRelayRetryRouting()
 	}
 	var lastSetupError *types.NewAPIError
 	var lastSaturatedError *types.NewAPIError
 	var saturatedChannels []int
-	waitDuration := time.Duration(getChannelMonitorSettings().ChannelConcurrencyWaitSeconds) * time.Second
+	waitDuration := channelConcurrencyWaitDuration()
 	waitDeadline := time.Now().Add(waitDuration)
 	admissionCtx, admission := service.NewChannelAdmission(c.Request.Context(), waitDeadline)
 	defer admission.Close()
@@ -173,7 +182,7 @@ func acquireRelayChannelConcurrency(
 				lastSaturatedError = channelConcurrencySaturatedError(channel.Id, status)
 				if !allowAlternative || specificChannel || pinnedRetry {
 					admission.Waiting = true
-					if waitForChannelConcurrency(c.Request.Context(), waitDeadline) {
+					if waitForChannelConcurrency(c.Request.Context(), waitDeadline, stages) {
 						continue
 					}
 				}
@@ -206,6 +215,7 @@ func acquireRelayChannelConcurrency(
 		}
 
 		var selectGroup string
+		stages.Reselected()
 		selected, selectGroup, err := retryRouting.selectChannelCurrentRound(retryParam)
 		if err != nil {
 			return nil, nil, types.NewError(fmt.Errorf("获取分组 %s 下模型 %s 的可用渠道失败（并发重选）: %s", selectGroup, info.OriginModelName, err.Error()), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
@@ -218,7 +228,7 @@ func acquireRelayChannelConcurrency(
 				}
 				return nil, nil, types.NewErrorWithStatusCode(errors.New("当前分组暂无可用渠道，请稍后再试"), types.ErrorCodeGetChannelFailed, http.StatusTooManyRequests, types.ErrOptionWithSkipRetry())
 			}
-			if !waitForChannelConcurrency(c.Request.Context(), waitDeadline) {
+			if !waitForChannelConcurrency(c.Request.Context(), waitDeadline, stages) {
 				if lastSaturatedError != nil {
 					return nil, nil, lastSaturatedError
 				}
@@ -259,7 +269,8 @@ func acquireRelayChannelConcurrency(
 	}
 }
 
-func waitForChannelConcurrency(ctx context.Context, deadline time.Time) bool {
+func waitForChannelConcurrency(ctx context.Context, deadline time.Time, stages *service.RelayStages) bool {
+	defer stages.Waited(time.Now())
 	remaining := time.Until(deadline)
 	if remaining <= 0 {
 		return false

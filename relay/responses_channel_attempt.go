@@ -105,6 +105,7 @@ func (s *responsesWSSession) completeLocalResponse(state *responsesWSCallState, 
 			state.closeCode = websocket.CloseInternalServerErr
 			return types.NewError(err, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
 		}
+		state.stages.SocketFrame(body, false)
 	}
 	return types.NewError(errors.New("本地响应缺少结束事件"), types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
 }

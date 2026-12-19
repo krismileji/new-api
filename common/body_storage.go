@@ -105,6 +105,10 @@ func (m *memoryStorage) Close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if atomic.CompareAndSwapInt32(&m.closed, 0, 1) {
+		// A completed upload's GetBody closure can outlive the storage.
+		// Existing readers and borrowed slices keep their own references.
+		m.data = nil
+		m.reader = nil
 		DecrementMemoryBuffers(m.size)
 	}
 	return nil
@@ -379,11 +383,12 @@ func CreateBodyStorageFromReader(reader io.Reader, contentLength int64, maxBytes
 // let a transport still writing an earlier attempt, or any GetBodyStorage seek,
 // move the position of this one. EOF and Close release only that cursor.
 type replayableBodyReader struct {
-	storage BodyStorage
-	mu      sync.Mutex
-	cursor  io.ReadCloser
-	ended   bool
-	closed  bool
+	storage        BodyStorage
+	mu             sync.Mutex
+	cursor         io.ReadCloser
+	ended          bool
+	closed         bool
+	releaseOnClose bool
 }
 
 func (r *replayableBodyReader) Read(p []byte) (int, error) {
@@ -411,12 +416,15 @@ func (r *replayableBodyReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// Close releases this request's cursor. The storage stays open for GetBody
-// replays and is closed by its owner.
+// Close releases this request's cursor. The owner keeps the storage open for
+// GetBody replays until it explicitly retires the upload.
 func (r *replayableBodyReader) Close() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.closed = true
+	if r.releaseOnClose {
+		_ = r.storage.Close()
+	}
 	if r.cursor == nil {
 		return nil
 	}
@@ -433,8 +441,8 @@ func (r *replayableBodyReader) NewReader() (io.ReadCloser, error) {
 	return r.storage.NewReader()
 }
 
-// NewReplayableBodyReader returns a request body over storage with its own
-// cursor. Closing the body, as net/http does, never closes the storage.
+// NewReplayableBodyReader returns a request body with an independent cursor.
+// Closing the cursor alone does not transfer ownership of the storage.
 func NewReplayableBodyReader(storage BodyStorage) ReplayableBody {
 	return &replayableBodyReader{storage: storage}
 }

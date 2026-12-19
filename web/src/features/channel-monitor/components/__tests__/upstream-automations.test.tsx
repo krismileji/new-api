@@ -261,7 +261,7 @@ describe('独立上游自动任务', () => {
     ).toBe(false)
   })
 
-  test('正在执行时禁止重复检查编辑删除并保留长名称和记录入口', async () => {
+  test('正在执行时允许编辑，禁止重复检查和删除，保留长名称和记录入口', async () => {
     const task = taskFixture()
     task.name = '很长的上游账户名称'.repeat(8)
     task.state.lease_until = Math.floor(Date.now() / 1000) + 300
@@ -279,7 +279,7 @@ describe('独立上游自动任务', () => {
     renderDialog()
     expect(await screen.findByText(task.name)).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '立即检查' })).toBeDisabled()
-    expect(screen.getByRole('button', { name: '编辑任务' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: '编辑任务' })).toBeEnabled()
     expect(screen.getByRole('button', { name: '删除任务' })).toBeDisabled()
     await userEvent
       .setup()

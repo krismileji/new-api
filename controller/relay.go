@@ -157,7 +157,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		return
 	}
 
+	validationStarted := time.Now()
 	request, err := helper.GetAndValidateRequest(c, relayFormat)
+	stages := service.RelayStagesFor(c)
+	stages.Since("validation", validationStarted)
 	if err != nil {
 		// Map "request body too large" to 413 so clients can handle it correctly
 		if common.IsRequestBodyTooLargeError(err) || errors.Is(err, common.ErrRequestBodyTooLarge) {
@@ -193,6 +196,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			resultErr = types.NewError(fmt.Errorf("relay panic: %v", recovered), types.ErrorCodeBadResponse)
 		}
 		if relayFormat != types.RelayFormatOpenAIRealtime {
+			stages.Finish(c, relayInfo, resultErr)
 			perfmetrics.RecordRelayResult(c.Request.Context(), relayInfo, resultErr)
 		}
 		if recovered != nil {
@@ -348,6 +352,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		attemptStartedAt := time.Now()
 		service.BeginChannelMonitorPerformanceAttempt(c, attemptStartedAt)
 		service.SetTokenProtectionChannel(c.Request.Context(), channel.Id)
+		stages.BeginAttempt(attemptStartedAt)
 		newAPIError = relayWithChannelConcurrency(c, relayInfo, relayFormat, concurrencyLease)
 		attemptDuration := time.Since(attemptStartedAt)
 		deferredEmpty := relayInfo.CompleteEmptyResponse != nil

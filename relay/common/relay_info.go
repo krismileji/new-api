@@ -204,7 +204,8 @@ type RelayInfo struct {
 	// 若为空，调用 GetFinalRequestRelayFormat 会回退到 RequestConversionChain 的最后一项或 RelayFormat。
 	FinalRequestRelayFormat types.RelayFormat
 
-	StreamStatus *StreamStatus
+	StreamStatus   *StreamStatus
+	httpRetryState *RelayAttemptState
 	// RetryEmptyResponse lets the relay hold back an empty result while it
 	// decides whether to retry. CompleteEmptyResponse delivers and settles it
 	// through the original path if this attempt is used as the final result.

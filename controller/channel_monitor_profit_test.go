@@ -258,6 +258,22 @@ func runChannelMonitorProfitAnalyticsCases(t *testing.T, db *gorm.DB, day int64)
 	assert.Equal(t, int64(10_000_000_000), response.Items[0]["model_detection_cost_nano_cny"])
 	assert.Equal(t, true, response.Items[0]["profit_confirmed"])
 	assert.Equal(t, int64(5_000_000_000), response.ScopeSummary["probe_cost_nano_cny"])
+	t.Run("pagination_preserves_totals", func(t *testing.T) {
+		for _, tc := range []struct {
+			page int
+			size int
+			from int
+			to   int
+		}{{1, 2, 0, 2}, {1, 1, 0, 1}, {2, 1, 1, 2}, {3, 1, 2, 2}} {
+			paged := query
+			paged.Page, paged.PageSize = tc.page, tc.size
+			got, err := queryChannelMonitorProfitAnalytics(t.Context(), paged)
+			require.NoError(t, err)
+			assert.EqualValues(t, 2, got.Total)
+			assert.Equal(t, response.Items[tc.from:tc.to], got.Items)
+			assert.Equal(t, response.ScopeSummary, got.ScopeSummary)
+		}
+	})
 	for _, dimension := range []string{"day", "user", "api_key", "model", "channel_model", "api_key_channel_model"} {
 		detailQuery := query
 		detailQuery.GroupBy, detailQuery.PageSize, detailQuery.Sort = dimension, 1, "profit_rate"

@@ -446,6 +446,14 @@ func loadChannelMonitorSettings(ctx context.Context) (channelMonitorSettings, er
 	return channelMonitorSettingsFromOptions(options), nil
 }
 
+func parseChannelConcurrencyWaitSeconds(raw string) int {
+	seconds, err := strconv.Atoi(raw)
+	if err != nil || seconds < minChannelMonitorChannelConcurrencyWaitSeconds || seconds > maxChannelMonitorChannelConcurrencyWaitSeconds {
+		return defaultChannelMonitorChannelConcurrencyWaitSeconds
+	}
+	return seconds
+}
+
 func channelMonitorSettingsFromOptions(options map[string]string) channelMonitorSettings {
 	rawInterval := options[channelMonitorAutoUpdateIntervalOption]
 	rawRetryCount := options[channelMonitorAutoUpdateRetryCountOption]
@@ -514,10 +522,7 @@ func channelMonitorSettingsFromOptions(options map[string]string) channelMonitor
 	if err != nil || retryDelaySeconds < 0 || retryDelaySeconds > maxChannelMonitorAutoUpdateRetryDelaySeconds {
 		retryDelaySeconds = defaultChannelMonitorAutoUpdateRetryDelaySeconds
 	}
-	channelConcurrencyWaitSeconds, err := strconv.Atoi(rawChannelConcurrencyWaitSeconds)
-	if err != nil || channelConcurrencyWaitSeconds < minChannelMonitorChannelConcurrencyWaitSeconds || channelConcurrencyWaitSeconds > maxChannelMonitorChannelConcurrencyWaitSeconds {
-		channelConcurrencyWaitSeconds = defaultChannelMonitorChannelConcurrencyWaitSeconds
-	}
+	channelConcurrencyWaitSeconds := parseChannelConcurrencyWaitSeconds(rawChannelConcurrencyWaitSeconds)
 	upstreamRequestTimeoutSeconds, err := strconv.Atoi(rawUpstreamRequestTimeout)
 	if err != nil || upstreamRequestTimeoutSeconds < minChannelMonitorUpstreamRequestTimeoutSeconds ||
 		upstreamRequestTimeoutSeconds > maxChannelMonitorUpstreamRequestTimeoutSeconds {

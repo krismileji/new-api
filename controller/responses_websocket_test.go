@@ -417,6 +417,8 @@ func newResponsesWSBillingTest(t *testing.T, expression string, handle func(*web
 	})
 	gateway := httptest.NewServer(engine)
 	fixture.gatewayURL = gateway.URL
+	// Drain the final request's cost batch before closing the fixture DB.
+	t.Cleanup(func() { require.NoError(t, service.FlushChannelDailyCostEvents()) })
 	t.Cleanup(gateway.Close)
 	client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(gateway.URL, "http")+"/v1/responses", http.Header{"Authorization": []string{"Bearer sk-" + token.Key}})
 	require.NoError(t, err)

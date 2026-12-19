@@ -33,14 +33,14 @@ func (w *capturedResponseWriter) Write(p []byte) (int, error) {
 
 func (w *capturedResponseWriter) WriteString(s string) (int, error) {
 	n, err := w.ResponseWriter.WriteString(s)
-	w.capture([]byte(s[:n]))
+	w.capture(common.StringToByteSlice(s[:n]))
 	return n, err
 }
 
 func (w *capturedResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (w *capturedResponseWriter) capture(p []byte) {
-	if len(p) == 0 {
+	if len(p) == 0 || w.budget != nil && w.budget.dropped {
 		return
 	}
 	if w.size == 0 {
@@ -56,7 +56,7 @@ func (w *capturedResponseWriter) capture(p []byte) {
 	case !strings.HasPrefix(w.mediaType, "text/"):
 		return
 	}
-	if w.budget != nil && !w.budget.reserve(min(len(p), limit-w.body.Len())) {
+	if !w.reserve(min(len(p), limit-w.body.Len())) {
 		return
 	}
 	w.body.append(p, limit)

@@ -118,8 +118,20 @@ func TestChannelProbePolicyDatabase(t *testing.T) {
 				require.NoError(t, db.First(&preserved, 17).Error)
 				assert.EqualValues(t, 25, preserved.UsedQuota, scenario)
 				assert.Equal(t, "test", preserved.Key, scenario)
-				policy, err := GetChannelProbePolicy(t.Context(), 17)
+				// A different relay node must see the latest committed policy on
+				// its next check, even when the previous check saw no policy.
+				reader, err := gorm.Open(dialector, &gorm.Config{})
 				require.NoError(t, err)
+				readerDB, err := reader.DB()
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, readerDB.Close()) })
+				reads := 0
+				require.NoError(t, reader.Callback().Query().After("gorm:query").Register("test:probe_policy_reads", func(*gorm.DB) {
+					reads++
+				}))
+				policy, err := GetChannelProbePolicyWithDB(t.Context(), reader, 17)
+				require.NoError(t, err)
+				assert.Equal(t, 1, reads)
 				assert.Equal(t, ChannelProbePolicy{}, policy)
 				_, err = GetChannelProbePolicy(t.Context(), 999)
 				require.ErrorIs(t, err, gorm.ErrRecordNotFound)
@@ -133,6 +145,10 @@ func TestChannelProbePolicyDatabase(t *testing.T) {
 				assert.EqualValues(t, 1, saved.ProbePolicyRevision)
 				assert.Positive(t, saved.ProbePolicyUpdatedAt)
 				assert.Equal(t, policy.SmallInputResponseText, saved.SmallInputResponseText)
+				updated, err := GetChannelProbePolicyWithDB(t.Context(), reader, 17)
+				require.NoError(t, err)
+				assert.Equal(t, 2, reads)
+				assert.Equal(t, saved, updated)
 				clone := &Channel{Name: "policy clone", Key: "cloned", Group: "default", Models: "gpt-4o", Status: common.ChannelStatusEnabled}
 				require.NoError(t, InsertChannelWithProbePolicyFrom(clone, 17))
 				clonedPolicy, cloneErr := GetChannelProbePolicy(t.Context(), clone.Id)

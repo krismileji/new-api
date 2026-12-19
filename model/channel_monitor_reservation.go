@@ -33,14 +33,27 @@ func ReserveChannelMonitorIncome(ctx context.Context, record *ChannelMonitorInco
 	record.ModelKey = ChannelMonitorDailyCostModelKey(record.ModelName)
 	record.CreatedAt = time.Now().Unix()
 	record.UpdatedAt, record.DayStart = record.CreatedAt, ChannelDailyCostDayStart(record.CreatedAt)
-	// Batch mode is fixed at startup. Without it there are no local quota
-	// batches, and unrelated accounts must rely on DB row locks rather than
-	// serialize behind process-wide batch locks.
+	var tokenKey string
+	var attempted bool
+	// Release the batch locks before waiting on Redis, even on a lost COMMIT
+	// reply. Cache repair intents commit with the corresponding debits.
+	defer func() {
+		if attempted {
+			invalidateChannelMonitorFundingCache(record.UserID, record.BillingSource, tokenKey, int(record.Quota))
+		}
+	}()
 	if common.BatchUpdateEnabled {
-		userQuotaBatchMutationLock.Lock()
-		defer userQuotaBatchMutationLock.Unlock()
-		tokenQuotaBatchMutationLock.Lock()
-		defer tokenQuotaBatchMutationLock.Unlock()
+		// Only wallet debits on row-locking databases can share the batch
+		// locks. Keep subscription selection and SQLite writers serialized
+		// as before. Batch writers and refund transfers wait until commit.
+		userLock, tokenLock := userQuotaBatchMutationLock.RLocker(), tokenQuotaBatchMutationLock.RLocker()
+		if record.BillingSource == taskBillingSubscriptionSource || common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+			userLock, tokenLock = &userQuotaBatchMutationLock, &tokenQuotaBatchMutationLock
+		}
+		userLock.Lock()
+		defer userLock.Unlock()
+		tokenLock.Lock()
+		defer tokenLock.Unlock()
 		// A legacy batch must be flushed before consuming its DB balance.
 		if batchUpdateStores[BatchUpdateTypeUserQuota][record.UserID] != 0 ||
 			batchUpdateStores[BatchUpdateTypeTokenQuota][record.FundingTokenID] != 0 {
@@ -48,8 +61,11 @@ func ReserveChannelMonitorIncome(ctx context.Context, record *ChannelMonitorInco
 		}
 	}
 	var subscription *SubscriptionPreConsumeResult
-	var tokenKey string
-	now := GetDBTimestamp()
+	var now int64
+	if record.BillingSource == taskBillingSubscriptionSource {
+		now = GetDBTimestamp()
+	}
+	attempted = true
 	err = DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// Plain INSERT rejects a duplicate request before any debit. A caller
 		// must not execute the upstream request again using an old reservation.
@@ -83,7 +99,7 @@ func ReserveChannelMonitorIncome(ctx context.Context, record *ChannelMonitorInco
 			if int64(user.Quota) < record.Quota {
 				return ErrChannelMonitorWalletInsufficient
 			}
-			if err := applyTaskFundingDelta(tx, &Task{UserId: record.UserID}, int(record.Quota)); err != nil {
+			if err := applyLockedWalletDelta(tx, &user, int(record.Quota)); err != nil {
 				return err
 			}
 		}
@@ -96,12 +112,11 @@ func ReserveChannelMonitorIncome(ctx context.Context, record *ChannelMonitorInco
 				return ErrChannelMonitorTokenInsufficient
 			}
 			var err error
-			tokenKey, err = applyTaskTokenDelta(tx, record.FundingTokenID, int(record.Quota))
+			tokenKey, err = applyLockedTokenDelta(tx, &token, int(record.Quota))
 			return err
 		}
 		return nil
 	})
-	invalidateChannelMonitorFundingCache(record.UserID, record.BillingSource, tokenKey, int(record.Quota))
 	if err != nil {
 		// Even a lost COMMIT reply returns an error and stops upstream work.
 		// If committed, the reserved row remains available for manual review.

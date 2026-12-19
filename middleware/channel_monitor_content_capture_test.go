@@ -518,6 +518,45 @@ func TestContentCaptureResourceLimitsPreserveClientResponse(t *testing.T) {
 		assert.Equal(t, "complete response", recorder.Body.String())
 		assert.Equal(t, before+1, service.ContentCaptureSkippedCount())
 	})
+	t.Run("over budget releases capacity before the stream ends", func(t *testing.T) {
+		useContentCaptureRedis(t)
+		_, err := service.EnableContentCapture(t.Context(), 10, 1, false)
+		require.NoError(t, err)
+		// Leave room for the request and an initial event only.
+		const occupied = (16 << 20) - (64 << 10)
+		contentCaptureReserved.Add(occupied)
+		defer contentCaptureReserved.Add(-occupied)
+		before := service.ContentCaptureSkippedCount()
+		event := "data: first\n\n"
+		large := ":" + strings.Repeat("x", 64<<10) + "\n\n"
+		tail := "data: [DONE]\n\n"
+		engine := gin.New()
+		engine.Use(BodyStorageCleanup(), ChannelMonitorContentCapture())
+		engine.POST("/v1/responses", RouteTag("relay"), func(c *gin.Context) {
+			_, err := common.GetBodyStorage(c)
+			require.NoError(t, err)
+			c.Header("Content-Type", "text/event-stream")
+			_, err = c.Writer.WriteString(event)
+			require.NoError(t, err)
+			require.Len(t, contentCaptureSlots, 1)
+			_, err = c.Writer.Write([]byte(large))
+			require.NoError(t, err)
+			assert.Empty(t, contentCaptureSlots)
+			assert.EqualValues(t, occupied, contentCaptureReserved.Load())
+			_, err = c.Writer.WriteString(tail)
+			require.NoError(t, err)
+		})
+		recorder := httptest.NewRecorder()
+		request := httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{"input":"hi"}`))
+		request.Header.Set("Content-Type", "application/json")
+		engine.ServeHTTP(recorder, request)
+		assert.Equal(t, event+large+tail, recorder.Body.String())
+		assert.Equal(t, before+1, service.ContentCaptureSkippedCount())
+		assert.EqualValues(t, occupied, contentCaptureReserved.Load())
+		items, err := service.ListContentCaptureSummaries(t.Context())
+		require.NoError(t, err)
+		assert.Empty(t, items)
+	})
 }
 
 func TestContentCaptureStreamBudgetStopsReasoningOnlyStream(t *testing.T) {

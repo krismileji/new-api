@@ -46,7 +46,11 @@ func prepareChannelMonitorIncomeResult(c *gin.Context, info *relaycommon.RelayIn
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
 	defer cancel()
-	if err := model.PrepareChannelMonitorIncome(ctx, record); err != nil {
+	var reservationKey string
+	if session, ok := info.Billing.(*BillingSession); ok && kind == "request" {
+		reservationKey = session.reservationKey
+	}
+	if err := model.PrepareChannelMonitorIncomeWithReservation(ctx, record, reservationKey); err != nil {
 		model.MarkChannelMonitorIncomeGapForCost(ctx, info.ChannelId, time.Now().Unix(), record.CostEventID)
 		logger.LogWarn(c, "记录收入结算失败，利润统计存在缺口: "+err.Error())
 		return nil, err

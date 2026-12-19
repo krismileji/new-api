@@ -59,6 +59,28 @@ func TestUpstreamAccountDatabaseMatrix(t *testing.T) {
 			members, err := model.SaveChannelMonitorUpstreamAccount(t.Context(), &account, nil, []int{101, 102}, map[int]int64{101: 1, 102: 1})
 			require.NoError(t, err)
 			require.Len(t, members, 2)
+			t.Run("validate the current account lease", func(t *testing.T) {
+				cfg := service.ChannelMonitorUpstreamConfig{AccountID: account.ID, AccountRevision: account.Revision}
+				owner, release, err := service.LockUpstreamAccountRequest(t.Context(), cfg)
+				require.NoError(t, err)
+				defer release()
+				cfg.AccountLeaseID = owner
+				current, done, err := service.LockUpstreamAccountRequest(t.Context(), cfg)
+				require.NoError(t, err)
+				assert.Equal(t, owner, current)
+				done()
+				cfg.AccountRevision++
+				_, _, err = service.LockUpstreamAccountRequest(t.Context(), cfg)
+				assert.ErrorIs(t, err, model.ErrUpstreamAccountChanged)
+				cfg.AccountRevision = account.Revision
+				cfg.AccountLeaseID = "other-owner"
+				_, _, err = service.LockUpstreamAccountRequest(t.Context(), cfg)
+				assert.ErrorIs(t, err, model.ErrUpstreamAccountChanged)
+				cfg.AccountLeaseID = owner
+				require.NoError(t, db.Model(&account).Update("lease_until", common.GetTimestamp()-1).Error)
+				_, _, err = service.LockUpstreamAccountRequest(t.Context(), cfg)
+				assert.ErrorIs(t, err, model.ErrUpstreamAccountChanged)
+			})
 			ctx := withUpstreamAccountBalanceRound(t.Context())
 			for _, m := range members {
 				outcome, err := fetchAndRecordChannelMonitorUpstreamRatio(ctx, m, nil, "", time.Second, channelMonitorRefreshOptions{IncludeSeparateBalance: true}, 0, "测试")

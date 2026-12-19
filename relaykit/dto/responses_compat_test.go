@@ -63,3 +63,32 @@ func TestNormalizeResponsesJSONPreservesUnrelatedLargeNumbers(t *testing.T) {
 	assert.Contains(t, string(normalized), `"temperature":9007199254740993`)
 	assert.Contains(t, string(normalized), `"id":"ctc_custom"`)
 }
+
+func TestNormalizeResponsesEscapedCustomToolFields(t *testing.T) {
+	input := []byte(`[{"t\u0079pe":"custom_tool_c\u0061ll","id":"f\u0063_id","call_id":"fc_call"}]`)
+	normalized, err := NormalizeResponsesInput(input)
+	require.NoError(t, err)
+	assert.JSONEq(t, `[{"type":"custom_tool_call","id":"ctc_id","call_id":"fc_call"}]`, string(normalized))
+
+	event := []byte(`{"type":"response.custom_tool_\u0063all_input.delta","item_id":"\u0066c_call","delta":"x"}`)
+	normalized, err = NormalizeResponsesJSON(event)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"type":"response.custom_tool_call_input.delta","item_id":"ctc_call","delta":"x"}`, string(normalized))
+}
+
+func TestNormalizeResponsesUnrelatedAndMalformed(t *testing.T) {
+	input := []byte(`[ { "type":"message", "content":"hello" } ]`)
+	normalized, err := NormalizeResponsesInput(input)
+	require.NoError(t, err)
+	assert.Equal(t, input, normalized)
+
+	event := []byte(`{ "type":"response.output_text.delta", "delta":"fc_word", "count":9007199254740993 }`)
+	normalized, err = NormalizeResponsesJSON(event)
+	require.NoError(t, err)
+	assert.Equal(t, event, normalized)
+
+	_, err = NormalizeResponsesInput([]byte(`[{"type":"message"`))
+	require.Error(t, err)
+	_, err = NormalizeResponsesJSON([]byte(`{"type":`))
+	require.Error(t, err)
+}

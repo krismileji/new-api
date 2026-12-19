@@ -86,7 +86,11 @@ func ensureChannelLimitRegistry(ctx context.Context) error {
 			return nil
 		}
 	}
-	groups, revision, err := model.ReadChannelLimitGroups(model.DB)
+	db := model.DB
+	if db != nil {
+		db = db.WithContext(ctx)
+	}
+	groups, revision, err := model.ReadChannelLimitGroups(db)
 	if err != nil {
 		return err
 	}

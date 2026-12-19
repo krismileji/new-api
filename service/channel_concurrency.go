@@ -277,8 +277,12 @@ func AcquireChannelConcurrency(ctx context.Context, channelID int) (*ChannelConc
 	if channelID <= 0 {
 		return &ChannelConcurrencyLease{}, true, ChannelConcurrencyStatus{}, nil
 	}
-	if err := ensureChannelLimitRegistry(ctx); err != nil {
-		return nil, false, ChannelConcurrencyStatus{}, err
+	// Redis checks the registry atomically with admission. Local counters
+	// and the unavailable-client path still need the explicit check.
+	if !common.RedisEnabled || common.RDB == nil {
+		if err := ensureChannelLimitRegistry(ctx); err != nil {
+			return nil, false, ChannelConcurrencyStatus{}, err
+		}
 	}
 	refreshed, err := loadChannelConcurrencyLimits(ctx, false)
 	if err != nil {

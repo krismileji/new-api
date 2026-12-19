@@ -1,4 +1,4 @@
-local registry = 'channelLimitGroups:v1:registry'
+local registry = KEYS[1]
 local operation = ARGV[1]
 local clock = redis.call('TIME')
 local now = tonumber(clock[1])*1000 + math.floor(tonumber(clock[2])/1000)
@@ -6,6 +6,11 @@ local activePrefix = 'channelConcurrency:v1:active:'
 local rpmPrefix = 'channelConcurrency:v1:rpm:'
 local limits = 'channelConcurrency:v1:limits'
 local rpmLimits = 'channelConcurrency:v1:rpm_limits'
+if operation == 'acquire' then
+  if redis.call('HGET', registry, 'ready') ~= '1' or redis.call('HGET', limits, '__loaded') ~= '1' then
+    return cjson.encode({reason='uninitialized'})
+  end
+end
 local ttl = 120000
 local groupID = tonumber(ARGV[2]) or 0
 local channelID = tonumber(ARGV[3]) or 0
@@ -85,6 +90,10 @@ for _, id in ipairs(redis.call('ZRANGE', queueKey, 0, -1)) do
     redis.call('HDEL', waiterKey, id)
   end
 end
+local function dequeue()
+  redis.call('ZREM', queueKey, attempt)
+  redis.call('HDEL', waiterKey, attempt)
+end
 local function reply(ok, reason)
   local tiers, members = nil, nil
   if group then
@@ -114,10 +123,12 @@ local function reply(ok, reason)
 end
 if operation == 'snapshot' then return reply(false, state) end
 if operation ~= 'acquire' then return redis.error_reply('无效的共享限流操作') end
-if redis.call('HGET', limits, '__loaded') ~= '1' then return reply(false, 'uninitialized') end
 if groupID > 0 and not group then return reply(false, 'unavailable') end
 if state ~= '' then return reply(false, state) end
-if redis.call('ZSCORE', activePrefix..channelID, attempt) then return reply(true, '') end
+if redis.call('ZSCORE', activePrefix..channelID, attempt) then
+  dequeue()
+  return reply(true, '')
+end
 if redis.call('ZSCORE', rpmPrefix..channelID, attempt) then return reply(false, 'attempt_finished') end
 local reason = eligible(channelID, priority)
 if group then
@@ -157,8 +168,7 @@ if group then
   if winner and winner ~= attempt and winnerPriority >= priority and reason == '' then reason = 'priority_wait' end
 end
 if reason ~= '' then return reply(false, reason) end
-redis.call('ZREM', queueKey, attempt)
-redis.call('HDEL', waiterKey, attempt)
+dequeue()
 redis.call('ZADD', activePrefix..channelID, now, attempt)
 redis.call('PEXPIRE', activePrefix..channelID, ttl*2)
 redis.call('ZADD', rpmPrefix..channelID, now, attempt)

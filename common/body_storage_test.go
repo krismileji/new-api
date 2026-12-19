@@ -52,6 +52,11 @@ func TestReplayableBodiesOverOneStorageKeepOwnCursors(t *testing.T) {
 			// GetBody replays and later attempts.
 			require.NoError(t, first.Body.Close())
 			require.NoError(t, second.Body.Close())
+			// A pass-through attempt never owns the inbound replay source.
+			ReleaseUploadedBody(secondBody, io.NopCloser(secondBody))
+			if disk {
+				ReleaseUploadedBody(secondBody, storage)
+			}
 			_, err = first.Body.Read(make([]byte, 1))
 			assert.ErrorIs(t, err, http.ErrBodyReadAfterClose)
 			replay, err := secondBody.NewReader()
@@ -64,6 +69,53 @@ func TestReplayableBodiesOverOneStorageKeepOwnCursors(t *testing.T) {
 			require.NoError(t, storage.Close())
 			_, err = io.ReadAll(NewReplayableBodyReader(storage))
 			assert.ErrorIs(t, err, ErrStorageClosed)
+		})
+	}
+}
+
+func TestReleaseUploadedBodyPreservesInFlightReads(t *testing.T) {
+	payload := []byte(`{"input":"preserve upload"}`)
+	for _, tc := range []struct {
+		name   string
+		sent   int
+		cancel bool
+	}{
+		{name: "complete", sent: len(payload)},
+		{name: "early headers"},
+		{name: "partial upload", sent: 5},
+		{name: "cancel during upload", sent: 7, cancel: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			storage := newMemoryStorage(payload)
+			t.Cleanup(func() { require.NoError(t, storage.Close()) })
+			body := NewReplayableBodyReader(storage)
+			req, err := http.NewRequest(http.MethodPost, "https://example.com", body)
+			require.NoError(t, err)
+			req.GetBody = body.NewReader
+			first := make([]byte, tc.sent)
+			_, err = io.ReadFull(req.Body, first)
+			require.NoError(t, err)
+			if tc.sent == len(payload) {
+				require.NoError(t, req.Body.Close())
+			}
+			// A transport retry can own an independent reader before Do returns.
+			replay, err := req.GetBody()
+			require.NoError(t, err)
+			ReleaseUploadedBody(body, storage)
+			if !tc.cancel && tc.sent < len(payload) {
+				rest, err := io.ReadAll(req.Body)
+				require.NoError(t, err)
+				assert.Equal(t, payload, append(first, rest...))
+			}
+			if tc.sent != len(payload) {
+				require.NoError(t, req.Body.Close())
+			}
+			_, err = req.GetBody()
+			assert.ErrorIs(t, err, ErrStorageClosed)
+			got, err := io.ReadAll(replay)
+			require.NoError(t, err)
+			require.NoError(t, replay.Close())
+			assert.Equal(t, payload, got)
 		})
 	}
 }

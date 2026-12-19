@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -63,6 +64,7 @@ func TestChannelBalanceInactiveAdmissionSkipsOnlyUnusedTracking(t *testing.T) {
 				require.NoError(t, f.client.HSet(t.Context(), key, "value", "invalid").Err())
 			}
 			require.NoError(t, f.client.HSet(t.Context(), channelConcurrencyRedisConfigKey, channelConcurrencyRedisLoadedField, "1").Err())
+			require.NoError(t, f.client.HSet(t.Context(), channelLimitRegistryKey, "ready", "1").Err())
 			lease, acquired, _, err := acquireChannelLimitRedis(t.Context(), f.client, f.config.ChannelID)
 			require.NoError(t, err)
 			require.True(t, acquired)
@@ -116,6 +118,7 @@ func TestChannelBalanceInactiveAdmissionSkipsOnlyUnusedTracking(t *testing.T) {
 func TestChannelBalanceAdmissionObservesRemoteEnablementAndRebinding(t *testing.T) {
 	f := newChannelBalanceFixture(t)
 	require.NoError(t, f.client.HSet(t.Context(), channelConcurrencyRedisConfigKey, channelConcurrencyRedisLoadedField, "1").Err())
+	require.NoError(t, f.client.HSet(t.Context(), channelLimitRegistryKey, "ready", "1").Err())
 	first, acquired, _, err := acquireChannelLimitRedis(t.Context(), f.client, f.config.ChannelID)
 	require.NoError(t, err)
 	require.True(t, acquired)
@@ -300,6 +303,54 @@ func TestChannelBalanceExpressionBudgetUsesBeforeGroupPrices(t *testing.T) {
 	amount, err := channelBalanceCostMicro(cost, snapshot.ConversionFactor)
 	require.NoError(t, err)
 	assert.Equal(t, int64(1600), amount)
+}
+
+func TestChannelBalanceBudgetProtocolLimits(t *testing.T) {
+	low, high, zero := uint(7), uint(10), uint(0)
+	snapshot := channelDailyCostSnapshot{Configured: true, CostRatioCNY: 1, ConversionFactor: 1, QuotaPerUnit: 1_000_000}
+	for _, tc := range []struct {
+		name    string
+		request dto.Request
+		want    int64
+	}{
+		{"chat legacy higher", &dto.GeneralOpenAIRequest{MaxTokens: &high, MaxCompletionTokens: &low}, 10},
+		{"chat completion higher", &dto.GeneralOpenAIRequest{MaxTokens: &low, MaxCompletionTokens: &high}, 10},
+		{"responses", &dto.OpenAIResponsesRequest{MaxOutputTokens: &low}, 7},
+		{"responses explicit zero", &dto.OpenAIResponsesRequest{MaxOutputTokens: &zero}, 8192},
+		{"unsigned overflow remains unknown", &dto.OpenAIResponsesRequest{MaxOutputTokens: common.GetPointer(^uint(0))}, -1},
+		{"compact", &dto.OpenAIResponsesCompactionRequest{}, 8192},
+		{"claude", &dto.ClaudeRequest{MaxTokens: &low, MaxTokensToSample: &high}, 7},
+		{"gemini", &dto.GeminiChatRequest{GenerationConfig: dto.GeminiChatGenerationConfig{MaxOutputTokens: &high}}, 10},
+		{"image metadata fallback", &dto.ImageRequest{}, 1584},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := &relaycommon.RelayInfo{
+				ChannelMeta: &relaycommon.ChannelMeta{}, Request: tc.request,
+				TieredBillingSnapshot: &billingexpr.BillingSnapshot{ExprString: "c", QuotaPerUnit: snapshot.QuotaPerUnit},
+			}
+			budget, _, _ := channelBalanceRequestBudget(newChannelDailyCostTestContext(), info, snapshot)
+			assert.Equal(t, tc.want, budget)
+		})
+	}
+}
+
+func BenchmarkChannelBalanceBudgetLongResponses(b *testing.B) {
+	ctx := newChannelDailyCostTestContext()
+	snapshot := channelDailyCostSnapshot{Configured: true, CostRatioCNY: 1, ConversionFactor: 1, QuotaPerUnit: 1_000_000}
+	item := `{"role":"user","content":[{"type":"input_text","text":"` + strings.Repeat("text ", 1024) + `"}]}`
+	input := []byte("[" + strings.Repeat(item+",", 63) + item + "]")
+	info := &relaycommon.RelayInfo{
+		ChannelMeta:           &relaycommon.ChannelMeta{},
+		Request:               &dto.OpenAIResponsesRequest{Input: input, MaxOutputTokens: common.GetPointer(uint(128))},
+		TieredBillingSnapshot: &billingexpr.BillingSnapshot{ExprString: "c", QuotaPerUnit: snapshot.QuotaPerUnit},
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		budget, _, _ := channelBalanceRequestBudget(ctx, info, snapshot)
+		if budget != 128 {
+			b.Fatalf("expected output budget 128, got %d", budget)
+		}
+	}
 }
 
 func TestChannelBalanceExpressionBudgetIndependentOfUserReservation(t *testing.T) {

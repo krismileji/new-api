@@ -11,10 +11,15 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/go-redis/redis/v8"
+	"golang.org/x/sync/singleflight"
 )
 
 //go:embed channel_limit_runtime.lua
-var channelLimitRuntimeScript string
+var channelLimitRuntimeSource string
+
+var channelLimitRuntimeScript = redis.NewScript(channelLimitRuntimeSource)
+
+var channelLimitRecovery singleflight.Group
 
 type sharedChannelLimitLeaseKey struct{}
 
@@ -42,17 +47,47 @@ type channelLimitReply struct {
 	BalanceTrackingDisabled bool   `json:"balance_tracking_disabled"`
 }
 
+func recoverChannelLimitConfig(ctx context.Context, client *redis.Client) error {
+	// Share only the cold rebuild, never admission. Each caller can cancel
+	// independently and must run the atomic script again to claim capacity.
+	key := fmt.Sprintf("%p:%p", model.DB, client)
+	recovery := channelLimitRecovery.DoChan(key, func() (any, error) {
+		reloadCtx, cancel := context.WithTimeout(context.Background(), channelConcurrencyRedisOpTimeout)
+		defer cancel()
+		if err := ensureChannelLimitRegistry(reloadCtx); err != nil {
+			return nil, err
+		}
+		// Another node may have already published current limits.
+		loaded, err := client.HGet(reloadCtx, channelConcurrencyRedisConfigKey, channelConcurrencyRedisLoadedField).Result()
+		if err != nil && err != redis.Nil {
+			return nil, err
+		}
+		if loaded == "1" {
+			return nil, nil
+		}
+		if _, err := loadChannelConcurrencyLimits(reloadCtx, true); err != nil {
+			return nil, err
+		}
+		return nil, ensureChannelConcurrencyRedisConfig(reloadCtx, client, getChannelConcurrencyConfigsSnapshot())
+	})
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case result := <-recovery:
+		return result.Err
+	}
+}
+
 func acquireChannelLimitRedis(ctx context.Context, client *redis.Client, channelID int) (*ChannelConcurrencyLease, bool, ChannelConcurrencyStatus, error) {
 	if client == nil {
 		return nil, false, ChannelConcurrencyStatus{}, errors.New("Redis 客户端未初始化")
 	}
 	admission, _ := ctx.Value(channelAdmissionContextKey{}).(*ChannelAdmission)
-	member, waiting := common.GetUUID(), int64(0)
-	if admission != nil {
+	var member string
+	if admission == nil {
+		member = common.GetUUID()
+	} else {
 		member = admission.ID
-		if admission.Waiting {
-			waiting = max(0, time.Until(admission.Deadline).Milliseconds())
-		}
 		if admission.channelID != 0 && admission.channelID != channelID {
 			admission.Close()
 		}
@@ -60,24 +95,48 @@ func acquireChannelLimitRedis(ctx context.Context, client *redis.Client, channel
 	}
 	var reply channelLimitReply
 	var balanceCheckedAt time.Time
-	for retry := 0; retry < 2; retry++ {
+	for retry := range 2 {
+		// Configuration recovery (or leaving the previous queue) can
+		// outlive the wait window. Never retry as a fresh admission.
+		if err := ctx.Err(); err != nil {
+			admission.Close()
+			return nil, false, ChannelConcurrencyStatus{}, err
+		}
+		var waiting int64
+		if admission != nil && admission.Waiting {
+			remaining := time.Until(admission.Deadline)
+			if remaining <= 0 {
+				status := ChannelConcurrencyStatus{Shared: &ChannelLimitStatus{GroupID: admission.groupID, Reason: "wait_timeout"}}
+				admission.Close()
+				return nil, false, status, nil
+			}
+			waiting = max(1, remaining.Milliseconds())
+		}
 		balanceCheckedAt = time.Now()
-		raw, err := client.Eval(ctx, channelLimitRuntimeScript, []string{channelLimitRegistryKey}, "acquire", 0, channelID, member, waiting, ChannelProbeTrigger(ctx) != "").Text()
+		raw, err := channelLimitRuntimeScript.Run(ctx, client, []string{channelLimitRegistryKey}, "acquire", 0, channelID, member, waiting, ChannelProbeTrigger(ctx) != "").Text()
 		if err != nil {
 			return nil, false, ChannelConcurrencyStatus{}, err
 		}
 		if err := common.UnmarshalJsonStr(raw, &reply); err != nil {
 			return nil, false, ChannelConcurrencyStatus{}, err
 		}
-		if reply.Reason != "uninitialized" {
+		if reply.Reason != "uninitialized" || retry > 0 {
 			break
 		}
-		if _, err := loadChannelConcurrencyLimits(ctx, true); err != nil {
+		recoveryCtx := ctx
+		if admission != nil && admission.Waiting {
+			var cancel context.CancelFunc
+			recoveryCtx, cancel = context.WithDeadline(ctx, admission.Deadline)
+			defer cancel()
+		}
+		if err := recoverChannelLimitConfig(recoveryCtx, client); err != nil {
+			if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil && recoveryCtx.Err() != nil {
+				continue // Return the regular wait_timeout result above.
+			}
+			admission.Close()
 			return nil, false, ChannelConcurrencyStatus{}, err
 		}
-		if err := ensureChannelConcurrencyRedisConfig(ctx, client, getChannelConcurrencyConfigsSnapshot()); err != nil {
-			return nil, false, ChannelConcurrencyStatus{}, err
-		}
+		reply = channelLimitReply{}
 	}
 	if reply.Reason == "uninitialized" || reply.Reason == "unavailable" || reply.Reason == "attempt_finished" {
 		return nil, false, ChannelConcurrencyStatus{}, fmt.Errorf("共享限流运行状态不可用（%s）", reply.Reason)
@@ -92,6 +151,10 @@ func acquireChannelLimitRedis(ctx context.Context, client *redis.Client, channel
 	}
 	if !reply.Acquired {
 		return nil, false, status, nil
+	}
+	if admission != nil {
+		// Success confirms that the script removed this queue entry.
+		admission.groupID = 0
 	}
 	activeKey := channelConcurrencyRedisActivePrefix + strconv.Itoa(channelID)
 	var extraKeys []string

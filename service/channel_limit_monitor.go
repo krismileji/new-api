@@ -44,7 +44,7 @@ func ListChannelLimitGroupViews(ctx context.Context) ([]ChannelLimitGroupView, e
 		}
 		view.ChannelUsage = usage
 		if common.RedisEnabled {
-			raw, err := common.RDB.Eval(ctx, channelLimitRuntimeScript, []string{channelLimitRegistryKey}, "snapshot", group.ID, 0, "", 0, 0).Text()
+			raw, err := channelLimitRuntimeScript.Run(ctx, common.RDB, []string{channelLimitRegistryKey}, "snapshot", group.ID, 0, "", 0, 0).Text()
 			var reply channelLimitReply
 			if err == nil {
 				err = common.UnmarshalJsonStr(raw, &reply)

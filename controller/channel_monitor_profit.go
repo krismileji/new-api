@@ -118,6 +118,34 @@ func channelMonitorProfitSummary(row channelMonitorProfitRow, complete bool) map
 	}
 }
 
+// Every grouped row contributes disjoint income and cost facts. Use only
+// complete, unfiltered result sets and retain SQL's overflow protection.
+func (total *channelMonitorProfitRow) add(row channelMonitorProfitRow) error {
+	for _, field := range []struct {
+		target *int64
+		value  int64
+	}{
+		{&total.IncomeNanoCNY, row.IncomeNanoCNY},
+		{&total.ExcludedIncomeNanoCNY, row.ExcludedIncomeNanoCNY},
+		{&total.WalletIncomeNanoCNY, row.WalletIncomeNanoCNY},
+		{&total.SubscriptionIncomeNanoCNY, row.SubscriptionIncomeNanoCNY},
+		{&total.PendingIncomeCount, row.PendingIncomeCount},
+		{&total.PendingCostCount, row.PendingCostCount},
+		{&total.Cost, row.Cost},
+		{&total.SelfUseCostNanoCNY, row.SelfUseCostNanoCNY},
+		{&total.ProbeCost, row.ProbeCost},
+		{&total.GroupProbeCost, row.GroupProbeCost},
+		{&total.ModelDetectionCostNanoCNY, row.ModelDetectionCostNanoCNY},
+		{&total.SettledCount, row.SettledCount},
+		{&total.UnresolvedCount, row.UnresolvedCount},
+	} {
+		if err := channelMonitorAddNonNegativeInt64(field.target, field.value); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func queryChannelMonitorProfitAnalytics(ctx context.Context, query channelMonitorAnalyticsQuery) (channelMonitorAnalyticsResponse, error) {
 	queue := service.ReadChannelMonitorProfitCostQueue(ctx)
 	journal, journalErr := model.ReadChannelMonitorIncomeGapJournal()
@@ -159,15 +187,56 @@ func readChannelMonitorProfitAnalytics(ctx context.Context, db *gorm.DB, query c
 	for _, dimension := range []string{"day_start", "channel_id", "user_id", "api_key_id", "api_key_key", "api_key_name", "model_key", "model_name"} {
 		selects = append(selects, channelMonitorAnalyticsSelectDimension(dimension, columns))
 	}
-	var summaryRow channelMonitorProfitRow
-	if err := channelMonitorProfitFacts(ctx, db, query, settings).Select(channelMonitorProfitSums).Scan(&summaryRow).Error; err != nil {
-		return channelMonitorAnalyticsResponse{}, err
-	}
 	reasons, incompleteSQL, err := channelMonitorProfitCoverage(ctx, db, query, state, queue)
 	if err != nil {
 		return channelMonitorAnalyticsResponse{}, err
 	}
 	selects = append(selects, incompleteSQL+" AS coverage_incomplete")
+	grouped := channelMonitorProfitFacts(ctx, db, query, settings).Select(strings.Join(selects, ", ")).Group(strings.Join(columns, ", "))
+	if query.OnlyLoss {
+		grouped = grouped.Having("SUM(income_nano_cny) < SUM(cost_nano_cny) AND SUM(pending_income_count) = 0 AND SUM(pending_cost_count) = 0 AND SUM(unresolved_count) = 0")
+		if incompleteSQL != "0" {
+			grouped = grouped.Having(incompleteSQL + " = 0")
+		}
+	}
+	order := "SUM(income_nano_cny) - SUM(cost_nano_cny)"
+	switch query.Sort {
+	case "income":
+		order = "SUM(income_nano_cny)"
+	case "cost":
+		order = "SUM(cost_nano_cny)"
+	case "profit_rate":
+		order = "(SUM(income_nano_cny) - SUM(cost_nano_cny)) * 1.0 / NULLIF(SUM(income_nano_cny), 0)"
+	}
+	// A single extra row tells us when the dashboard's first page already
+	// contains every group. Keep the count query free of ordering and limits.
+	offset := (query.Page - 1) * query.PageSize
+	page := grouped.Session(&gorm.Session{})
+	if query.Sort == "profit_rate" {
+		page = page.Order("CASE WHEN SUM(income_nano_cny) = 0 THEN 1 ELSE 0 END ASC")
+	}
+	var rows []channelMonitorProfitRow
+	if err := page.Order(order + " " + query.Direction + ", " + strings.Join(columns, " ASC, ") + " ASC").Offset(offset).Limit(query.PageSize + 1).Scan(&rows).Error; err != nil {
+		return channelMonitorAnalyticsResponse{}, err
+	}
+	completePage := query.Page == 1 && len(rows) <= query.PageSize
+	total := int64(len(rows))
+	if !completePage {
+		if err := db.WithContext(ctx).Table("(?) AS profit_rows", grouped).Count(&total).Error; err != nil {
+			return channelMonitorAnalyticsResponse{}, err
+		}
+		rows = rows[:min(len(rows), query.PageSize)]
+	}
+	var summaryRow channelMonitorProfitRow
+	if completePage && !query.OnlyLoss {
+		for _, row := range rows {
+			if err := summaryRow.add(row); err != nil {
+				return channelMonitorAnalyticsResponse{}, err
+			}
+		}
+	} else if err := channelMonitorProfitFacts(ctx, db, query, settings).Select(channelMonitorProfitSums).Scan(&summaryRow).Error; err != nil {
+		return channelMonitorAnalyticsResponse{}, err
+	}
 	if summaryRow.PendingIncomeCount > 0 {
 		reasons = append(reasons, "income_settlement_pending")
 	}
@@ -179,33 +248,6 @@ func readChannelMonitorProfitAnalytics(ctx context.Context, db *gorm.DB, query c
 	}
 	coverage := service.DeriveChannelMonitorCoverage(true, query.From, query.To, max(query.From, state.StartedAt, state.RetainedFrom), query.To, reasons)
 	complete := coverage.Status == "complete"
-	grouped := channelMonitorProfitFacts(ctx, db, query, settings).Select(strings.Join(selects, ", ")).Group(strings.Join(columns, ", "))
-	if query.OnlyLoss {
-		grouped = grouped.Having("SUM(income_nano_cny) < SUM(cost_nano_cny) AND SUM(pending_income_count) = 0 AND SUM(pending_cost_count) = 0 AND SUM(unresolved_count) = 0")
-		if incompleteSQL != "0" {
-			grouped = grouped.Having(incompleteSQL + " = 0")
-		}
-	}
-	var total int64
-	if err := db.WithContext(ctx).Table("(?) AS profit_rows", grouped.Session(&gorm.Session{})).Count(&total).Error; err != nil {
-		return channelMonitorAnalyticsResponse{}, err
-	}
-	order := "SUM(income_nano_cny) - SUM(cost_nano_cny)"
-	switch query.Sort {
-	case "income":
-		order = "SUM(income_nano_cny)"
-	case "cost":
-		order = "SUM(cost_nano_cny)"
-	case "profit_rate":
-		order = "(SUM(income_nano_cny) - SUM(cost_nano_cny)) * 1.0 / NULLIF(SUM(income_nano_cny), 0)"
-	}
-	if query.Sort == "profit_rate" {
-		grouped = grouped.Order("CASE WHEN SUM(income_nano_cny) = 0 THEN 1 ELSE 0 END ASC")
-	}
-	var rows []channelMonitorProfitRow
-	if err := grouped.Order(order + " " + query.Direction + ", " + strings.Join(columns, " ASC, ") + " ASC").Offset((query.Page - 1) * query.PageSize).Limit(query.PageSize).Scan(&rows).Error; err != nil {
-		return channelMonitorAnalyticsResponse{}, err
-	}
 	summary := channelMonitorProfitSummary(summaryRow, complete)
 	summary["income_started_at"] = state.StartedAt
 	items := make([]map[string]any, 0, len(rows))

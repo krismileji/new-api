@@ -59,6 +59,9 @@ func TestPrepareResponsesRequestDeepSeekEffectiveReasoning(t *testing.T) {
 			common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeDeepSeek)
 			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, endpoint)
 			common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{PassThroughBodyEnabled: tc.passthrough})
+			if tc.passthrough || tc.globalPassthrough {
+				c.Set("model_mapping", `{"deepseek-flash":"mapped-model"}`)
+			}
 			if tc.override != "" {
 				ops := []any{map[string]any{"path": "reasoning.effort", "mode": "set", "value": tc.override}, map[string]any{"path": "vendor_extension", "mode": "set", "value": "preserved"}}
 				if tc.replaceInput {
@@ -77,7 +80,16 @@ func TestPrepareResponsesRequestDeepSeekEffectiveReasoning(t *testing.T) {
 			wire, err := io.ReadAll(body)
 			require.NoError(t, err)
 			if tc.passthrough || tc.globalPassthrough {
-				assert.JSONEq(t, raw, string(wire))
+				assert.Equal(t, "mapped-model", info.UpstreamModelName)
+				assert.Equal(t, "deepseek-flash", req.Model)
+				assert.Equal(t, raw, string(wire))
+				common.ReleaseUploadedBody(body, closer)
+				replay, err := body.NewReader()
+				require.NoError(t, err)
+				defer replay.Close()
+				wire, err = io.ReadAll(replay)
+				require.NoError(t, err)
+				assert.Equal(t, raw, string(wire))
 				return
 			}
 			wantEffort := tc.effort

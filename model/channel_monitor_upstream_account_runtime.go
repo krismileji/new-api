@@ -10,6 +10,14 @@ import (
 	"gorm.io/gorm/logger"
 )
 
+// GetUpstreamAccountLease reads only the fields needed to validate ownership.
+// The caller loads the current settings after acquiring the lease.
+func GetUpstreamAccountLease(ctx context.Context, id int) (ChannelMonitorUpstreamAccount, error) {
+	var account ChannelMonitorUpstreamAccount
+	err := DB.WithContext(ctx).Select("id", "revision", "lease_id", "lease_until").First(&account, id).Error
+	return account, err
+}
+
 // Account leases serialize polling and actions across processes, including
 // installations without Redis. Every result is fenced by revision and lease.
 func AcquireUpstreamAccountLease(ctx context.Context, id int, revision int64, token string, until int64) (bool, error) {

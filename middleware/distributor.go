@@ -103,6 +103,7 @@ func Distribute() func(c *gin.Context) {
 				}
 			}
 		}
+		selectionStarted := time.Now()
 		if pinned || shouldSelectChannel {
 			usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
 			var selectErr *service.ChannelSelectError
@@ -162,6 +163,7 @@ func Distribute() func(c *gin.Context) {
 				return
 			}
 		}
+		service.RelayStagesFor(c).Since("initial_selection", selectionStarted)
 		c.Next()
 		if channel != nil && c.Writer != nil && c.Writer.Status() < http.StatusBadRequest {
 			service.RecordChannelAffinity(c, channel.Id)

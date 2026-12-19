@@ -2,6 +2,25 @@
 
 中继请求在上游渠道失败时，根据请求类型、重试配置和候选渠道状态尝试后续渠道。失败渠道加入当前请求排除集合；渠道并发满载时同样排除并尝试其他候选，显式指定渠道满载则在等待窗口结束后返回 HTTP 429。
 
+## 中继分段耗时
+
+超级管理员请求 `GET /api/performance/stats?relay=1`，可查看 `data.relay_stages`。省略参数时响应结构不变。统计保存在单个网关进程的内存里，重启归零，不记录用户、密钥、模型或正文。使用日志和渠道健康评分的原有计时口径不变。
+
+`since` 是统计起始时间的 Unix 秒数。`groups` 按协议和输入大小分组。HTTP 包括 Chat、Completions、Responses、Claude Messages 和 Gemini 文本生成，按首次缓存的解压后请求体分组。Responses WebSocket 按每条生成消息的大小分组。大小区间为 `small`（小于 64 KiB）、`64k_1m`、`1m_4m` 和 `4m_plus`（至少 4 MiB），下界包含在内。
+
+| `durations` 中的指标 | 说明 |
+| --- | --- |
+| `entry_to_body`、`entry_to_dispatch`、`body_to_dispatch` | 中继入口到缓存输入、入口到首次发起上游请求、缓存输入到首次发起上游请求。WebSocket 从收到完整生成消息开始，前一次请求释放到本次消息到达的空闲时间单列为 `socket_idle` |
+| `initial_selection`、`validation`、`token_estimate`、`pricing`、`reserve` | 初选、请求校验、构造计数信息及估算、定价和预扣。WebSocket 选路使用 `selection` |
+| `admission`、`capacity_wait`、`attempt_to_dispatch`、`dispatch_accounting` | 每次准入耗时、单请求累计满载轮询等待、准入后本次尝试至出站、出站前成本记录与上下文检查。这些阶段存在包含关系，不能直接相加 |
+| `connection_new`、`connection_reused`、`upstream_upload` | HTTP 发起到新建或复用连接就绪、取得连接到传输层写完请求 |
+| `dispatch_to_first_byte`、`upload_to_first_byte`、`dispatch_to_first_event` | 发起到上游首字节、写完到首字节、发起到首次识别出流式输出。再次发起时使用 `retry_` 前缀。提前响应时只计 `first_byte_before_write_callback`，不填补缺失的上传后耗时 |
+| `entry_to_client_data`、`stream_tail` | 入口到首次成功写出数据、结束读取流到中继收尾。首帧统计跳过常见心跳、预告事件和单独的结束标记，可能包含工具调用或本地回复。客户端方向只检查每次写入的前 4096 字节，分片、超长帧及未识别协议可能影响结果，不能视为用户已看到首个文字 |
+
+每项含样本数 `samples`、总微秒 `sum_us` 和各区间独立计数 `buckets`。区间上界依次对应 `upper_us`，最后一桶超过 300 秒。`p50_upper_us`、`p95_upper_us`、`p99_upper_us` 为进程累计分位所在区间的微秒上界，超出范围返回 -1。计算某时段的分位时，使用相同进程、相同 `since` 下两次快照的桶计数差重新计算。
+
+`counts` 分列完成、失败、取消、保护规则自动禁用（`auto_disabled`）、响应不完整、缺少终态或事件、本地响应及再次发起次数。WebSocket 在写出终态后确认结果。`capacity_waited` 统计发生过满载等待的请求数，`capacity_reselection` 统计满载重选次数。`no_output_event` 和 `retry_no_output_event` 统计流式请求最终一次出站未识别出输出的情况，可与结果分类重叠。未进入中继处理的拒绝、未经过通用 HTTP 客户端的适配器以及未触发的传输事件可能缺少对应样本。一次请求可能多次准入或尝试，各阶段的样本量可以不同。
+
 ## 重试范围
 
 重试支持 Chat Completions、Responses 和任务中继。重试次数由上游 `RetryTimes` 控制。重试上下文保留原始请求和计费边界，最终成功或最终失败写入用户可见日志；中间重试错误不会作为普通用户的独立成功记录。

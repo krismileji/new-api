@@ -34,21 +34,32 @@ func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *d
 		)
 	}
 
-	request, err := common.DeepCopy(req)
-	if err != nil {
-		return nil, nil, nil, types.NewError(fmt.Errorf("failed to copy responses request: %w", err), types.ErrorCodeInvalidRequest, types.ErrOptionWithSkipRetry())
-	}
-	normalizedInput, normalizeErr := dto.NormalizeResponsesInput(request.Input)
-	if normalizeErr != nil {
-		logger.LogWarn(c, "responses compatibility normalization skipped: "+normalizeErr.Error())
+	passThrough := model_setting.GetGlobalSettings().PassThroughRequestEnabled || info.ChannelSetting.PassThroughBodyEnabled
+	var request *dto.OpenAIResponsesRequest
+	if passThrough && req != nil {
+		// Mapping still selects the upstream model. The wire payload comes
+		// directly from BodyStorage, so the history needs no copy or rewrite.
+		request = &dto.OpenAIResponsesRequest{Model: req.Model}
 	} else {
-		request.Input = normalizedInput
+		var err error
+		request, err = common.DeepCopy(req)
+		if err != nil {
+			return nil, nil, nil, types.NewError(fmt.Errorf("failed to copy responses request: %w", err), types.ErrorCodeInvalidRequest, types.ErrOptionWithSkipRetry())
+		}
+		normalizedInput, normalizeErr := dto.NormalizeResponsesInput(request.Input)
+		if normalizeErr != nil {
+			logger.LogWarn(c, "responses compatibility normalization skipped: "+normalizeErr.Error())
+		} else {
+			request.Input = normalizedInput
+		}
 	}
 	if err := helper.ModelMappedHelper(c, info, request); err != nil {
 		return nil, nil, nil, types.NewError(err, types.ErrorCodeChannelModelMappedError, types.ErrOptionWithSkipRetry())
 	}
-	if err := helper.ApplyReasoningModelSuffix(c, info, request); err != nil {
-		return nil, nil, nil, newConvertRequestFailedError(c, info, err)
+	if !passThrough {
+		if err := helper.ApplyReasoningModelSuffix(c, info, request); err != nil {
+			return nil, nil, nil, newConvertRequestFailedError(c, info, err)
+		}
 	}
 
 	adaptor := GetAdaptor(info.ApiType)
@@ -56,7 +67,7 @@ func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *d
 		return nil, nil, nil, types.NewError(fmt.Errorf("invalid api type: %d", info.ApiType), types.ErrorCodeInvalidApiType, types.ErrOptionWithSkipRetry())
 	}
 	adaptor.Init(info)
-	if model_setting.GetGlobalSettings().PassThroughRequestEnabled || info.ChannelSetting.PassThroughBodyEnabled {
+	if passThrough {
 		storage, err := common.GetBodyStorage(c)
 		if err != nil {
 			return nil, nil, nil, types.NewError(err, types.ErrorCodeReadRequestBodyFailed, types.ErrOptionWithSkipRetry())
