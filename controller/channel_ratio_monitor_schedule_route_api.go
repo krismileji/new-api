@@ -173,6 +173,10 @@ func getChannelMonitorSmartScheduleRoutes(
 			continue
 		}
 		route.LogicalChannelId = responseRoutes[index].LogicalChannelId
+		if routeSnapshotStatus.Available && !routeSnapshotStatus.ProtectionMode {
+			key := model.ChannelSmartScheduleRouteKey{ChannelId: route.ChannelId, Group: route.Group, Model: route.Model}
+			route.TrafficWindow = runtimeViews[key].TrafficWindow
+		}
 		selectedRoutes = append(selectedRoutes, route)
 		needsPerformance = needsPerformance || policy.needsPerformance()
 		needsStability = needsStability || policy.StabilityEnabled || policy.AdaptiveSamplingEnabled
@@ -230,6 +234,9 @@ func getChannelMonitorSmartScheduleRoutes(
 		key := channelSmartScheduleRouteKey{channelId: route.ChannelId, group: route.Group, model: route.Model}
 		view, available := metricViewsByRoute[key]
 		route.RecentTraffic = view.recentTraffic
+		if view.recentTraffic != nil {
+			route.CurrentTraffic = view.recentTraffic.current
+		}
 		policy, configured := policyByGroup[route.Group]
 		route.MetricsUnavailable = !available && configured && (len(policy.Models) == 0 || slices.Contains(policy.Models, route.Model))
 	}

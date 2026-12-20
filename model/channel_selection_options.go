@@ -17,6 +17,7 @@ type ChannelSelectionOptions struct {
 	FilterResult          *ChannelFilterResult
 	ObserveRouting        func(ChannelRoutingDecision)
 	RateLimitFallback     bool
+	CooldownChannelIDs    []int // pool-wide exclusions, unlike request-specific retries and saturation
 	// Internal second pass after exact and matching model pools have no
 	// non-degraded route. All other request constraints remain in force.
 	smartScheduleDegradedFallback bool

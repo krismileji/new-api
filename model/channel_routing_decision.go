@@ -16,6 +16,8 @@ type ChannelRoutingDecision struct {
 	LogicalRevision     int64  `json:"logical_revision,omitempty"`
 	SnapshotRevision    int64  `json:"snapshot_revision,omitempty"`
 	SnapshotGeneratedAt int64  `json:"snapshot_generated_at,omitempty"`
+	SelectedAtMs        int64  `json:"selected_at_ms,omitempty"`
+	Distribution        string `json:"distribution,omitempty"`
 	AttemptNumber       int    `json:"attempt_number,omitempty"`
 	Retry               bool   `json:"retry,omitempty"`
 	RateLimitFallback   bool   `json:"rate_limit_fallback,omitempty"`
@@ -32,13 +34,14 @@ func (decision *ChannelRoutingDecision) MatchedPoolModel() string {
 
 // Cached callers hold channelSyncLock so the recorded version belongs to the selection.
 func recordChannelRoutingDecision(options ChannelSelectionOptions, route channelSmartScheduleCachedRoute,
-	channelID int, group, modelName, source string, cached bool,
+	channelID int, group, modelName, source string, cached bool, candidates []channelSmartScheduleCachedRoute,
 ) {
 	if options.ObserveRouting == nil {
 		return
 	}
 	decision := ChannelRoutingDecision{
-		Source: source, Group: group, Model: modelName, ChannelID: channelID,
+		SelectedAtMs: time.Now().UnixMilli(),
+		Source:       source, Group: group, Model: modelName, ChannelID: channelID,
 		CandidateChannelID: route.channelId, LogicalChannelID: route.logicalChannelID,
 		LogicalRevision: route.logicalRevision, RateLimitFallback: options.RateLimitFallback,
 	}
@@ -46,6 +49,17 @@ func recordChannelRoutingDecision(options ChannelSelectionOptions, route channel
 		metadata := channelSmartScheduleLocalSnapshotMetadataCache
 		decision.SnapshotRevision = metadata.Revision
 		decision.SnapshotGeneratedAt = time.UnixMilli(metadata.GeneratedAt).Unix()
+		window := metadata.TrafficWindows[group][modelName]
+		if window.RecheckAt == 0 || decision.SelectedAtMs/1000 < window.RecheckAt {
+			decision.Distribution = window.Distribution
+		}
+	}
+	if cached && source != "weighted" && (decision.Distribution == "" || len(options.CooldownChannelIDs) > 0) {
+		decision.Distribution = channelSmartSchedulePoolDistribution(channelSmartScheduleRouteCache[group][modelName],
+			logicalChannelRuntimeCache, channelSmartScheduleRoutePool{group, modelName}, channelLogicalSmartScheduleRoutingCache,
+			currentChannelSmartScheduleTrafficPolicy(), options.CooldownChannelIDs, decision.SelectedAtMs/1000)
+	} else if !cached && source != "weighted" && len(candidates) > 0 && len(options.ExcludedChannelIds) == len(options.CooldownChannelIDs) {
+		decision.Distribution = channelSmartScheduleDistribution(candidates, decision.SelectedAtMs/1000)
 	}
 	options.ObserveRouting(decision)
 }

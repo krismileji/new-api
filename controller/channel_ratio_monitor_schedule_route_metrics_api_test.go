@@ -27,6 +27,17 @@ func TestGetChannelMonitorSmartScheduleRoutesRefreshesTrafficForRatioPool(t *tes
 	require.NoError(t, db.Create(&model.ChannelSmartScheduleRouteState{ChannelId: 9481, GroupName: "vip", ModelName: "model-a", ParticipationSet: true}).Error)
 	now := common.GetTimestamp()
 	require.NoError(t, projectChannelSmartScheduleMetricEventForTest(9481, "vip", "model-a", now-5, false, nil, nil, nil, false))
+	var selected model.ChannelRoutingDecision
+	channel, err := model.GetRandomSatisfiedChannel("vip", "model-a", 0, nil, model.ChannelSelectionOptions{
+		ObserveRouting: func(decision model.ChannelRoutingDecision) { selected = decision },
+	})
+	require.NoError(t, err)
+	require.NotNil(t, channel)
+	require.Positive(t, selected.SelectedAtMs)
+	require.NotEmpty(t, selected.Distribution)
+	event := model.NewChannelMonitorEvent(channel.Id, model.ChannelMonitorEventSourceBusiness, model.ChannelMonitorEventOutcomeSuccess, common.GetTimestamp())
+	event.GroupName, event.ModelName, event.RequestDispatched, event.Routing = "vip", "model-a", true, &selected
+	require.NoError(t, projectChannelSmartScheduleTestEvent(event))
 	for _, testCase := range []struct {
 		name        string
 		metricsFail bool
@@ -65,6 +76,7 @@ func TestGetChannelMonitorSmartScheduleRoutesRefreshesTrafficForRatioPool(t *tes
 			assert.Contains(t, response.Data, "route_snapshot")
 			if testCase.metricsFail {
 				assert.NotContains(t, route, "recent_traffic")
+				assert.NotContains(t, route, "current_traffic")
 				assert.Equal(t, "实时请求统计暂不可用", response.Data["metrics_error"])
 				assert.Empty(t, response.Data["business_performance_items"])
 			} else {
@@ -74,11 +86,15 @@ func TestGetChannelMonitorSmartScheduleRoutesRefreshesTrafficForRatioPool(t *tes
 				require.Len(t, metrics, 1)
 				metric, ok := metrics[0].(map[string]any)
 				require.True(t, ok)
-				assert.EqualValues(t, 1+testCase.retries, metric["sample_count"])
+				assert.EqualValues(t, 2+testCase.retries, metric["sample_count"])
 				traffic, ok := route["recent_traffic"].(map[string]any)
 				require.True(t, ok)
-				assert.EqualValues(t, 1, traffic["first_count"])
+				assert.EqualValues(t, 2, traffic["first_count"])
 				assert.EqualValues(t, testCase.retries, traffic["retry_count"])
+				current, ok := route["current_traffic"].(map[string]any)
+				require.True(t, ok)
+				assert.EqualValues(t, 1, current["first_count"])
+				assert.NotContains(t, current, "retry_count")
 			}
 		})
 	}
@@ -337,4 +353,64 @@ func TestSmartScheduleRecentTrafficSeparatesPoolsAndAttempts(t *testing.T) {
 	assert.Equal(t, &channelSmartScheduleRecentTraffic{FirstCount: 1, LastRequestAt: now - 299}, traffic[channelSmartScheduleRouteKey{1, "vip", wildcard}])
 	assert.Equal(t, &channelSmartScheduleRecentTraffic{RetryCount: 1, LastRequestAt: now - 299}, traffic[channelSmartScheduleRouteKey{1, "other", exact}])
 	assert.Equal(t, &channelSmartScheduleRecentTraffic{Complete: true}, traffic[channelSmartScheduleRouteKey{2, "vip", exact}])
+}
+
+func TestSmartScheduleCurrentTrafficUsesSelectionTimeAcrossChannelWindows(t *testing.T) {
+	setupChannelMonitorControllerTestDB(t)
+	now := common.GetTimestamp()
+	changed := (now-100)*1000 + 500
+	window := model.ChannelSmartScheduleTrafficWindow{Distribution: "xb", SinceMs: changed}
+	routes := []model.ChannelSmartScheduleRoute{
+		{ChannelId: 6, Group: "vip", Model: "model-a", TrafficWindow: window},
+		{ChannelId: 59, Group: "vip", Model: "model-a", TrafficWindow: window},
+	}
+	for _, tc := range []struct {
+		id           int
+		at           int64
+		distribution string
+		revision     int64
+		retry        bool
+	}{
+		{59, changed - 1, "co-bt", 1, false}, // finished after the change
+		{6, changed - 1, "xb", 1, false},     // same allocation in an earlier interval
+		{6, changed, "xb", 2, false},
+		{6, changed + 8000, "xb", 3, false}, // score-only refresh
+		{59, changed + 12000, "xb", 3, true},
+		{59, 0, "", 0, false},                 // legacy sample
+		{59, changed + 18000, "xb", 4, false}, // request-specific fallback
+	} {
+		event := model.NewChannelMonitorEvent(tc.id, model.ChannelMonitorEventSourceBusiness, model.ChannelMonitorEventOutcomeSuccess, now-1)
+		event.GroupName, event.ModelName = "vip", "model-a"
+		event.SchedulingEligible, event.RequestDispatched = true, true
+		event.Routing = &model.ChannelRoutingDecision{Source: "smart_schedule", Group: "vip", Model: "model-a",
+			SelectedAtMs: tc.at, Distribution: tc.distribution, SnapshotRevision: tc.revision, Retry: tc.retry}
+		require.NoError(t, projectChannelSmartScheduleTestEvent(event))
+	}
+	policies := map[string]channelSmartSchedulePolicy{"vip": {}}
+	views, err := channelSmartScheduleRealtimeRouteMetricViews(t.Context(), routes, policies, now-300, now)
+	require.NoError(t, err)
+	primary := views[channelSmartScheduleRouteKey{6, "vip", "model-a"}].recentTraffic
+	backup := views[channelSmartScheduleRouteKey{59, "vip", "model-a"}].recentTraffic
+	require.NotNil(t, primary)
+	require.NotNil(t, backup)
+	require.NotNil(t, primary.current)
+	require.NotNil(t, backup.current)
+	assert.Equal(t, 3, primary.FirstCount)
+	assert.Equal(t, 3, backup.FirstCount)
+	assert.Equal(t, 1, backup.RetryCount)
+	assert.Equal(t, 2, primary.current.FirstCount)
+	assert.Equal(t, 1, backup.current.FirstCount)
+	assert.Equal(t, changed/1000, primary.current.WindowStart)
+	assert.Equal(t, primary.current.WindowStart, backup.current.WindowStart)
+
+	// A temporary change observed on another channel also bounds the current
+	// interval when the original distribution returns before the next refresh.
+	event := model.NewChannelMonitorEvent(59, model.ChannelMonitorEventSourceBusiness, model.ChannelMonitorEventOutcomeSuccess, now)
+	event.GroupName, event.ModelName, event.RequestDispatched = "vip", "model-a", true
+	event.Routing = &model.ChannelRoutingDecision{Group: "vip", Model: "model-a", SelectedAtMs: changed + 15000, Distribution: "co-bt"}
+	require.NoError(t, projectChannelSmartScheduleTestEvent(event))
+	views, err = channelSmartScheduleRealtimeRouteMetricViews(t.Context(), routes, policies, now-300, now)
+	require.NoError(t, err)
+	assert.Zero(t, views[channelSmartScheduleRouteKey{6, "vip", "model-a"}].recentTraffic.current.FirstCount)
+	assert.Equal(t, 1, views[channelSmartScheduleRouteKey{59, "vip", "model-a"}].recentTraffic.current.FirstCount)
 }

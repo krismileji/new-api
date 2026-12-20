@@ -18,6 +18,7 @@ type channelSmartScheduleMonitorReadModel struct {
 	Revision             int64
 	SourceWatermark      int64
 	GeneratedAt          int64
+	TrafficWindows       channelSmartScheduleTrafficWindows `json:",omitempty"`
 	Routes               channelSmartScheduleMonitorRoutes
 	Economics            ChannelSmartScheduleEconomicSnapshot
 	LogicalDegradedRanks []channelLogicalSmartScheduleDegradedRank `json:",omitempty"`

@@ -99,6 +99,71 @@ function pool(
   )
 }
 
+test('当前策略只比较生效后的首选，切到历史时图表和渠道行同步显示完整窗口', async () => {
+  const user = userEvent.setup()
+  const view = pool(traffic(17, 0), traffic(12, 1))
+  const [primary, backup] = view.props.pool.routes
+  const current = {
+    first_count: 17,
+    window_start: 1_752_777_800,
+    complete: true,
+  }
+  primary.current_traffic = current
+  backup.current_traffic = { ...current, first_count: 0 }
+  render(view)
+  const stats = screen.getByRole('group', { name: '实际流量（当前策略）' })
+  expect(stats).toHaveTextContent('首次 17 次')
+  expect(stats).toHaveTextContent('100.0%')
+  expect(stats).not.toHaveTextContent('41.4%')
+  expect(screen.getByRole('table')).toHaveTextContent('实际 100.0%')
+  expect(screen.getAllByRole('article')[1]).toHaveTextContent('实际 0.0%')
+  const history = screen.getByRole('button', { name: '历史 5 分钟' })
+  await user.click(history)
+  expect(history).toHaveAttribute('aria-pressed', 'true')
+  expect(stats).toHaveTextContent('首次 29 次 · 重试 1 次')
+  expect(stats).toHaveTextContent('41.4%')
+  expect(screen.getByRole('table')).toHaveTextContent('实际 58.6%')
+  expect(screen.getAllByRole('article')[1]).toHaveTextContent('实际 41.4%')
+  await user.keyboard('{ArrowLeft}{Enter}')
+  expect(screen.getByRole('button', { name: '当前策略' })).toHaveAttribute(
+    'aria-pressed',
+    'true'
+  )
+  expect(stats).toHaveTextContent('100.0%')
+  await user.click(screen.getByLabelText('按状态筛选'))
+  await user.click(
+    await screen.findByRole('option', { name: '当前策略有首次请求' })
+  )
+  expect(
+    within(screen.getByRole('table')).queryByText('乙')
+  ).not.toBeInTheDocument()
+  await user.click(history)
+  expect(within(screen.getByRole('table')).getByText('乙')).toBeVisible()
+})
+
+test('策略刚切换没有新首选时保持空状态，窗口不完整不显示占比', () => {
+  const view = pool(traffic(12, 0))
+  const current = {
+    first_count: 0,
+    window_start: 1_752_777_800,
+    complete: true,
+  }
+  view.props.pool.routes[0].current_traffic = current
+  const rendered = render(view)
+  const stats = screen.getByRole('group', { name: '实际流量（当前策略）' })
+  expect(stats).toHaveTextContent('暂无首次请求')
+  expect(stats).not.toHaveTextContent('%')
+  const partial = pool(traffic(12, 0))
+  partial.props.pool.routes[0].current_traffic = {
+    ...current,
+    first_count: 1,
+    complete: false,
+  }
+  rendered.rerender(partial)
+  expect(stats).toHaveTextContent('统计不完整')
+  expect(stats).not.toHaveTextContent('%')
+})
+
 test('刷新后按全池首次请求更新占比和并列最多渠道，重试单列且搜索不改变分母', async () => {
   const user = userEvent.setup()
   const view = render(pool(traffic(1, 8), traffic(3, 0)))

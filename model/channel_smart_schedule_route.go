@@ -167,6 +167,7 @@ type ChannelSmartScheduleRouteKey struct {
 }
 
 type ChannelSmartScheduleRoute struct {
+	TrafficWindow      ChannelSmartScheduleTrafficWindow    `json:"-"`
 	ChannelId          int                                  `json:"channel_id"`
 	ChannelName        string                               `json:"channel_name"`
 	ChannelStatus      int                                  `json:"channel_status"`

@@ -1112,6 +1112,12 @@ export type ChannelMonitorSmartScheduleRoute = {
   current_window_score?: number | null
   current_window_score_details?: ChannelMonitorSmartScheduleScoreDetails | null
   metrics_unavailable?: boolean
+  /** First dispatches selected during the current allocation, capped at five minutes. */
+  current_traffic?: {
+    first_count: number
+    window_start: number
+    complete: boolean
+  }
   /** Dispatched business attempts recorded in the five minutes before the query. */
   recent_traffic?: {
     first_count: number

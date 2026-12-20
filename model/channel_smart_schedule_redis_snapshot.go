@@ -105,6 +105,7 @@ type channelLogicalSmartScheduleRoutingSnapshot struct {
 }
 
 type channelSmartScheduleLocalSnapshotMetadata struct {
+	TrafficWindows  channelSmartScheduleTrafficWindows
 	Revision        int64
 	GeneratedAt     int64
 	SourceWatermark int64
@@ -278,6 +279,10 @@ func buildChannelSmartScheduleRouteSnapshot(ctx context.Context) (*channelSmartS
 	}
 	channelSyncLock.RLock()
 	dirtyGeneration := channelSmartScheduleRouteSnapshotDirtyGeneration
+	var previous channelSmartScheduleTrafficWindows
+	if current := channelSmartScheduleLocalSnapshotMetadataCache; current != nil {
+		previous = current.TrafficWindows
+	}
 	channelSyncLock.RUnlock()
 	databaseSnapshot, logicalRuntime, err := loadChannelSmartScheduleRouteSnapshotSource(ctx)
 	if err != nil {
@@ -299,6 +304,7 @@ func buildChannelSmartScheduleRouteSnapshot(ctx context.Context) (*channelSmartS
 	}
 	snapshot := newChannelSmartScheduleRouteSnapshot(routes, logicalRuntime, logicalRouting)
 	snapshot.Monitor = databaseSnapshot.monitorReadModel
+	snapshot.Monitor.TrafficWindows = buildChannelSmartScheduleTrafficWindows(routes, logicalRuntime, logicalRouting, previous, snapshot.GeneratedAt)
 	for key, overlay := range logicalRouting {
 		snapshot.Monitor.LogicalDegradedRanks = append(snapshot.Monitor.LogicalDegradedRanks, channelLogicalSmartScheduleDegradedRank{
 			LogicalID: key.logicalID, LogicalRevision: key.revision, Group: key.group, Model: key.model,
@@ -912,6 +918,9 @@ func applyChannelSmartScheduleRouteSnapshot(snapshot *channelSmartScheduleRouteS
 		Revision: snapshot.Revision, GeneratedAt: snapshot.GeneratedAt,
 		SourceWatermark: snapshot.SourceWatermark, FromRedis: snapshot.fromRedis,
 	}
+	if snapshot.Monitor != nil {
+		channelSmartScheduleLocalSnapshotMetadataCache.TrafficWindows = snapshot.Monitor.TrafficWindows
+	}
 	publishChannelSmartScheduleRuntimeRouteIndex(index)
 	channelSyncLock.Unlock()
 	return true
@@ -924,7 +933,9 @@ func markLocalChannelSmartScheduleRouteSnapshot(generatedAt int64, monitor ...*c
 	revision := int64(0)
 	sourceWatermark := int64(0)
 	current := channelSmartScheduleLocalSnapshotMetadataCache
+	var previous channelSmartScheduleTrafficWindows
 	if current != nil {
+		previous = current.TrafficWindows
 		revision = current.Revision
 		sourceWatermark = current.SourceWatermark
 		if revision < math.MaxInt64 {
@@ -944,6 +955,8 @@ func markLocalChannelSmartScheduleRouteSnapshot(generatedAt int64, monitor ...*c
 		sourceWatermark = 1
 	}
 	channelSmartScheduleLocalSnapshotMetadataCache = &channelSmartScheduleLocalSnapshotMetadata{
+		TrafficWindows: buildChannelSmartScheduleTrafficWindows(channelSmartScheduleRouteCache, logicalChannelRuntimeCache,
+			channelLogicalSmartScheduleRoutingCache, previous, generatedAt),
 		Revision: revision, GeneratedAt: generatedAt,
 		SourceWatermark: sourceWatermark,
 	}

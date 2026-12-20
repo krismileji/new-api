@@ -28,6 +28,7 @@ type channelSmartScheduleRouteResponse struct {
 	EconomicRole              string                                  `json:"economic_role,omitempty"`
 	CurrentWindowScore        *float64                                `json:"current_window_score"`
 	RecentTraffic             *channelSmartScheduleRecentTraffic      `json:"recent_traffic,omitempty"`
+	CurrentTraffic            *channelSmartScheduleCurrentTraffic     `json:"current_traffic,omitempty"`
 	MetricsUnavailable        bool                                    `json:"metrics_unavailable,omitempty"`
 	CurrentWindowScoreDetails *model.ChannelSmartScheduleScoreDetails `json:"current_window_score_details,omitempty"`
 	State                     model.ChannelSmartScheduleRouteState    `json:"state"`

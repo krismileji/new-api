@@ -1140,6 +1140,7 @@ func applyChannelRateLimitCooldowns(
 	options model.ChannelSelectionOptions,
 ) model.ChannelSelectionOptions {
 	cooldownChannelIds := channelRateLimitCooldownChannelIds(modelName, common.GetTimestamp())
+	options.CooldownChannelIDs = cooldownChannelIds
 	if len(cooldownChannelIds) == 0 {
 		return options
 	}

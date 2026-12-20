@@ -123,7 +123,46 @@ func channelSmartScheduleRealtimeRouteMetricViews(
 			views[routeKey] = view
 		}
 	})
+	// Each channel is read separately. A cooldown or recovery can change the
+	// first-choice layer between two published snapshots. Apply the latest
+	// observed transition across the entire pool, in selection order.
+	startsByPool := make(map[channelSmartScheduleRoutePoolKey]int64)
+	for key, view := range views {
+		if view.recentTraffic == nil || view.recentTraffic.current == nil {
+			continue
+		}
+		pool := channelSmartScheduleRoutePoolKey{key.group, key.model}
+		startsByPool[pool] = max(startsByPool[pool], view.recentTraffic.current.startMs)
+	}
+	for key, view := range views {
+		if view.recentTraffic == nil || view.recentTraffic.current == nil {
+			continue
+		}
+		view.recentTraffic.current.summarize(startsByPool[channelSmartScheduleRoutePoolKey{key.group, key.model}])
+	}
 	return views, err
+}
+
+type channelSmartScheduleCurrentTraffic struct {
+	FirstCount  int   `json:"first_count"`
+	WindowStart int64 `json:"window_start"`
+	Complete    bool  `json:"complete"`
+
+	distribution  string
+	startMs       int64
+	coverageStart int64
+	selected      []int64
+}
+
+func (current *channelSmartScheduleCurrentTraffic) summarize(startMs int64) {
+	current.WindowStart = startMs / 1000
+	current.Complete = current.coverageStart > 0 && current.coverageStart <= current.WindowStart
+	for _, selected := range current.selected {
+		if selected >= startMs {
+			current.FirstCount++
+		}
+	}
+	current.selected = nil
 }
 
 type channelSmartScheduleRecentTraffic struct {
@@ -131,6 +170,7 @@ type channelSmartScheduleRecentTraffic struct {
 	RetryCount    int   `json:"retry_count"`
 	LastRequestAt int64 `json:"last_request_at"`
 	Complete      bool  `json:"complete"`
+	current       *channelSmartScheduleCurrentTraffic
 }
 
 // Health windows are shared across groups and normalized model names. Count
@@ -153,11 +193,21 @@ func channelSmartScheduleRecentTrafficByRoute(
 			Complete: max(batch.ProjectionStartedAt, snapshot.ProjectionStartedAt) > 0 &&
 				max(batch.CoverageStart, snapshot.CoverageStart) <= start,
 		}
+		if window := route.TrafficWindow; window.Distribution != "" {
+			current := &channelSmartScheduleCurrentTraffic{
+				distribution: window.Distribution,
+				startMs:      max(start*1000, window.SinceMs),
+			}
+			if max(batch.ProjectionStartedAt, snapshot.ProjectionStartedAt) > 0 {
+				current.coverageStart = max(batch.CoverageStart, snapshot.CoverageStart)
+			}
+			traffic[key].current = current
+		}
 	}
 	for windowKey, window := range batch.Windows {
 		for i := range window.Samples {
 			sample := &window.Samples[i]
-			if sample.OccurredAt <= start || sample.OccurredAt > now ||
+			if sample.OccurredAt < start || sample.OccurredAt > now ||
 				sample.Source != model.ChannelMonitorEventSourceBusiness ||
 				!sample.RequestDispatched || sample.FinalRetrySummary {
 				continue
@@ -177,12 +227,25 @@ func channelSmartScheduleRecentTrafficByRoute(
 			if counts == nil {
 				continue
 			}
-			if sample.IsRetryAttempt || decision != nil && (decision.Retry || decision.AttemptNumber > 1) {
-				counts.RetryCount++
-			} else {
-				counts.FirstCount++
+			retry := sample.IsRetryAttempt || decision != nil && (decision.Retry || decision.AttemptNumber > 1)
+			if sample.OccurredAt > start {
+				if retry {
+					counts.RetryCount++
+				} else {
+					counts.FirstCount++
+				}
+				counts.LastRequestAt = max(counts.LastRequestAt, sample.OccurredAt)
 			}
-			counts.LastRequestAt = max(counts.LastRequestAt, sample.OccurredAt)
+			current := counts.current
+			if current == nil || retry || decision == nil || decision.SelectedAtMs <= start*1000 ||
+				decision.SelectedAtMs < current.startMs || decision.SelectedAtMs/1000 > sample.OccurredAt {
+				continue
+			}
+			if decision.Distribution != "" && decision.Distribution != current.distribution {
+				current.startMs = decision.SelectedAtMs + 1
+				continue
+			}
+			current.selected = append(current.selected, decision.SelectedAtMs)
 		}
 	}
 	return traffic

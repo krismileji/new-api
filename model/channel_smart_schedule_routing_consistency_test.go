@@ -168,3 +168,99 @@ func TestSmartScheduleMonitorCoalescesAfterPhysicalCooldownExclusion(t *testing.
 	require.NotNil(t, selected)
 	assert.Equal(t, 9453, selected.Id)
 }
+
+func TestSmartScheduleTrafficWindowTracksOnlyFirstChoiceDistribution(t *testing.T) {
+	routes := useSmartScheduleRoutingConsistencyFixture(t)
+	original := channelSmartScheduleLocalSnapshotMetadataCache
+	monitor := channelSmartScheduleMonitorReadCache
+	channelSmartScheduleLocalSnapshotMetadataCache = nil
+	t.Cleanup(func() {
+		channelSmartScheduleLocalSnapshotMetadataCache = original
+		channelSmartScheduleMonitorReadCache = monitor
+	})
+	now := time.Now().UnixMilli()
+	pool := channelSmartScheduleRouteCache["vip"]["model-a"]
+	var first ChannelRoutingDecision
+	markLocalChannelSmartScheduleRouteSnapshot(now - 3000)
+	channel, err := GetRandomSatisfiedChannel("vip", "model-a", 0, nil, ChannelSelectionOptions{
+		ObserveRouting: func(d ChannelRoutingDecision) { first = d },
+	})
+	require.NoError(t, err)
+	require.NotNil(t, channel)
+	require.NotEmpty(t, first.Distribution)
+	assert.GreaterOrEqual(t, first.SelectedAtMs, now)
+	assert.Equal(t, 9451, channel.Id)
+	key := channelSmartScheduleRouteKey(9451, "vip", "model-a")
+	for _, tc := range []struct {
+		name             string
+		priority         int64
+		weight, second   uint
+		published, since int64
+	}{
+		{"move only backup", 40, 100, 0, now - 2500, now - 3000},
+		{"start sharing", 40, 100, 50, now - 2000, now - 2000},
+		{"scale both weights", 40, 200, 100, now - 1800, now - 2000},
+		{"change proportions", 40, 200, 50, now - 1500, now - 1500},
+		{"return to original primary", 40, 200, 0, now - 1000, now - 1000},
+		{"republish identical routes", 40, 200, 0, now - 500, now - 1000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool[2].priority, pool[0].weight, pool[1].weight = tc.priority, tc.weight, tc.second
+			markLocalChannelSmartScheduleRouteSnapshot(tc.published)
+			views, err := GetChannelSmartScheduleRouteRuntimeViewsWithContext(t.Context(), routes)
+			require.NoError(t, err)
+			assert.Equal(t, tc.since, views[key].TrafficWindow.SinceMs)
+			assert.Equal(t, tc.second == 0, views[key].TrafficWindow.Distribution == first.Distribution)
+		})
+	}
+	// A busy first choice changes the dispatch, not the pool's policy.
+	var alternate ChannelRoutingDecision
+	options := ChannelSelectionOptions{ExcludedChannelIds: []int{9451},
+		ObserveRouting: func(d ChannelRoutingDecision) { alternate = d },
+	}
+	channel, err = GetRandomSatisfiedChannel("vip", "model-a", 0, nil, options)
+	require.NoError(t, err)
+	require.NotNil(t, channel)
+	assert.NotEqual(t, first.ChannelID, channel.Id)
+	assert.Equal(t, first.Distribution, alternate.Distribution)
+
+	// A pool-wide cooldown changes the estimate and the recorded selection together.
+	options.CooldownChannelIDs = []int{9451}
+	_, err = GetRandomSatisfiedChannel("vip", "model-a", 0, nil, options)
+	require.NoError(t, err)
+	views, err := GetChannelSmartScheduleRouteRuntimeViewsWithContext(t.Context(), routes, map[string][]int{"model-a": {9451}})
+	require.NoError(t, err)
+	assert.NotEqual(t, first.Distribution, alternate.Distribution)
+	assert.Equal(t, views[key].TrafficWindow.Distribution, alternate.Distribution)
+}
+
+func TestSmartScheduleTrafficWindowSurvivesRedisSnapshotReload(t *testing.T) {
+	db, _, _ := setupChannelSmartScheduleRedisSnapshotTest(t)
+	seedChannelSmartScheduleRedisSnapshotTest(t, db)
+	ctx := t.Context()
+	rows := []ChannelSmartScheduleRoute{{ChannelId: 9701, Group: "vip", Model: "model-a"}}
+	key := channelSmartScheduleRouteKey(9701, "vip", "model-a")
+	before, err := GetChannelSmartScheduleRouteRuntimeViewsWithContext(ctx, rows)
+	require.NoError(t, err)
+	window := before[key].TrafficWindow
+	require.Positive(t, window.SinceMs)
+	require.NotEmpty(t, window.Distribution)
+	require.NoError(t, publishChannelSmartScheduleRouteSnapshot(ctx))
+	require.NoError(t, publishChannelSmartScheduleRouteSnapshot(ctx))
+	channelSyncLock.Lock()
+	channelSmartScheduleLocalSnapshotMetadataCache = nil
+	channelSmartScheduleMonitorReadCache = nil
+	channelSmartScheduleRouteCache = nil
+	channelSyncLock.Unlock()
+	require.NoError(t, loadChannelSmartScheduleRouteSnapshot(ctx))
+	after, err := GetChannelSmartScheduleRouteRuntimeViewsWithContext(ctx, rows)
+	require.NoError(t, err)
+	assert.Equal(t, window, after[key].TrafficWindow)
+	var decision ChannelRoutingDecision
+	channel, err := GetRandomSatisfiedChannel("vip", "model-a", 0, nil, ChannelSelectionOptions{
+		ObserveRouting: func(d ChannelRoutingDecision) { decision = d },
+	})
+	require.NoError(t, err)
+	require.NotNil(t, channel)
+	assert.Equal(t, window.Distribution, decision.Distribution)
+}

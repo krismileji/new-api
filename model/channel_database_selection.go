@@ -117,6 +117,7 @@ func getChannelFromDatabasePoolWithTrafficPolicy(
 	}
 
 	available := make([]Ability, 0, len(abilities))
+	filteredForRequest := false
 	for _, ability := range abilities {
 		if _, paused := pausedChannelIds[ability.ChannelId]; paused {
 			continue
@@ -128,6 +129,7 @@ func getChannelFromDatabasePoolWithTrafficPolicy(
 		matches, kind := ChannelSatisfiesFilters(channel, requestModelName, options.Filters)
 		options.FilterResult.record(kind)
 		if !matches {
+			filteredForRequest = true
 			continue
 		}
 		available = append(available, ability)
@@ -148,6 +150,12 @@ func getChannelFromDatabasePoolWithTrafficPolicy(
 	routes = filterChannelSmartScheduleStableCachedRoutes(
 		routes, group, poolModelName, trafficPolicy, allowDegradedFallback,
 	)
+	// Only an unfiltered pool can identify a distribution change. A request
+	// rejected by a particular endpoint still counts at its selection time.
+	distributionRoutes := routes
+	if filteredForRequest {
+		distributionRoutes = nil
+	}
 	routes = filterChannelSmartScheduleRequestLimits(routes, options)
 	if trafficPolicy.managesPool(group, poolModelName) {
 		routes = bestChannelSmartScheduleDegradedRoute(routes, common.GetTimestamp())
@@ -202,7 +210,7 @@ func getChannelFromDatabasePoolWithTrafficPolicy(
 		if managedPool {
 			source = "smart_schedule"
 		}
-		recordChannelRoutingDecision(options, route, channelId, group, poolModelName, source, false)
+		recordChannelRoutingDecision(options, route, channelId, group, poolModelName, source, false, distributionRoutes)
 		break
 	}
 	return channelById[channelId], nil

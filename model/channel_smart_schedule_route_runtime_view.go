@@ -12,6 +12,7 @@ import (
 // Runtime views retain configuration/history separately from the fields that
 // actually control selection. Every routing field comes from one published pool.
 type ChannelSmartScheduleRouteRuntimeView struct {
+	TrafficWindow        ChannelSmartScheduleTrafficWindow
 	Priority             int64
 	Weight               uint
 	CandidateChannelId   int
@@ -118,6 +119,7 @@ func applyChannelSmartScheduleCachedRuntimeViews(
 	}
 	physical := make(map[ChannelSmartScheduleRouteKey]channelSmartScheduleCachedRoute)
 	candidates := make(map[ChannelSmartScheduleRouteKey]channelSmartScheduleCachedRoute)
+	windows := make(map[channelSmartScheduleRoutePool]ChannelSmartScheduleTrafficWindow, len(pools))
 	for pool := range pools {
 		managed := policy != nil && policy.managesPool(pool.group, pool.model)
 		coolingIDs := make(map[int]bool, len(cooldowns[pool.model]))
@@ -174,6 +176,14 @@ func applyChannelSmartScheduleCachedRuntimeViews(
 				eligible = outsideCooldown
 			}
 		}
+		if managed {
+			window := ChannelSmartScheduleTrafficWindow{Distribution: channelSmartScheduleDistribution(eligible, now)}
+			if common.MemoryCacheEnabled && channelSmartScheduleLocalSnapshotMetadataCache != nil {
+				published := channelSmartScheduleLocalSnapshotMetadataCache.TrafficWindows[pool.group][pool.model]
+				window.SinceMs = published.SinceMs
+			}
+			windows[pool] = window
+		}
 		for _, candidate := range eligible {
 			if len(candidate.logicalMembers) == 0 {
 				candidates[channelSmartScheduleRouteKey(candidate.channelId, pool.group, pool.model)] = candidate
@@ -208,6 +218,7 @@ func applyChannelSmartScheduleCachedRuntimeViews(
 	for _, row := range routes {
 		key := channelSmartScheduleRouteKey(row.ChannelId, row.Group, row.Model)
 		view := views[key]
+		view.TrafficWindow = windows[channelSmartScheduleRoutePool{row.Group, row.Model}]
 		cached, exists := physical[key]
 		managed := policy != nil && policy.managesPool(row.Group, row.Model)
 		enabled := exists

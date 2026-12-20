@@ -46,7 +46,8 @@ import {
 } from '@/components/ui/select'
 import { Spinner } from '@/components/ui/spinner'
 import { Switch } from '@/components/ui/switch'
-import { formatNumber } from '@/lib/format'
+import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
+import { formatNumber, formatTimestampToDate } from '@/lib/format'
 import { cn } from '@/lib/utils'
 
 import { DEFAULT_CHANNEL_MONITOR_SMART_SCHEDULE_POLICY_CONTROLS } from '../constants'
@@ -139,6 +140,7 @@ type ChannelMonitorSmartSchedulePoolProps = {
 }
 
 type RouteFilter = 'all' | 'traffic' | 'attention' | 'backup' | 'excluded'
+type TrafficScope = 'current_traffic' | 'recent_traffic'
 type RouteSort = 'channel' | 'schedule' | 'traffic' | 'score' | 'cost' | 'name'
 
 const ROUTE_FILTER_OPTIONS = [
@@ -224,12 +226,17 @@ function formatSamplingOrder(
 function routeMatchesFilter(
   route: ChannelMonitorSmartScheduleRoute,
   placement: ChannelMonitorSmartScheduleRoutePlacement | undefined,
-  filter: RouteFilter
+  filter: RouteFilter,
+  scope: TrafficScope
 ) {
   if (filter === 'all') return true
   if (filter === 'traffic') {
-    const traffic = route.recent_traffic
-    return !!traffic && (traffic.first_count > 0 || traffic.retry_count > 0)
+    const traffic = route[scope]
+    return (
+      !!traffic &&
+      (traffic.first_count > 0 ||
+        ('retry_count' in traffic && traffic.retry_count > 0))
+    )
   }
   const status = getChannelMonitorSmartScheduleRouteDisplayStatus(
     route,
@@ -578,27 +585,34 @@ function RouteTemporaryTraffic(props: {
 }
 
 function summarizePoolTraffic(
-  routes: readonly ChannelMonitorSmartScheduleRoute[]
+  routes: readonly ChannelMonitorSmartScheduleRoute[],
+  scope: TrafficScope
 ): {
   available: boolean
   complete: boolean
   first: number
   retries: number
   leaders: string[]
+  start: number
 } {
   let first = 0
   let retries = 0
   let available = false
   let complete = routes.length > 0
   let highest = 0
+  let start = 0
   const leaders: string[] = []
   for (const route of routes) {
-    const traffic = route.recent_traffic
+    const traffic = route[scope]
     if (!traffic?.complete) complete = false
     if (!traffic) continue
     available = true
     first += traffic.first_count
-    retries += traffic.retry_count
+    if ('retry_count' in traffic) retries += traffic.retry_count
+    if ('window_start' in traffic) {
+      if (start && start !== traffic.window_start) complete = false
+      start = traffic.window_start
+    }
     if (traffic.first_count > highest) {
       highest = traffic.first_count
       leaders.length = 0
@@ -607,28 +621,33 @@ function summarizePoolTraffic(
       leaders.push(route.channel_name)
     }
   }
-  return { available, complete, first, retries, leaders }
+  return { available, complete, first, retries, leaders, start }
 }
 
-function formatTrafficCounts(first: number, retries: number): string {
-  return `首次 ${formatNumber(first, 'zh-CN')} 次 · 重试 ${formatNumber(retries, 'zh-CN')} 次`
+function formatTrafficCounts(first: number, retries?: number): string {
+  const label = `首次 ${formatNumber(first, 'zh-CN')} 次`
+  if (retries === undefined) return label
+  return `${label} · 重试 ${formatNumber(retries, 'zh-CN')} 次`
 }
 
 function firstRequestShare(
   route: ChannelMonitorSmartScheduleRoute,
+  scope: TrafficScope,
   poolFirst: number
 ): number | null {
-  if (!route.recent_traffic || poolFirst <= 0) return null
-  return route.recent_traffic.first_count / poolFirst
+  const traffic = route[scope]
+  if (!traffic || poolFirst <= 0) return null
+  return traffic.first_count / poolFirst
 }
 
 function RouteTraffic(props: {
   route: ChannelMonitorSmartScheduleRoute
+  scope: TrafficScope
   poolFirst: number
   placement: ChannelMonitorSmartScheduleRoutePlacement | undefined
 }): ReactElement {
-  const traffic = props.route.recent_traffic
-  const share = firstRequestShare(props.route, props.poolFirst)
+  const traffic = props.route[props.scope]
+  const share = firstRequestShare(props.route, props.scope, props.poolFirst)
   return (
     <div className='flex flex-col gap-0.5 tabular-nums'>
       <span>
@@ -639,7 +658,10 @@ function RouteTraffic(props: {
       </span>
       <span className='text-muted-foreground text-[11px]'>
         {traffic
-          ? formatTrafficCounts(traffic.first_count, traffic.retry_count)
+          ? formatTrafficCounts(
+              traffic.first_count,
+              'retry_count' in traffic ? traffic.retry_count : undefined
+            )
           : '统计暂不可用'}
       </span>
     </div>
@@ -830,10 +852,23 @@ export function ChannelMonitorSmartSchedulePool(
   const [filter, setFilter] = useState<RouteFilter>('all')
   const [sort, setSort] = useState<RouteSort>('channel')
   const [detailRouteKey, setDetailRouteKey] = useState<string | null>(null)
+  const [showHistory, setShowHistory] = useState(false)
+  const hasCurrent =
+    props.routingAvailable !== false &&
+    props.pool.routes.some((route) => route.current_traffic)
+  const current = hasCurrent && !showHistory
+  const scope: TrafficScope = current ? 'current_traffic' : 'recent_traffic'
+  const filterOptions = current
+    ? ROUTE_FILTER_OPTIONS.map((item) =>
+        item.value === 'traffic'
+          ? { ...item, label: '当前策略有首次请求' }
+          : item
+      )
+    : ROUTE_FILTER_OPTIONS
   const status = getChannelMonitorSmartSchedulePoolStatus(props.pool.summary)
   const traffic = useMemo(
-    () => summarizePoolTraffic(props.pool.routes),
-    [props.pool.routes]
+    () => summarizePoolTraffic(props.pool.routes, scope),
+    [props.pool.routes, scope]
   )
   const poolFirst = traffic.complete ? traffic.first : 0
   const filteredRoutes = useMemo(() => {
@@ -850,7 +885,7 @@ export function ChannelMonitorSmartSchedulePool(
           remark.toLowerCase().includes(normalizedQuery)
         return (
           matchesQuery &&
-          routeMatchesFilter(route, props.placements.get(key), filter)
+          routeMatchesFilter(route, props.placements.get(key), filter, scope)
         )
       })
       .sort((first, second) => {
@@ -913,6 +948,7 @@ export function ChannelMonitorSmartSchedulePool(
     props.placements,
     props.pool.routes,
     query,
+    scope,
     sort,
   ])
   const detailRoute =
@@ -1044,14 +1080,39 @@ export function ChannelMonitorSmartSchedulePool(
         </div>
         <div
           role='group'
-          aria-label='实际流量（近 5 分钟）'
+          aria-label={
+            current ? '实际流量（当前策略）' : '实际流量（近 5 分钟）'
+          }
           className='grid min-w-0 content-start gap-2 text-xs'
         >
           <div className='flex flex-wrap items-baseline gap-x-3 gap-y-1'>
-            <div className='text-sm font-medium'>实际流量（近 5 分钟）</div>
+            <div className='text-sm font-medium'>实际流量</div>
+            {hasCurrent ? (
+              <ToggleGroup
+                aria-label='实际流量统计范围'
+                size='sm'
+                variant='outline'
+                value={[scope]}
+                onValueChange={([value]) => {
+                  if (value) setShowHistory(value === 'recent_traffic')
+                }}
+              >
+                <ToggleGroupItem value='current_traffic'>
+                  当前策略
+                </ToggleGroupItem>
+                <ToggleGroupItem value='recent_traffic'>
+                  历史 5 分钟
+                </ToggleGroupItem>
+              </ToggleGroup>
+            ) : (
+              <span>历史 5 分钟</span>
+            )}
             {traffic.available ? (
               <span className='text-muted-foreground tabular-nums'>
-                {formatTrafficCounts(traffic.first, traffic.retries)}
+                {formatTrafficCounts(
+                  traffic.first,
+                  current ? undefined : traffic.retries
+                )}
               </span>
             ) : null}
           </div>
@@ -1070,7 +1131,7 @@ export function ChannelMonitorSmartSchedulePool(
             <>
               <TrafficDistribution
                 routes={props.pool.routes}
-                getShare={(route) => firstRequestShare(route, poolFirst)}
+                getShare={(route) => firstRequestShare(route, scope, poolFirst)}
               />
               <p
                 className='text-muted-foreground truncate'
@@ -1082,7 +1143,9 @@ export function ChannelMonitorSmartSchedulePool(
             </>
           ) : null}
           <p className='text-muted-foreground'>
-            只统计已记录的业务请求，不含在途请求。占比按本池首次请求计算，重试单列。
+            {current
+              ? `自 ${formatTimestampToDate(traffic.start)} 起，按首次选路时间统计，最多回看 5 分钟。仅含已记录的业务请求，不含在途请求和重试。`
+              : '只统计已记录的业务请求，不含在途请求。按近 5 分钟的结果记录时间统计，含策略切换前的请求，重试单列。'}
           </p>
         </div>
       </div>
@@ -1113,7 +1176,7 @@ export function ChannelMonitorSmartSchedulePool(
         </InputGroup>
         <div className='flex min-w-0 flex-wrap items-center gap-2 lg:ml-auto'>
           <Select
-            items={ROUTE_FILTER_OPTIONS}
+            items={filterOptions}
             value={filter}
             onValueChange={(value) => {
               if (value !== null) setFilter(value as RouteFilter)
@@ -1128,7 +1191,7 @@ export function ChannelMonitorSmartSchedulePool(
             </SelectTrigger>
             <SelectContent alignItemWithTrigger={false}>
               <SelectGroup>
-                {ROUTE_FILTER_OPTIONS.map((item) => (
+                {filterOptions.map((item) => (
                   <SelectItem key={item.value} value={item.value}>
                     {item.label}
                   </SelectItem>
@@ -1200,7 +1263,7 @@ export function ChannelMonitorSmartSchedulePool(
                   <th className='w-[14%] px-2 py-2 font-medium'>决策结果</th>
                   <th className='w-[11%] px-2 py-2 font-medium'>当前采样</th>
                   <th className='w-[13%] px-2 py-2 font-medium'>
-                    首次占比 / 近 5 分钟
+                    {current ? '首次占比 / 当前策略' : '首次占比 / 近 5 分钟'}
                   </th>
                   <th className='w-[15%] px-2 py-2 font-medium'>
                     窗口数据 / 测试样本
@@ -1320,6 +1383,7 @@ export function ChannelMonitorSmartSchedulePool(
                       <td className='px-2 py-2 align-middle'>
                         <RouteTraffic
                           route={route}
+                          scope={scope}
                           poolFirst={poolFirst}
                           placement={placement}
                         />
@@ -1493,10 +1557,13 @@ export function ChannelMonitorSmartSchedulePool(
                     </div>
                     <div>
                       <span className='text-muted-foreground block'>
-                        首次占比 / 近 5 分钟
+                        {current
+                          ? '首次占比 / 当前策略'
+                          : '首次占比 / 近 5 分钟'}
                       </span>
                       <RouteTraffic
                         route={route}
+                        scope={scope}
                         poolFirst={poolFirst}
                         placement={placement}
                       />

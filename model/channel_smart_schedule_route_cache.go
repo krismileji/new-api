@@ -2,9 +2,11 @@ package model
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -198,6 +200,18 @@ func RefreshChannelSmartScheduleRoutePoolCache(group string, modelName string) e
 	modelRoutes := channelSmartScheduleRouteCache[group]
 	previousRoutes := append([]channelSmartScheduleCachedRoute(nil), modelRoutes[modelName]...)
 	poolRoutes := refreshed[group][modelName]
+	if current := channelSmartScheduleLocalSnapshotMetadataCache; current != nil {
+		updated := buildChannelSmartScheduleTrafficWindows(refreshed, logicalChannelRuntimeCache, logicalRoutings,
+			current.TrafficWindows, time.Now().UnixMilli())
+		metadata := *current
+		metadata.TrafficWindows = make(channelSmartScheduleTrafficWindows, len(current.TrafficWindows)+1)
+		maps.Copy(metadata.TrafficWindows, current.TrafficWindows)
+		models := make(map[string]ChannelSmartScheduleTrafficWindow, len(current.TrafficWindows[group])+1)
+		maps.Copy(models, current.TrafficWindows[group])
+		models[modelName] = updated[group][modelName]
+		metadata.TrafficWindows[group] = models
+		channelSmartScheduleLocalSnapshotMetadataCache = &metadata
+	}
 	if len(poolRoutes) == 0 {
 		if modelRoutes != nil {
 			delete(modelRoutes, modelName)
@@ -442,7 +456,7 @@ func getRandomSatisfiedChannelByAbilityWithTrafficPolicy(
 	if managedPool {
 		source = "smart_schedule"
 	}
-	recordChannelRoutingDecision(options, *selectedRoute, channelId, group, selectionModelName, source, true)
+	recordChannelRoutingDecision(options, *selectedRoute, channelId, group, selectionModelName, source, true, nil)
 	return channel, true, nil
 }
 
