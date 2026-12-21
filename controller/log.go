@@ -21,6 +21,7 @@ func logFilterFromQuery(c *gin.Context, admin bool) model.LogFilter {
 	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
 	filter := model.LogFilter{
 		Type:              logType,
+		SkipTotal:         c.Query("skip_total") == "1",
 		StartTimestamp:    startTimestamp,
 		EndTimestamp:      endTimestamp,
 		ModelName:         c.Query("model_name"),

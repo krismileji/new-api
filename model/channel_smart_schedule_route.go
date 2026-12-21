@@ -492,12 +492,13 @@ func GetChannelSmartScheduleRoutePool(group string, modelName string) ([]Channel
 	if channelSmartScheduleUseSharedReadModel() {
 		return channelSmartScheduleSharedRoutes(group, modelName)
 	}
-	return GetChannelSmartScheduleRoutePoolForRefresh(context.Background(), group, modelName)
+	return getChannelSmartScheduleRoutePool(context.Background(), group, modelName, true)
 }
 
 // GetChannelSmartScheduleRoutePoolForRefresh reads current persisted state for
 // guarded background writes. Published dashboard snapshots can lag behind the
-// preceding runtime event and must not be reused as a write revision.
+// preceding runtime event and must not be reused as a write revision. Live
+// samples come from Redis, so only the observation boundary is needed here.
 func GetChannelSmartScheduleRoutePoolForRefresh(ctx context.Context, group string, modelName string) ([]ChannelSmartScheduleRoute, error) {
 	group = strings.TrimSpace(group)
 	modelName = strings.TrimSpace(modelName)
@@ -507,6 +508,10 @@ func GetChannelSmartScheduleRoutePoolForRefresh(ctx context.Context, group strin
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	return getChannelSmartScheduleRoutePool(ctx, group, modelName, false)
+}
+
+func getChannelSmartScheduleRoutePool(ctx context.Context, group, modelName string, includeSampleHistory bool) ([]ChannelSmartScheduleRoute, error) {
 	db := DB.WithContext(ctx)
 	var abilities []Ability
 	if err := db.Where(&Ability{Group: group, Model: modelName}).
@@ -545,8 +550,11 @@ func GetChannelSmartScheduleRoutePoolForRefresh(ctx context.Context, group strin
 	}
 	normalizedModelName := channelSmartScheduleModelName(modelName)
 	var sharedSampleStates []ChannelSmartScheduleModelSampleState
-	if err := db.Where("channel_id IN ? AND model_name = ?", channelIds, normalizedModelName).
-		Find(&sharedSampleStates).Error; err != nil {
+	sampleQuery := db.Where("channel_id IN ? AND model_name = ?", channelIds, normalizedModelName)
+	if !includeSampleHistory {
+		sampleQuery = sampleQuery.Select("channel_id", "model_name", "observation_since")
+	}
+	if err := sampleQuery.Find(&sharedSampleStates).Error; err != nil {
 		return nil, err
 	}
 	channelById := make(map[int]Channel, len(channels))
@@ -2330,6 +2338,23 @@ func ApplyChannelSmartScheduleRouteResults(results []ChannelSmartScheduleRouteRe
 			if state.Id == 0 {
 				if err := tx.Create(&state).Error; err != nil {
 					return err
+				}
+			} else if adaptiveOverlayOnly && !result.RuntimeStabilityRecovery {
+				// Keep the full scheduling snapshot out of frequent overlay writes.
+				// Select explicitly so zero values and a cleared score are persisted.
+				updated := tx.Model(&state).Select(
+					"revision", "adaptive_health_state", "adaptive_health_pressure",
+					"adaptive_health_first_token_warning_request_percent", "adaptive_health_sample_count", "adaptive_health_last_sample_at",
+					"rolling_stability_score", "rolling_stability_sample_count", "rolling_stability_slow_count",
+					"rolling_stability_allowed_slow_count", "rolling_stability_updated_at",
+					"sampling_debt", "sampling_candidate", "sampling_order", "last_sampling_at",
+					"temporary_traffic_kind", "temporary_traffic_since", "temporary_traffic_target_percent", "exploration_max_prompt_tokens",
+				).Updates(&state)
+				if updated.Error != nil {
+					return updated.Error
+				}
+				if updated.RowsAffected != 1 {
+					return &channelSmartScheduleRouteConflict{channelID: result.ChannelId, reason: "自适应刷新时路由状态已变化"}
 				}
 			} else if err := saveChannelSmartScheduleRouteStateTx(tx, &state); err != nil {
 				return err

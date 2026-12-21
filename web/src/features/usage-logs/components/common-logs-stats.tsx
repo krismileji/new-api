@@ -17,7 +17,6 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
-import { getRouteApi } from '@tanstack/react-router'
 import { useTranslation } from 'react-i18next'
 
 import { Skeleton } from '@/components/ui/skeleton'
@@ -28,9 +27,7 @@ import { cn } from '@/lib/utils'
 import { getAllUserVisibleLogStats, getLogStats, getUserLogStats } from '../api'
 import { DEFAULT_LOG_STATS } from '../constants'
 import { buildApiParams } from '../lib/utils'
-import { useLogsViewScope, useUsageLogsContext } from './usage-logs-provider'
-
-const route = getRouteApi('/_authenticated/usage-logs/$section')
+import { useLogSearch, useUsageLogsContext } from './usage-logs-provider'
 
 function StatBadge(props: {
   label: string
@@ -50,12 +47,19 @@ function StatBadge(props: {
 
 export function CommonLogsStats() {
   const { t } = useTranslation()
-  const { viewScope } = useLogsViewScope()
-  const searchParams = route.useSearch()
+  const {
+    viewScope,
+    viewAccess,
+    userId,
+    searchParams,
+    searchKey,
+    applyingFilters,
+  } = useLogSearch()
   const { sensitiveVisible } = useUsageLogsContext()
 
   const { data: stats, isLoading } = useQuery({
-    queryKey: ['usage-logs-stats', viewScope, searchParams],
+    enabled: !applyingFilters,
+    queryKey: ['usage-logs-stats', ...searchKey],
     queryFn: async () => {
       const params = buildApiParams({
         page: 1,
@@ -79,7 +83,11 @@ export function CommonLogsStats() {
         ? result.data || DEFAULT_LOG_STATS
         : DEFAULT_LOG_STATS
     },
-    placeholderData: (previousData) => previousData,
+    placeholderData: (previousData, previousQuery) =>
+      previousQuery?.queryKey[1] === viewAccess &&
+      previousQuery.queryKey[2] === userId
+        ? previousData
+        : undefined,
   })
 
   if (isLoading) {

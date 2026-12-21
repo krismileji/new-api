@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -108,6 +109,47 @@ func TestAdaptiveRefreshQueueCoalescesDuplicatesAndRetainsInProcessSuccessor(t *
 	channelSmartScheduleAdaptiveRefreshQueue.Unlock()
 }
 
+func TestAdaptiveRefreshWaitsOnlyForTheSamePoolAndHonorsCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool := channelSmartScheduleRoutePoolKey{group: "vip", model: "model-a"}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		release, err := lockChannelSmartScheduleAdaptivePool(t.Context(), model.DB, pool)
+		require.NoError(t, err)
+
+		var waitingErr error
+		var successorRan bool
+		go func() {
+			_, waitingErr = refreshChannelSmartScheduleAdaptivePoolWithWindowReader(
+				ctx, pool, channelSmartSchedulePolicy{StabilityEnabled: true}, "", model.DB,
+				nil, channelSmartScheduleLocalCooldown, 0, 101,
+			)
+		}()
+		go func() {
+			unlock, err := lockChannelSmartScheduleAdaptivePool(t.Context(), model.DB, pool)
+			if assert.NoError(t, err) {
+				defer unlock()
+				successorRan = true
+			}
+		}()
+		synctest.Wait()
+		assert.NoError(t, waitingErr)
+		assert.False(t, successorRan)
+
+		other := channelSmartScheduleRoutePoolKey{group: "vip", model: "model-b"}
+		releaseOther, err := lockChannelSmartScheduleAdaptivePool(t.Context(), model.DB, other)
+		require.NoError(t, err)
+		releaseOther()
+		cancel()
+		synctest.Wait()
+		assert.ErrorIs(t, waitingErr, context.Canceled)
+		assert.False(t, successorRan)
+		release()
+		synctest.Wait()
+		assert.True(t, successorRan, "canceling one event must not drop the next refresh")
+	})
+}
+
 func TestAdaptiveRefreshTreatsLogicalMembersAsOneSharedSubject(t *testing.T) {
 	db := setupChannelMonitorControllerTestDB(t)
 	t.Setenv(model.ChannelLogicalGroupGlobalEnableEnv, "true")
@@ -178,23 +220,17 @@ func TestAdaptiveRefreshTreatsLogicalMembersAsOneSharedSubject(t *testing.T) {
 		Order("channel_id ASC").Find(&physicalStatesBefore).Error)
 
 	now := common.GetTimestamp()
-	metricReads := map[int]int{}
+	windowReads := map[int]int{}
 	settings := getChannelMonitorSettings()
-	conflict, err := refreshChannelSmartScheduleAdaptivePoolWithMetricReader(
+	conflict, err := refreshChannelSmartScheduleAdaptivePoolWithWindowReader(
 		context.Background(),
 		channelSmartScheduleRoutePoolKey{group: "vip", model: "model-a"},
 		policy.policy(),
 		settings.SmartScheduleControlRevision,
 		model.DB,
-		func(
-			_ context.Context, channelId int, _ string, _ int64, _ int64, _ int, _ float64, _ float64,
-		) (model.ChannelSmartScheduleAdaptiveHealthMetric, error) {
-			metricReads[channelId]++
-			return model.ChannelSmartScheduleAdaptiveHealthMetric{
-				RequestCount: 2, HealthyRequestCount: 2,
-				FirstTokenCount: 2, FirstTokenTotalMs: 200, LastUsedTime: now,
-				StabilitySuccessCount: 2,
-			}, nil
+		func(_ context.Context, channelId int, _ string) (service.ChannelMonitorRedisRouteHealthWindow, bool, error) {
+			windowReads[channelId]++
+			return healthyScheduleWindow(now, 100, 0), true, nil
 		},
 		func(context.Context, int, string) (int64, error) { return 0, nil },
 		now,
@@ -202,7 +238,7 @@ func TestAdaptiveRefreshTreatsLogicalMembersAsOneSharedSubject(t *testing.T) {
 	)
 	require.NoError(t, err)
 	assert.False(t, conflict)
-	assert.Equal(t, map[int]int{1691: 3, 1692: 3}, metricReads)
+	assert.Equal(t, map[int]int{1691: 1, 1692: 1}, windowReads)
 
 	routes, err = model.GetChannelSmartScheduleRoutePool("vip", "model-a")
 	require.NoError(t, err)
@@ -399,34 +435,17 @@ func TestAdaptiveRefreshRatioStrategyExploresCheapestHealthyBackupWithoutSampleD
 
 	now := common.GetTimestamp()
 	settings := getChannelMonitorSettings()
-	conflict, err := refreshChannelSmartScheduleAdaptivePoolWithMetricReader(
+	conflict, err := refreshChannelSmartScheduleAdaptivePoolWithWindowReader(
 		context.Background(),
 		channelSmartScheduleRoutePoolKey{group: "vip", model: "model-a"},
 		policy.policy(),
 		settings.SmartScheduleControlRevision,
 		model.DB,
-		func(
-			_ context.Context,
-			channelId int,
-			_ string,
-			_ int64,
-			_ int64,
-			_ int,
-			_ float64,
-			_ float64,
-		) (model.ChannelSmartScheduleAdaptiveHealthMetric, error) {
-			firstTokenTotalMs := 200.0
-			totalTPS := 200.0
-			if channelId != 1641 {
-				firstTokenTotalMs = 2000
-				totalTPS = 20
+		func(_ context.Context, channelId int, _ string) (service.ChannelMonitorRedisRouteHealthWindow, bool, error) {
+			if channelId == 1641 {
+				return healthyScheduleWindow(now, 100, 100), true, nil
 			}
-			return model.ChannelSmartScheduleAdaptiveHealthMetric{
-				RequestCount: 2, HealthyRequestCount: 2,
-				FirstTokenCount: 2, FirstTokenTotalMs: firstTokenTotalMs,
-				TPSSampleCount: 2, TPSTotal: totalTPS,
-				LastUsedTime: now,
-			}, nil
+			return healthyScheduleWindow(now, 1000, 10), true, nil
 		},
 		func(context.Context, int, string) (int64, error) { return 0, nil },
 		now,

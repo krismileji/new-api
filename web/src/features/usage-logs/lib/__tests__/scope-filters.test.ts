@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import assert from 'node:assert/strict'
 
-import { describe, test } from 'vitest'
+import { describe, expect, test, vi } from 'vitest'
 
 import { buildApiParams, buildBaseParams } from '../utils'
 
@@ -31,6 +31,45 @@ const searchParams = {
 }
 
 describe('usage log scope filters', () => {
+  test('uses the last 15 minutes across midnight in seconds for common and task logs and milliseconds for drawing logs', () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      const now = new Date(2026, 8, 8, 0, 5, 30, 456)
+      vi.setSystemTime(now)
+      const query = {
+        page: 1,
+        pageSize: 20,
+        searchParams: {},
+        scope: 'all',
+      } as const
+      const seconds = {
+        start_timestamp: new Date(2026, 8, 7, 23, 50, 30).getTime() / 1000,
+        end_timestamp: new Date(2026, 8, 8, 0, 5, 30).getTime() / 1000,
+      }
+      expect(buildApiParams(query)).toMatchObject(seconds)
+      expect(buildBaseParams(query)).toMatchObject(seconds)
+      expect(
+        buildBaseParams({ ...query, useMilliseconds: true })
+      ).toMatchObject({
+        start_timestamp: new Date(2026, 8, 7, 23, 50, 30, 456).getTime(),
+        end_timestamp: now.getTime(),
+      })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  test('keeps a request lookup with only a start time open-ended', () => {
+    const params = buildApiParams({
+      page: 1,
+      pageSize: 20,
+      scope: 'all',
+      searchParams: { startTime: 1000, requestId: 'req-1' },
+    })
+    expect(params.start_timestamp).toBe(1)
+    expect(params.end_timestamp).toBeUndefined()
+  })
+
   test('keeps administrator-only filters in the complete view', () => {
     const params = buildApiParams({
       page: 1,

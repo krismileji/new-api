@@ -126,8 +126,9 @@ func GetChannelSmartScheduleEconomicSnapshotWithContext(
 }
 
 // GetChannelSmartScheduleEconomicSnapshotForRefresh bypasses the published
-// read model when calculating a new guarded scheduling update.
-func GetChannelSmartScheduleEconomicSnapshotForRefresh(ctx context.Context) (snapshot ChannelSmartScheduleEconomicSnapshot, err error) {
+// read model when calculating a new guarded scheduling update. Pool refreshes
+// can restrict the monitors without narrowing the global revision guard.
+func GetChannelSmartScheduleEconomicSnapshotForRefresh(ctx context.Context, channelIDs ...int) (snapshot ChannelSmartScheduleEconomicSnapshot, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -136,10 +137,16 @@ func GetChannelSmartScheduleEconomicSnapshotForRefresh(ctx context.Context) (sna
 	if err != nil {
 		return snapshot, err
 	}
+	loadMonitors := func(tx *gorm.DB) error {
+		query := tx.Select("channel_id", "ratio", "cost_conversion", "updated_time")
+		if channelIDs != nil {
+			query = query.Where("channel_id IN ?", channelIDs)
+		}
+		return query.Find(&snapshot.Monitors).Error
+	}
 	if !hasChannelSmartScheduleOptionTable(db) {
 		snapshot.GroupRatios = ratio_setting.GetGroupRatioCopy()
-		err = db.Select("channel_id", "ratio", "cost_conversion", "updated_time").
-			Find(&snapshot.Monitors).Error
+		err = loadMonitors(db)
 		return snapshot, err
 	}
 
@@ -158,8 +165,7 @@ func GetChannelSmartScheduleEconomicSnapshotForRefresh(ctx context.Context) (sna
 		if snapshot.GroupRatios == nil {
 			snapshot.GroupRatios = map[string]float64{}
 		}
-		return tx.Select("channel_id", "ratio", "cost_conversion", "updated_time").
-			Find(&snapshot.Monitors).Error
+		return loadMonitors(tx)
 	})
 	return snapshot, err
 }

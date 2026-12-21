@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useQueryClient, useIsFetching, useQuery } from '@tanstack/react-query'
+import { useIsFetching, useQuery } from '@tanstack/react-query'
 import { useNavigate, getRouteApi } from '@tanstack/react-router'
 import type { Table } from '@tanstack/react-table'
 import { Eye, EyeOff } from 'lucide-react'
@@ -46,7 +46,6 @@ import { requireServerSuccess } from '@/lib/server-error-message'
 
 import { LOG_TYPE_ALL_VALUE, LOG_TYPE_FILTERS } from '../constants'
 import { buildSearchParams } from '../lib/filter'
-import { getDefaultTimeRange } from '../lib/utils'
 import type { CommonLogFilters } from '../types'
 import { CommonLogsStats } from './common-logs-stats'
 import { CompactDateTimeRangePicker } from './compact-date-time-range-picker'
@@ -122,10 +121,10 @@ export function CommonLogsFilterBar<TData>(
   const { t } = useTranslation()
   const isMobile = useMediaQuery('(max-width: 640px)')
   const navigate = useNavigate()
-  const queryClient = useQueryClient()
   const searchParams = route.useSearch()
   const { isAllUsersView, isAdminView: isAdmin } = useLogsViewScope()
-  const { sensitiveVisible, setSensitiveVisible } = useUsageLogsContext()
+  const { sensitiveVisible, setSensitiveVisible, recentRange, applyFilters } =
+    useUsageLogsContext()
   const fetchingLogs = useIsFetching({ queryKey: ['logs'] })
   const { data: adminGroups } = useQuery({
     queryKey: ['groups'],
@@ -147,7 +146,6 @@ export function CommonLogsFilterBar<TData>(
   }, [isAdmin, adminGroups, userGroups])
 
   const searchState = useMemo<CommonLogDraft>(() => {
-    const { start, end } = getDefaultTimeRange()
     const sourceValues = {
       startTime: searchParams.startTime,
       endTime: searchParams.endTime,
@@ -161,10 +159,14 @@ export function CommonLogsFilterBar<TData>(
       type: searchParams.type,
     }
     const filters: CommonLogFilters = {
-      startTime: searchParams.startTime
-        ? new Date(searchParams.startTime)
-        : start,
-      endTime: searchParams.endTime ? new Date(searchParams.endTime) : end,
+      startTime:
+        searchParams.startTime != null
+          ? new Date(searchParams.startTime)
+          : undefined,
+      endTime:
+        searchParams.endTime != null
+          ? new Date(searchParams.endTime)
+          : undefined,
       channel: searchParams.channel || undefined,
       model: searchParams.model || undefined,
       token: searchParams.token || undefined,
@@ -219,46 +221,40 @@ export function CommonLogsFilterBar<TData>(
         username: isAllUsersView ? nextFilters.username : undefined,
       }
       const filterParams = buildSearchParams(scopedFilters, 'common')
+      void applyFilters(
+        navigate({
+          to: '/usage-logs/$section',
+          params: { section: 'common' },
+          search: {
+            ...filterParams,
+            type: [logType],
+            page: 1,
+          },
+        })
+      )
+    },
+    [filters, isAllUsersView, logType, navigate, applyFilters]
+  )
+
+  const handleReset = useCallback(() => {
+    const resetSearch = { type: [LOG_TYPE_ALL_VALUE] }
+    setDraft({
+      sourceKey: buildSearchSourceKey(resetSearch),
+      filters: {},
+      logType: LOG_TYPE_ALL_VALUE,
+    })
+
+    void applyFilters(
       navigate({
         to: '/usage-logs/$section',
         params: { section: 'common' },
         search: {
-          ...filterParams,
-          type: [logType],
           page: 1,
+          ...resetSearch,
         },
       })
-      queryClient.invalidateQueries({ queryKey: ['logs'] })
-      queryClient.invalidateQueries({ queryKey: ['usage-logs-stats'] })
-    },
-    [filters, isAllUsersView, logType, navigate, queryClient]
-  )
-
-  const handleReset = useCallback(() => {
-    const { start, end } = getDefaultTimeRange()
-    const resetFilters: CommonLogFilters = { startTime: start, endTime: end }
-    const resetSearch = {
-      type: [LOG_TYPE_ALL_VALUE],
-      startTime: start.getTime(),
-      endTime: end.getTime(),
-    }
-    setDraft({
-      sourceKey: buildSearchSourceKey(resetSearch),
-      filters: resetFilters,
-      logType: LOG_TYPE_ALL_VALUE,
-    })
-
-    navigate({
-      to: '/usage-logs/$section',
-      params: { section: 'common' },
-      search: {
-        page: 1,
-        ...resetSearch,
-      },
-    })
-    queryClient.invalidateQueries({ queryKey: ['logs'] })
-    queryClient.invalidateQueries({ queryKey: ['usage-logs-stats'] })
-  }, [navigate, queryClient])
+    )
+  }, [navigate, applyFilters])
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
@@ -275,8 +271,13 @@ export function CommonLogsFilterBar<TData>(
     !!filters.upstreamRequestId
 
   const hasTypeFilter = logType !== LOG_TYPE_ALL_VALUE
+  const hasTimeFilter = !!filters.startTime || !!filters.endTime
   const hasAdditionalFilters =
-    !!filters.model || !!filters.group || hasTypeFilter || hasExpandedFilters
+    hasTimeFilter ||
+    !!filters.model ||
+    !!filters.group ||
+    hasTypeFilter ||
+    hasExpandedFilters
 
   const expandedFilterCount = [
     filters.token,
@@ -327,8 +328,8 @@ export function CommonLogsFilterBar<TData>(
   const dateRangeFilter = (
     <LogsFilterField wide>
       <CompactDateTimeRangePicker
-        start={filters.startTime}
-        end={filters.endTime}
+        start={hasTimeFilter ? filters.startTime : recentRange.start}
+        end={hasTimeFilter ? filters.endTime : recentRange.end}
         onChange={({ start, end }) => {
           handleChange('startTime', start)
           handleChange('endTime', end)

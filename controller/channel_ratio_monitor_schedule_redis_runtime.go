@@ -325,37 +325,13 @@ func refreshChannelSmartScheduleRedisAdaptiveRoute(
 		return pools[i].model < pools[j].model
 	})
 	for _, pool := range pools {
-		readMetric := func(
-			ctx context.Context,
-			channelId int,
-			modelName string,
-			windowStart int64,
-			observationSince int64,
-			maxRequests int,
-			warningSeconds float64,
-			criticalSeconds float64,
-		) (model.ChannelSmartScheduleAdaptiveHealthMetric, error) {
-			window, available, err := service.GetChannelMonitorRedisRouteHealthWindow(
-				ctx, channelId, modelName,
-			)
-			if err != nil || !available {
-				return model.ChannelSmartScheduleAdaptiveHealthMetric{}, err
-			}
-			events := channelSmartScheduleRedisWindowEvents(
-				window, channelId, modelName, windowStart, observationSince,
-				maxRequests, redisEventSequence,
-			)
-			return channelSmartScheduleRealtimeAdaptiveMetricFromEvents(
-				events, warningSeconds, criticalSeconds, policyByGroup[pool.group].FirstTokenContext,
-			), nil
-		}
-		conflict, err := refreshChannelSmartScheduleAdaptivePoolWithMetricReader(
+		conflict, err := refreshChannelSmartScheduleAdaptivePoolWithWindowReader(
 			ctx,
 			pool,
 			policyByGroup[pool.group],
 			settings.SmartScheduleControlRevision,
 			model.DB,
-			readMetric,
+			service.GetChannelMonitorRedisRouteHealthWindow,
 			service.ChannelRateLimitCooldownUntilMatchingFromRedis,
 			effectAt,
 			redisEventSequence,

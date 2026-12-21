@@ -528,6 +528,7 @@ export interface TaskArtifactsResponse {
 export interface GetLogsParams {
   p?: number
   page_size?: number
+  skip_total?: 1
   type?: number
   username?: string
   token_name?: string
@@ -605,6 +606,7 @@ export interface GetTaskLogsParams {
  */
 export interface FetchLogsConfig {
   logCategory: LogCategory
+  skipTotal?: boolean
   scope: LogsViewScope
   page: number
   pageSize: number

@@ -101,25 +101,65 @@ func TestRedisAdaptiveRefreshConfigurationConflictDatabaseMatrix(t *testing.T) {
 				ChannelId: 1709, Group: "vip", Model: "model-a", Enabled: true,
 				Priority: &priority, Weight: weight,
 			}).Error)
-			require.NoError(t, db.Create(&model.ChannelRatioMonitor{ChannelId: 1709, Ratio: 0.5, CostConversion: "1"}).Error)
+			require.NoError(t, db.Create(&[]model.ChannelRatioMonitor{
+				{ChannelId: 1709, Ratio: 0.5, CostConversion: "1", UpdatedTime: 1},
+				{ChannelId: 1710, Ratio: 0.8, CostConversion: "2", UpdatedTime: 2},
+			}).Error)
+			t.Run("pool_economics_keep_global_guards", func(t *testing.T) {
+				all, err := model.GetChannelSmartScheduleEconomicSnapshotForRefresh(t.Context())
+				require.NoError(t, err)
+				require.Len(t, all.Monitors, 2)
+				scoped, err := model.GetChannelSmartScheduleEconomicSnapshotForRefresh(t.Context(), 1709, 1711)
+				require.NoError(t, err)
+				require.Len(t, scoped.Monitors, 1, "missing monitors stay absent and unrelated channels are excluded")
+				assert.Equal(t, 1709, scoped.Monitors[0].ChannelId)
+				assert.Contains(t, all.Monitors, scoped.Monitors[0])
+				assert.Equal(t, "economics-current", scoped.Revision)
+				assert.Equal(t, all.GroupRatios, scoped.GroupRatios)
+			})
 			originalState := model.ChannelSmartScheduleRouteState{
 				ChannelId: 1709, GroupName: "vip", ModelName: "model-a",
 				ParticipationSet: true, Revision: 7, BaseRank: 1, BasePriority: priority, BaseWeight: weight,
 			}
 			require.NoError(t, db.Create(&originalState).Error)
+			require.NoError(t, db.Create(&model.ChannelSmartScheduleModelSampleState{
+				ChannelId: 1709, ModelName: "model-a", ObservationSince: 1749999999, SamplesJSON: "[]",
+			}).Error)
+			current, err := model.GetChannelSmartScheduleRoutePoolForRefresh(t.Context(), "vip", "model-a")
+			require.NoError(t, err)
+			require.Len(t, current, 1)
+			assert.Equal(t, int64(1749999999), current[0].SharedSamples.ObservationSince)
+			assert.Empty(t, current[0].SharedSamples.SamplesJSON)
+			detail, err := model.GetChannelSmartScheduleRoutePool("vip", "model-a")
+			require.NoError(t, err)
+			require.Len(t, detail, 1)
+			assert.Equal(t, "[]", string(detail[0].SharedSamples.SamplesJSON))
 			policy := channelSmartScheduleTestGroupPolicy(
 				"vip", channelMonitorSmartScheduleStrategyRatio, false,
 				channelMonitorSmartScheduleApplyPriorityWeight, []string{"model-a"}, 2, 80, 30,
 			).policy()
 			policy.AdaptiveSamplingEnabled = true
-			readMetric := func(context.Context, int, string, int64, int64, int, float64, float64) (model.ChannelSmartScheduleAdaptiveHealthMetric, error) {
-				return model.ChannelSmartScheduleAdaptiveHealthMetric{RequestCount: 2, HealthyRequestCount: 2, LastUsedTime: 1750000000}, nil
+			readWindow := func(context.Context, int, string) (service.ChannelMonitorRedisRouteHealthWindow, bool, error) {
+				return healthyScheduleWindow(1750000000, 100, 0), true, nil
 			}
 			readCooldown := func(context.Context, int, string) (int64, error) { return 0, nil }
 			pool := channelSmartScheduleRoutePoolKey{group: "vip", model: "model-a"}
-			conflict, err := refreshChannelSmartScheduleAdaptivePoolWithMetricReader(
+			t.Run("canceled_event_does_not_advance_state", func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				conflict, err := refreshChannelSmartScheduleAdaptivePoolWithWindowReader(
+					ctx, pool, policy, "control-current", db,
+					func(ctx context.Context, id int, name string) (service.ChannelMonitorRedisRouteHealthWindow, bool, error) {
+						cancel()
+						return readWindow(ctx, id, name)
+					}, readCooldown, 1750000000, 101,
+				)
+				require.ErrorIs(t, err, context.Canceled)
+				assert.False(t, conflict)
+			})
+			conflict, err := refreshChannelSmartScheduleAdaptivePoolWithWindowReader(
 				context.Background(), pool, policy, "control-stale", db,
-				readMetric, readCooldown, 1750000000, 101,
+				readWindow, readCooldown, 1750000000, 101,
 			)
 			require.ErrorIs(t, err, service.ErrChannelMonitorRedisRetryable)
 			assert.True(t, conflict)
@@ -134,9 +174,9 @@ func TestRedisAdaptiveRefreshConfigurationConflictDatabaseMatrix(t *testing.T) {
 			require.NoError(t, db.Model(&model.ChannelMonitorRedisEffectState{}).Count(&effectCount).Error)
 			assert.Zero(t, effectCount, "a failed refresh must not advance the event watermark")
 
-			conflict, err = refreshChannelSmartScheduleAdaptivePoolWithMetricReader(
+			conflict, err = refreshChannelSmartScheduleAdaptivePoolWithWindowReader(
 				context.Background(), pool, policy, "control-current", db,
-				readMetric, readCooldown, 1750000000, 101,
+				readWindow, readCooldown, 1750000000, 101,
 			)
 			require.NoError(t, err)
 			assert.False(t, conflict)
@@ -146,9 +186,9 @@ func TestRedisAdaptiveRefreshConfigurationConflictDatabaseMatrix(t *testing.T) {
 			require.NoError(t, db.First(&effect).Error)
 			assert.Equal(t, int64(101), effect.EventSequence)
 			appliedState := state
-			conflict, err = refreshChannelSmartScheduleAdaptivePoolWithMetricReader(
+			conflict, err = refreshChannelSmartScheduleAdaptivePoolWithWindowReader(
 				context.Background(), pool, policy, "control-current", db,
-				readMetric, readCooldown, 1750000000, 101,
+				readWindow, readCooldown, 1750000000, 101,
 			)
 			require.NoError(t, err)
 			assert.False(t, conflict)
@@ -171,9 +211,9 @@ func TestRedisAdaptiveRefreshConfigurationConflictDatabaseMatrix(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, publishedRoutes, 1)
 			for _, sequence := range []int64{102, 103} {
-				conflict, err = refreshChannelSmartScheduleAdaptivePoolWithMetricReader(
+				conflict, err = refreshChannelSmartScheduleAdaptivePoolWithWindowReader(
 					context.Background(), pool, policy, "control-current", db,
-					readMetric, readCooldown, 1750000000+sequence, sequence,
+					readWindow, readCooldown, 1750000000+sequence, sequence,
 				)
 				require.NoError(t, err, "a valid event must recover without waiting for snapshot publication")
 				assert.False(t, conflict)
@@ -185,9 +225,9 @@ func TestRedisAdaptiveRefreshConfigurationConflictDatabaseMatrix(t *testing.T) {
 			publishedEconomics, err := model.GetChannelSmartScheduleEconomicSnapshot()
 			require.NoError(t, err)
 			require.NoError(t, db.Save(&model.Option{Key: model.ChannelMonitorEconomicRevisionOption, Value: "economics-next"}).Error)
-			conflict, err = refreshChannelSmartScheduleAdaptivePoolWithMetricReader(
+			conflict, err = refreshChannelSmartScheduleAdaptivePoolWithWindowReader(
 				context.Background(), pool, policy, "control-current", db,
-				readMetric, readCooldown, 1750000104, 104,
+				readWindow, readCooldown, 1750000104, 104,
 			)
 			require.NoError(t, err, "an economic snapshot awaiting publication must not block background updates")
 			assert.False(t, conflict)

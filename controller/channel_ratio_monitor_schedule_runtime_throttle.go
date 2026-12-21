@@ -1,7 +1,9 @@
 package controller
 
 import (
+	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -16,6 +18,35 @@ var channelSmartScheduleAdaptiveRefreshMinInterval = time.Duration(
 type channelSmartScheduleAdaptiveRefreshThrottleKey struct {
 	database any
 	pool     channelSmartScheduleRoutePoolKey
+}
+
+// The queue and Redis consumer can target the same pool. Each event needs
+// its own fresh read and watermark, so wait for the previous run to finish
+// instead of sharing its result. Other pools and urgent protections stay free.
+var channelSmartScheduleActiveRefreshes sync.Map // channelSmartScheduleAdaptiveRefreshThrottleKey -> chan struct{}
+
+func lockChannelSmartScheduleAdaptivePool(ctx context.Context, database any, pool channelSmartScheduleRoutePoolKey) (func(), error) {
+	pool.group = strings.TrimSpace(pool.group)
+	pool.model = strings.TrimSpace(pool.model)
+	key := channelSmartScheduleAdaptiveRefreshThrottleKey{database: database, pool: pool}
+	done := make(chan struct{})
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		previous, busy := channelSmartScheduleActiveRefreshes.LoadOrStore(key, done)
+		if !busy {
+			return func() {
+				channelSmartScheduleActiveRefreshes.Delete(key)
+				close(done)
+			}, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-previous.(chan struct{}):
+		}
+	}
 }
 
 var channelSmartScheduleAdaptiveRefreshThrottle = struct {

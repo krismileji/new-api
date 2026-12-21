@@ -259,8 +259,49 @@ func TestSmartScheduleRoutingDatabaseMatrix(t *testing.T) {
 						RollingStabilityScore: &score, RollingStabilitySampleCount: 5,
 					}
 				}
+				active := &updates[2]
+				active.AdaptiveHealthSet = true
+				active.SamplingStateSet = true
+				cleared := *active
+				active.AdaptiveHealthState = "healthy"
+				active.AdaptiveHealthPressure = 0.25
+				active.AdaptiveHealthFirstTokenWarningRequestPercent = 20
+				active.AdaptiveHealthSampleCount = 5
+				active.AdaptiveHealthLastSampleAt = 99
+				active.RollingStabilitySlowCount = 1
+				active.RollingStabilityAllowedSlowCount = 2
+				active.SamplingDebt = 3
+				active.SamplingCandidate = true
+				active.SamplingOrder = "ratio"
+				active.LastSamplingAt = 97
+				active.RoutingSnapshot = &ChannelSmartScheduleRoutingSnapshotUpdate{
+					TemporaryTrafficKind:  ChannelSmartScheduleTemporaryTrafficExploration,
+					TemporaryTrafficSince: 97, TemporaryTrafficTargetPercent: 5, ExplorationMaxPromptTokens: 512,
+				}
 				first, err := ApplyChannelSmartScheduleRouteResults(updates)
 				require.NoError(t, err)
+				require.Len(t, first, len(rows))
+				var sampled ChannelSmartScheduleRouteState
+				require.NoError(t, db.First(&sampled, rows[2].State.Id).Error)
+				assert.Equal(t, active.AdaptiveHealthState, sampled.AdaptiveHealthState)
+				assert.Equal(t, active.AdaptiveHealthPressure, sampled.AdaptiveHealthPressure)
+				assert.Equal(t, active.AdaptiveHealthFirstTokenWarningRequestPercent, sampled.AdaptiveHealthFirstTokenWarningRequestPercent)
+				assert.Equal(t, active.AdaptiveHealthSampleCount, sampled.AdaptiveHealthSampleCount)
+				assert.Equal(t, active.AdaptiveHealthLastSampleAt, sampled.AdaptiveHealthLastSampleAt)
+				assert.Equal(t, active.RollingStabilityScore, sampled.RollingStabilityScore)
+				assert.Equal(t, active.RollingStabilitySlowCount, sampled.RollingStabilitySlowCount)
+				assert.Equal(t, active.RollingStabilityAllowedSlowCount, sampled.RollingStabilityAllowedSlowCount)
+				assert.Equal(t, active.SamplingDebt, sampled.SamplingDebt)
+				assert.True(t, sampled.SamplingCandidate)
+				assert.Equal(t, active.SamplingOrder, sampled.SamplingOrder)
+				assert.Equal(t, active.LastSamplingAt, sampled.LastSamplingAt)
+				assert.Equal(t, active.RoutingSnapshot.TemporaryTrafficKind, sampled.TemporaryTrafficKind)
+				assert.Equal(t, active.RoutingSnapshot.TemporaryTrafficSince, sampled.TemporaryTrafficSince)
+				assert.Equal(t, active.RoutingSnapshot.TemporaryTrafficTargetPercent, sampled.TemporaryTrafficTargetPercent)
+				assert.Equal(t, active.RoutingSnapshot.ExplorationMaxPromptTokens, sampled.ExplorationMaxPromptTokens)
+
+				*active = cleared
+				active.RoutingSnapshot = &ChannelSmartScheduleRoutingSnapshotUpdate{}
 				for i, outcome := range first {
 					require.True(t, outcome.Applied, outcome.ConflictReason)
 					updates[i].ExpectedRevision++
@@ -276,11 +317,12 @@ func TestSmartScheduleRoutingDatabaseMatrix(t *testing.T) {
 					assert.False(t, outcome.RoutingChanged)
 					var current ChannelSmartScheduleRouteState
 					require.NoError(t, db.First(&current, rows[i].State.Id).Error)
-					assert.Equal(t, int64(2), current.Revision)
-					assert.Equal(t, int64(101), current.RollingStabilityUpdatedAt)
-					assert.Equal(t, updates[i].RollingStabilityScore, current.RollingStabilityScore)
-					assert.Equal(t, updates[i].RollingStabilitySampleCount, current.RollingStabilitySampleCount)
-					assert.Equal(t, encodedDetails, current.LastScheduleScoreDetails)
+					want := rows[i].State
+					want.Revision = 2
+					want.RollingStabilityUpdatedAt = 101
+					want.RollingStabilityScore = updates[i].RollingStabilityScore
+					want.RollingStabilitySampleCount = updates[i].RollingStabilitySampleCount
+					assert.Equal(t, want, current)
 				}
 				stale, err := ApplyChannelSmartScheduleRouteResults(updates)
 				require.NoError(t, err)

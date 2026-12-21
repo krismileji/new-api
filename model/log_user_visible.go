@@ -9,59 +9,16 @@ import (
 	"gorm.io/gorm"
 )
 
-type userVisibleLogQueryParams struct {
-	userID            *int
-	formatForUser     bool
-	logType           int
-	startTimestamp    int64
-	endTimestamp      int64
-	modelName         string
-	username          string
-	tokenName         string
-	startIdx          int
-	num               int
-	channel           int
-	group             string
-	requestID         string
-	upstreamRequestID string
-}
-
-func queryUserVisibleLogs(params userVisibleLogQueryParams) (logs []*Log, total int64, err error) {
-	tx := userVisibleLogs(LOG_DB)
-	if params.userID != nil {
-		tx = tx.Where("logs.user_id = ?", *params.userID)
-	}
-	if params.logType != LogTypeUnknown {
-		tx = tx.Where("logs.type = ?", params.logType)
-	}
-	if tx, err = applyExplicitLogTextFilter(tx, "logs.model_name", params.modelName); err != nil {
+// GetUserVisibleLogPage applies user-facing visibility to the administrator's
+// aggregate view, retaining the channel names needed by the table.
+func GetUserVisibleLogPage(filter LogFilter, startIdx, num int) (logs []*Log, total int64, err error) {
+	tx, err := filter.apply(userVisibleLogs(LOG_DB))
+	if err != nil {
 		return nil, 0, err
 	}
-	if tx, err = applyExplicitLogTextFilter(tx, "logs.username", params.username); err != nil {
-		return nil, 0, err
-	}
-	if params.tokenName != "" {
-		tx = tx.Where("logs.token_name = ?", params.tokenName)
-	}
-	if params.requestID != "" {
-		tx = tx.Where("logs.request_id = ?", params.requestID)
-	}
-	if params.upstreamRequestID != "" {
-		tx = tx.Where("logs.upstream_request_id = ?", params.upstreamRequestID)
-	}
-	if params.startTimestamp != 0 {
-		tx = tx.Where("logs.created_at >= ?", params.startTimestamp)
-	}
-	if params.endTimestamp != 0 {
-		tx = tx.Where("logs.created_at <= ?", params.endTimestamp)
-	}
-	if params.channel != 0 {
-		tx = tx.Where("logs.channel_id = ?", params.channel)
-	}
-	if params.group != "" {
-		tx = tx.Where("logs."+logGroupCol+" = ?", params.group)
-	}
-	if err = tx.Model(&Log{}).Limit(logSearchCountLimit).Count(&total).Error; err != nil {
+	if filter.SkipTotal {
+		total = -1
+	} else if err = tx.Model(&Log{}).Limit(logSearchCountLimit).Count(&total).Error; err != nil {
 		common.SysError("failed to count user logs: " + err.Error())
 		return nil, 0, errors.New("查询日志失败")
 	}
@@ -70,15 +27,12 @@ func queryUserVisibleLogs(params userVisibleLogQueryParams) (logs []*Log, total 
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		order = clickHouseLogOrder("logs.")
 	}
-	if err = tx.Order(order).Limit(params.num).Offset(params.startIdx).Find(&logs).Error; err != nil {
+	if err = tx.Order(order).Limit(num).Offset(startIdx).Find(&logs).Error; err != nil {
 		common.SysError("failed to search user logs: " + err.Error())
 		return nil, 0, errors.New("查询日志失败")
 	}
 
-	if params.formatForUser {
-		formatUserLogs(logs, params.startIdx)
-		return logs, total, nil
-	}
+	formatUserLogs(logs, startIdx)
 	if err = hydrateLogChannelNames(logs); err != nil {
 		return logs, total, err
 	}
@@ -106,28 +60,18 @@ func GetAllUserVisibleLogs(logType int, startTimestamp int64, endTimestamp int64
 // same row filtering and user-facing formatting as the self view. Channel
 // names are restored for the administrator's aggregate table.
 func GetAllUserVisibleLogsWithChannel(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, startIdx int, num int, channel int, group string, requestID string, upstreamRequestID string) (logs []*Log, total int64, err error) {
-	logs, total, err = queryUserVisibleLogs(userVisibleLogQueryParams{
-		formatForUser:     true,
-		logType:           logType,
-		startTimestamp:    startTimestamp,
-		endTimestamp:      endTimestamp,
-		modelName:         modelName,
-		username:          username,
-		tokenName:         tokenName,
-		startIdx:          startIdx,
-		num:               num,
-		channel:           channel,
-		group:             group,
-		requestID:         requestID,
-		upstreamRequestID: upstreamRequestID,
-	})
-	if err != nil {
-		return nil, 0, err
-	}
-	if err = hydrateLogChannelNames(logs); err != nil {
-		return logs, total, err
-	}
-	return logs, total, nil
+	return GetUserVisibleLogPage(LogFilter{
+		Type:              logType,
+		StartTimestamp:    startTimestamp,
+		EndTimestamp:      endTimestamp,
+		ModelName:         modelName,
+		Username:          username,
+		TokenName:         tokenName,
+		Channel:           channel,
+		Group:             group,
+		RequestId:         requestID,
+		UpstreamRequestId: upstreamRequestID,
+	}, startIdx, num)
 }
 
 // sumUsedQuotaFromQuery keeps aggregate statistics aligned with the log

@@ -44,6 +44,7 @@ import { api } from '@/lib/api'
 import { CommonLogsFilterBar } from '../common-logs-filter-bar'
 import { CompactDateTimeRangePicker } from '../compact-date-time-range-picker'
 import { LogsFilterToolbar } from '../logs-filter-toolbar'
+import { TaskLogsFilterBar } from '../task-logs-filter-bar'
 import { UsageLogsProvider } from '../usage-logs-provider'
 
 const captureDescriptor = Object.getOwnPropertyDescriptor(
@@ -58,19 +59,26 @@ beforeEach(() => {
   vi.spyOn(window, 'scrollTo').mockImplementation(() => {})
 })
 
-function Fixture() {
+function Fixture(props: { section: 'common' | 'task' | 'drawing' }) {
   const table = useReactTable({
     data: [],
     columns: [],
     getCoreRowModel: getCoreRowModel(),
   })
   return (
-    <UsageLogsProvider>
-      <CommonLogsFilterBar table={table} />
+    <UsageLogsProvider section={props.section}>
+      {props.section === 'common' ? (
+        <CommonLogsFilterBar table={table} />
+      ) : (
+        <TaskLogsFilterBar table={table} logCategory={props.section} />
+      )}
     </UsageLogsProvider>
   )
 }
-async function renderMobileFilter() {
+async function renderMobileFilter(
+  section: 'common' | 'task' | 'drawing' = 'common',
+  search = 'page=3&type=%5B%222%22%5D&group=default'
+) {
   const original = window.matchMedia
   vi.spyOn(window, 'matchMedia').mockImplementation((query) => ({
     ...original(query),
@@ -87,15 +95,13 @@ async function renderMobileFilter() {
   const logs = createRoute({
     getParentRoute: () => auth,
     path: '/usage-logs/$section',
-    component: Fixture,
+    component: () => <Fixture section={section} />,
     validateSearch: (search: Record<string, unknown>) => search,
   })
   const router = createRouter({
     routeTree: root.addChildren([auth.addChildren([logs])]),
     history: createMemoryHistory({
-      initialEntries: [
-        '/usage-logs/common?page=3&type=%5B%222%22%5D&group=default',
-      ],
+      initialEntries: [`/usage-logs/${section}?${search}`],
     }),
   })
   render(
@@ -123,6 +129,77 @@ afterEach(async () => {
   vi.useRealTimers()
   await i18next.changeLanguage('en')
 })
+
+it('keeps the export window aligned with the last search even when opened later', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.setSystemTime(new Date(2026, 8, 8, 12, 15))
+  await renderMobileFilter()
+  const user = userEvent.setup()
+  vi.setSystemTime(new Date(2026, 8, 8, 12, 25))
+  await user.click(screen.getByRole('button', { name: 'Export' }))
+  const dialog = await screen.findByRole('dialog', { name: 'Export logs' })
+  expect(
+    within(dialog).getByRole('button', {
+      name: '2026-09-08 12:00:00 ~ 2026-09-08 12:15:00',
+    })
+  ).toBeVisible()
+})
+
+it('moves the default 15-minute window forward on search without pinning it in the URL', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.setSystemTime(new Date(2026, 8, 8, 12, 15))
+  const router = await renderMobileFilter()
+  const user = userEvent.setup()
+  expect(
+    screen.getByRole('button', {
+      name: '2026-09-08 12:00:00 ~ 2026-09-08 12:15:00',
+    })
+  ).toBeVisible()
+
+  vi.setSystemTime(new Date(2026, 8, 8, 12, 25))
+  await user.click(screen.getByRole('button', { name: 'Search' }))
+  await waitFor(() =>
+    expect(router.state.location.search).toMatchObject({ page: 1 })
+  )
+  expect(router.state.location.search).not.toHaveProperty('startTime')
+  expect(router.state.location.search).not.toHaveProperty('endTime')
+  expect(
+    screen.getByRole('button', {
+      name: '2026-09-08 12:10:00 ~ 2026-09-08 12:25:00',
+    })
+  ).toBeVisible()
+  const start = new Date(2026, 8, 8, 12, 10).getTime() / 1000
+  const end = new Date(2026, 8, 8, 12, 25).getTime() / 1000
+  await waitFor(() =>
+    expect(api.get).toHaveBeenCalledWith(
+      expect.stringContaining(`start_timestamp=${start}&end_timestamp=${end}`)
+    )
+  )
+})
+
+it.each(['common', 'task', 'drawing'] as const)(
+  'resets an explicit %s range to the latest 15 minutes',
+  async (section) => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date(2026, 8, 8, 12, 15))
+    const user = userEvent.setup()
+    const router = await renderMobileFilter(
+      section,
+      'startTime=1000&endTime=2000'
+    )
+    await user.click(screen.getByRole('button', { name: 'Filter' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Filter' })
+    vi.setSystemTime(new Date(2026, 8, 8, 12, 35))
+    await user.click(within(dialog).getByRole('button', { name: 'Reset' }))
+    expect(
+      await screen.findByRole('button', {
+        name: '2026-09-08 12:20:00 ~ 2026-09-08 12:35:00',
+      })
+    ).toBeVisible()
+    expect(router.state.location.search).not.toHaveProperty('startTime')
+    expect(router.state.location.search).not.toHaveProperty('endTime')
+  }
+)
 
 it('applies the selected mobile date range directly and resets pagination while retaining filters', async () => {
   const router = await renderMobileFilter()

@@ -138,6 +138,34 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 			require.Equal(t, true, listed["success"])
 			assert.EqualValues(t, 2, listed["data"].(map[string]any)["total"])
 
+			for _, view := range []struct {
+				name    string
+				handler gin.HandlerFunc
+				role    int
+				filter  string
+			}{
+				{"all", GetAllLogs, common.RoleAdminUser, "&username=alice"},
+				{"user-visible", GetAllUserVisibleLogs, common.RoleAdminUser, "&username=alice"},
+				{"self", GetUserLogs, common.RoleCommonUser, ""},
+			} {
+				t.Run(view.name+" pagination", func(t *testing.T) {
+					page := query + view.filter + "&p=2&page_size=1"
+					counted := callLogHandler(t, view.handler, 1, view.role, page)[0]
+					require.Equal(t, true, counted["success"])
+					data := counted["data"].(map[string]any)
+					assert.EqualValues(t, 2, data["total"])
+					items := data["items"].([]any)
+					require.Len(t, items, 1)
+					assert.Equal(t, "a-1", items[0].(map[string]any)["request_id"])
+
+					skipped := callLogHandler(t, view.handler, 1, view.role, page+"&skip_total=1")[0]
+					require.Equal(t, true, skipped["success"])
+					withoutTotal := skipped["data"].(map[string]any)
+					assert.EqualValues(t, -1, withoutTotal["total"])
+					assert.Equal(t, items, withoutTotal["items"])
+				})
+			}
+
 			own := callLogHandler(t, ExportUserLogs, 1, common.RoleCommonUser, query)
 			require.Len(t, own, 3)
 			assert.Equal(t, []any{"a-2", "a-1"}, exportedRequestIds(own))

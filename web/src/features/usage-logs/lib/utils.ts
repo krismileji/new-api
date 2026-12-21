@@ -85,16 +85,9 @@ export function isPerCallBilling(modelPrice?: number): boolean {
   return (modelPrice ?? 0) > 0
 }
 
-/**
- * Get default time range (today 00:00:00 to now + 1 hour)
- */
 export function getDefaultTimeRange(): { start: Date; end: Date } {
-  const now = new Date()
-  const start = new Date(now)
-  start.setHours(0, 0, 0, 0)
-  const end = new Date(now.getTime() + 3600 * 1000) // +1 hour
-
-  return { start, end }
+  const end = new Date()
+  return { start: new Date(end.getTime() - 15 * 60 * 1000), end }
 }
 
 /**
@@ -273,6 +266,7 @@ export async function fetchLogsByCategory(
       columnFilters,
       scope,
     })
+    if (config.skipTotal) params.skip_total = 1
     if (scope === 'all') return await getAllLogs(params)
     if (scope === 'user-visible') return await getAllUserVisibleLogs(params)
     return await getUserLogs(params)

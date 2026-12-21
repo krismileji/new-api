@@ -36,16 +36,11 @@ type channelSmartScheduleRuntimeHealthSnapshot struct {
 	WindowComplete      bool
 }
 
-type channelSmartScheduleAdaptiveMetricReader func(
+type channelSmartScheduleWindowReader func(
 	ctx context.Context,
 	channelId int,
 	modelName string,
-	windowStart int64,
-	observationSince int64,
-	maxRequests int,
-	warningSeconds float64,
-	criticalSeconds float64,
-) (model.ChannelSmartScheduleAdaptiveHealthMetric, error)
+) (service.ChannelMonitorRedisRouteHealthWindow, bool, error)
 
 type channelSmartScheduleCooldownReader func(
 	ctx context.Context,
@@ -939,7 +934,7 @@ func refreshChannelSmartScheduleAdaptivePool(
 	expectedControlRevision string,
 	expectedDatabase any,
 ) (bool, error) {
-	return refreshChannelSmartScheduleAdaptivePoolWithMetricReader(
+	return refreshChannelSmartScheduleAdaptivePoolWithWindowReader(
 		ctx,
 		poolKey,
 		policy,
@@ -1011,39 +1006,80 @@ func mergeChannelSmartScheduleAdaptiveMetric(
 	})
 }
 
-func readChannelSmartScheduleAdaptiveRouteMetric(
+type channelSmartScheduleRefreshMetrics struct {
+	adaptive    model.ChannelSmartScheduleAdaptiveHealthMetric
+	performance model.ChannelSmartScheduleAdaptiveHealthMetric
+	stability   model.ChannelSmartScheduleAdaptiveHealthMetric
+}
+
+type channelSmartScheduleMetricWindows struct {
+	adaptiveStart    int64
+	performanceStart int64
+	stabilityStart   int64
+}
+
+func (windows channelSmartScheduleMetricWindows) metrics(
+	events []model.ChannelMonitorEvent,
+	policy *channelSmartSchedulePolicy,
+) channelSmartScheduleRefreshMetrics {
+	warning, critical := policy.AdaptiveSamplingFirstTokenWarningSeconds, policy.AdaptiveSamplingFirstTokenCriticalSeconds
+	return channelSmartScheduleRefreshMetrics{
+		adaptive: channelSmartScheduleRealtimeAdaptiveMetricFromEvents(
+			channelSmartScheduleEventsForWindow(events, windows.adaptiveStart, policy.AdaptiveSamplingWindowRequests),
+			warning, critical, policy.FirstTokenContext,
+		),
+		performance: channelSmartScheduleRealtimeAdaptiveMetricFromEvents(
+			channelSmartScheduleEventsForWindow(events, windows.performanceStart, 0),
+			warning, critical, policy.FirstTokenContext,
+		),
+		stability: channelSmartScheduleRealtimeAdaptiveMetricFromEvents(
+			channelSmartScheduleEventsForWindow(events, windows.stabilityStart, 0),
+			warning, critical, policy.FirstTokenContext,
+		),
+	}
+}
+
+func readChannelSmartScheduleRefreshMetrics(
 	ctx context.Context,
 	route model.ChannelSmartScheduleRoute,
-	windowStart int64,
-	observationSince int64,
-	maxRequests int,
-	warningSeconds float64,
-	criticalSeconds float64,
-	readMetric channelSmartScheduleAdaptiveMetricReader,
-	contextConfig ...*channelSmartScheduleFirstTokenContext,
-) (model.ChannelSmartScheduleAdaptiveHealthMetric, error) {
-	if readMetric == nil {
+	windows channelSmartScheduleMetricWindows,
+	policy *channelSmartSchedulePolicy,
+	readWindow channelSmartScheduleWindowReader,
+	redisEventSequence int64,
+) (channelSmartScheduleRefreshMetrics, error) {
+	start := min(windows.adaptiveStart, windows.performanceStart, windows.stabilityStart)
+	// Queued refreshes apply the request limit after merging all members.
+	if readWindow == nil {
 		events, _, err := channelSmartScheduleSchedulingRouteRealtimeEvents(
-			ctx, route, windowStart, observationSince, maxRequests,
+			ctx, route, start, route.SharedSamples.ObservationSince, 0,
 		)
 		if err != nil {
-			return model.ChannelSmartScheduleAdaptiveHealthMetric{}, err
+			return channelSmartScheduleRefreshMetrics{}, err
 		}
-		return channelSmartScheduleRealtimeAdaptiveMetricFromEvents(events, warningSeconds, criticalSeconds, contextConfig...), nil
+		return windows.metrics(events, policy), nil
 	}
+	// Redis event refreshes limit each member separately. Consume one snapshot
+	// per member and discard its samples before moving on to the next.
 	memberIDs := route.LogicalMemberIds
 	if len(memberIDs) == 0 {
 		memberIDs = []int{route.ChannelId}
 	}
-	combined := model.ChannelSmartScheduleAdaptiveHealthMetric{}
+	var combined channelSmartScheduleRefreshMetrics
 	for _, channelID := range memberIDs {
-		metric, err := readMetric(
-			ctx, channelID, route.Model, windowStart, observationSince, maxRequests, warningSeconds, criticalSeconds,
-		)
+		window, available, err := readWindow(ctx, channelID, route.Model)
 		if err != nil {
-			return model.ChannelSmartScheduleAdaptiveHealthMetric{}, err
+			return channelSmartScheduleRefreshMetrics{}, err
 		}
-		mergeChannelSmartScheduleAdaptiveMetric(&combined, metric)
+		if !available {
+			continue
+		}
+		events := channelSmartScheduleRedisWindowEvents(
+			window, channelID, route.Model, start, route.SharedSamples.ObservationSince, 0, redisEventSequence,
+		)
+		metrics := windows.metrics(events, policy)
+		mergeChannelSmartScheduleAdaptiveMetric(&combined.adaptive, metrics.adaptive)
+		mergeChannelSmartScheduleAdaptiveMetric(&combined.performance, metrics.performance)
+		mergeChannelSmartScheduleAdaptiveMetric(&combined.stability, metrics.stability)
 	}
 	return combined, nil
 }
@@ -1104,13 +1140,13 @@ func channelSmartScheduleLocalAdaptiveMetric(
 	return metric, err
 }
 
-func refreshChannelSmartScheduleAdaptivePoolWithMetricReader(
+func refreshChannelSmartScheduleAdaptivePoolWithWindowReader(
 	ctx context.Context,
 	poolKey channelSmartScheduleRoutePoolKey,
 	policy channelSmartSchedulePolicy,
 	expectedControlRevision string,
 	expectedDatabase any,
-	readMetric channelSmartScheduleAdaptiveMetricReader,
+	readWindow channelSmartScheduleWindowReader,
 	readCooldown channelSmartScheduleCooldownReader,
 	effectAt int64,
 	redisEventSequence int64,
@@ -1121,25 +1157,37 @@ func refreshChannelSmartScheduleAdaptivePoolWithMetricReader(
 		(!softRoutingEnabled && !policy.StabilityEnabled) {
 		return false, nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	unlock, err := lockChannelSmartScheduleAdaptivePool(ctx, expectedDatabase, poolKey)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+	if expectedDatabase != model.DB {
+		return false, nil
+	}
 	routes, err := model.GetChannelSmartScheduleRoutePoolForRefresh(ctx, poolKey.group, poolKey.model)
 	if err != nil || len(routes) == 0 {
 		return false, err
 	}
-	physicalRoutes := append([]model.ChannelSmartScheduleRoute(nil), routes...)
-	physicalRouteByChannel := make(map[int]model.ChannelSmartScheduleRoute, len(physicalRoutes))
-	for _, route := range physicalRoutes {
+	physicalRouteByChannel := make(map[int]model.ChannelSmartScheduleRoute, len(routes))
+	for _, route := range routes {
 		physicalRouteByChannel[route.ChannelId] = route
 	}
 	routes, err = model.CoalesceChannelSmartScheduleSchedulingRoutes(routes, expectedControlRevision)
 	if err != nil {
 		return false, err
 	}
+	channelIDs := make([]int, 0, len(routes))
 	for _, route := range routes {
 		if route.LogicalChannelId <= 0 && route.State.Id == 0 {
 			return false, nil
 		}
+		channelIDs = append(channelIDs, route.ChannelId)
 	}
-	economicSnapshot, err := model.GetChannelSmartScheduleEconomicSnapshotForRefresh(ctx)
+	economicSnapshot, err := model.GetChannelSmartScheduleEconomicSnapshotForRefresh(ctx, channelIDs...)
 	if err != nil {
 		return false, err
 	}
@@ -1185,55 +1233,26 @@ func refreshChannelSmartScheduleAdaptivePoolWithMetricReader(
 		if !route.State.Participates() {
 			continue
 		}
-		metric, err := readChannelSmartScheduleAdaptiveRouteMetric(
-			ctx, route,
-			adaptiveWindowStart,
-			route.SharedSamples.ObservationSince,
-			policy.AdaptiveSamplingWindowRequests,
-			policy.AdaptiveSamplingFirstTokenWarningSeconds,
-			policy.AdaptiveSamplingFirstTokenCriticalSeconds,
-			readMetric,
-			policy.FirstTokenContext,
-		)
-		if err != nil {
-			return false, err
-		}
-		performanceMetric, err := readChannelSmartScheduleAdaptiveRouteMetric(
-			ctx, route,
-			performanceWindowStart,
-			route.SharedSamples.ObservationSince,
-			0,
-			policy.AdaptiveSamplingFirstTokenWarningSeconds,
-			policy.AdaptiveSamplingFirstTokenCriticalSeconds,
-			readMetric,
-			policy.FirstTokenContext,
-		)
-		if err != nil {
-			return false, err
-		}
 		routeStabilityWindowStart := stabilityWindowStart
 		if route.State.StabilityState == model.ChannelSmartScheduleStabilityProbing &&
 			route.State.StabilitySince > routeStabilityWindowStart {
 			routeStabilityWindowStart = route.State.StabilitySince
 		}
-		stabilityMetric, err := readChannelSmartScheduleAdaptiveRouteMetric(
-			ctx, route,
-			routeStabilityWindowStart,
-			route.SharedSamples.ObservationSince,
-			0,
-			policy.AdaptiveSamplingFirstTokenWarningSeconds,
-			policy.AdaptiveSamplingFirstTokenCriticalSeconds,
-			readMetric,
-			policy.FirstTokenContext,
-		)
+		windows := channelSmartScheduleMetricWindows{
+			adaptiveStart:    adaptiveWindowStart,
+			performanceStart: performanceWindowStart,
+			stabilityStart:   routeStabilityWindowStart,
+		}
+		metrics, err := readChannelSmartScheduleRefreshMetrics(ctx, route, windows, &policy, readWindow, redisEventSequence)
 		if err != nil {
 			return false, err
 		}
+		performanceMetric, stabilityMetric := metrics.performance, metrics.stability
 		stabilityAvailableByChannel[route.ChannelId] = stabilityMetric.RequestCount > 0
 		performanceMetric.RequestCount = stabilityMetric.RequestCount
 		performanceMetric.LastUsedTime = max(performanceMetric.LastUsedTime, stabilityMetric.LastUsedTime)
 		metricByChannel[route.ChannelId] = performanceMetric
-		healthByChannel[route.ChannelId] = channelSmartScheduleEvaluateHealth(route.State, metric, policy)
+		healthByChannel[route.ChannelId] = channelSmartScheduleEvaluateHealth(route.State, metrics.adaptive, policy)
 		rolling := &channelSmartSchedulePerformance{
 			StabilitySuccessCount:                stabilityMetric.StabilitySuccessCount,
 			StabilityFailureCount:                stabilityMetric.StabilityFailureCount,
@@ -1759,6 +1778,9 @@ func refreshChannelSmartScheduleAdaptivePoolWithMetricReader(
 		}
 		updates = append(updates, update)
 	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	if !hasChanges || expectedDatabase != model.DB {
 		if redisEventSequence > 0 && expectedDatabase == model.DB {
 			// Physical rows alone cannot verify a logical group's overlays.
@@ -1773,7 +1795,7 @@ func refreshChannelSmartScheduleAdaptivePoolWithMetricReader(
 		}
 		return false, nil
 	}
-	projectedUpdates := make([]model.ChannelSmartScheduleRouteResultUpdate, 0, len(physicalRoutes))
+	projectedUpdates := make([]model.ChannelSmartScheduleRouteResultUpdate, 0, len(physicalRouteByChannel))
 	for index, route := range routes {
 		update := updates[index]
 		if route.LogicalChannelId <= 0 {

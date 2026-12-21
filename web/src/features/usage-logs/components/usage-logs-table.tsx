@@ -35,7 +35,6 @@ import { useMediaQuery } from '@/hooks'
 import { useTableUrlState } from '@/hooks/use-table-url-state'
 import { createServerError } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
-import { useAuthStore } from '@/stores/auth-store'
 
 import {
   DEFAULT_LOGS_DATA,
@@ -50,7 +49,7 @@ import type { LogCategory } from '../types'
 import { CommonLogsFilterBar } from './common-logs-filter-bar'
 import { TaskLogsFilterBar } from './task-logs-filter-bar'
 import { UsageLogsMobileList } from './usage-logs-mobile-card'
-import { useLogsViewScope, type LogsViewAccess } from './usage-logs-provider'
+import { useLogSearch, type LogsViewAccess } from './usage-logs-provider'
 
 const route = getRouteApi('/_authenticated/usage-logs/$section')
 
@@ -93,11 +92,18 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
     () => (logCategory === 'common' ? 'py-2' : 'py-3.5'),
     [logCategory]
   )
-  const { viewScope, isAdminView, isRootView, isAllUsersView, viewAccess } =
-    useLogsViewScope()
   const isMobile = useMediaQuery('(max-width: 640px)')
-  const searchParams = route.useSearch()
-  const userId = useAuthStore((state) => state.auth.user?.id)
+  const {
+    isAdminView,
+    isRootView,
+    isAllUsersView,
+    viewScope,
+    viewAccess,
+    userId,
+    searchParams,
+    searchKey,
+    applyingFilters,
+  } = useLogSearch()
   const { data: showBillingSource = false } = useQuery({
     queryKey: ['usage-log-billing-source', isAllUsersView, userId],
     enabled: logCategory === 'common' && userId != null,
@@ -165,36 +171,53 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
   })
 
   const { data, isLoading, isFetching } = useQuery({
+    enabled: !applyingFilters,
+    ...(logCategory === 'common' && { staleTime: 0 }),
     queryKey: [
       'logs',
       logCategory,
-      viewAccess,
+      ...searchKey,
       pagination.pageIndex + 1,
       pagination.pageSize,
-      columnFilters,
-      searchParams,
-      t,
     ],
-    queryFn: async () => {
+    queryFn: async ({ client }) => {
+      const totalKey = ['usage-logs-total', ...searchKey]
+      const knownTotal =
+        logCategory === 'common'
+          ? client.getQueryData<number>(totalKey)
+          : undefined
       const result = await fetchLogsByCategory({
         logCategory,
+        skipTotal: knownTotal !== undefined,
         scope: viewScope,
         page: pagination.pageIndex + 1,
         pageSize: pagination.pageSize,
         searchParams,
-        columnFilters,
+        // The table syncs its column filters from the URL after navigation.
+        // Use the URL directly so a previous page cannot override new filters.
+        columnFilters: [],
       })
 
       if (!result?.success) {
         throw createServerError(result, t('Failed to load logs'))
       }
 
-      return result.data || DEFAULT_LOGS_DATA
+      if (!result.data) return DEFAULT_LOGS_DATA
+      if (logCategory === 'common') {
+        if (result.data.total === -1 && knownTotal !== undefined) {
+          return { ...result.data, total: knownTotal }
+        }
+        if (result.data.total >= 0) {
+          client.setQueryData(totalKey, result.data.total)
+        }
+      }
+      return result.data
     },
     placeholderData: (previousData, previousQuery) => {
       if (
         previousQuery?.queryKey[1] === logCategory &&
-        previousQuery.queryKey[2] === viewAccess
+        previousQuery.queryKey[2] === viewAccess &&
+        previousQuery.queryKey[3] === userId
       ) {
         return previousData
       }
@@ -203,7 +226,12 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
   })
 
   const logs = data?.items || []
-  const columns = useColumnsByCategory(logCategory, viewScope, isRootView, showBillingSource)
+  const columns = useColumnsByCategory(
+    logCategory,
+    viewScope,
+    isRootView,
+    showBillingSource
+  )
   const isLoadingData = isLoading || (isFetching && !data)
 
   const { table } = useDataTable({

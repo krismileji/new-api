@@ -199,8 +199,9 @@ function UsageLogsContent() {
 }
 
 export function UsageLogs() {
+  const { section } = route.useParams()
   return (
-    <UsageLogsProvider>
+    <UsageLogsProvider section={section}>
       <UsageLogsContent />
     </UsageLogsProvider>
   )

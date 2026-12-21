@@ -14,6 +14,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func healthyScheduleWindow(at int64, firstTokenMs, tps float64) service.ChannelMonitorRedisRouteHealthWindow {
+	samples := make([]service.ChannelMonitorRedisRouteHealthSample, 2)
+	for i := range samples {
+		samples[i] = service.ChannelMonitorRedisRouteHealthSample{
+			EventID: fmt.Sprintf("success-%d", i), EventSequence: uint64(i + 1), OccurredAt: at,
+			Source: model.ChannelMonitorEventSourceBusiness, Outcome: model.ChannelMonitorEventOutcomeSuccess,
+			SchedulingEligible: true, RequestDispatched: true, FirstTokenMs: &firstTokenMs, TPS: &tps,
+		}
+	}
+	return service.ChannelMonitorRedisRouteHealthWindow{Samples: samples}
+}
+
 func TestRedisAdaptiveRefreshQueuesReplayWhileFullScheduleRuns(t *testing.T) {
 	setupChannelMonitorControllerTestDB(t)
 	useChannelMonitorOptionMap(t, map[string]string{
@@ -227,18 +239,16 @@ func TestRedisAdaptiveRefreshPropagatesCooldownReadError(t *testing.T) {
 		channelMonitorSmartScheduleApplyPriorityWeight, []string{"model-a"}, 2, 80, 30,
 	).policy()
 	readErr := errors.New("redis cooldown read failed")
-	metricCalled := false
-	conflict, err := refreshChannelSmartScheduleAdaptivePoolWithMetricReader(
+	windowCalled := false
+	conflict, err := refreshChannelSmartScheduleAdaptivePoolWithWindowReader(
 		context.Background(),
 		channelSmartScheduleRoutePoolKey{group: "vip", model: "model-a"},
 		policy,
 		"revision",
 		model.DB,
-		func(
-			context.Context, int, string, int64, int64, int, float64, float64,
-		) (model.ChannelSmartScheduleAdaptiveHealthMetric, error) {
-			metricCalled = true
-			return model.ChannelSmartScheduleAdaptiveHealthMetric{}, nil
+		func(context.Context, int, string) (service.ChannelMonitorRedisRouteHealthWindow, bool, error) {
+			windowCalled = true
+			return service.ChannelMonitorRedisRouteHealthWindow{}, false, nil
 		},
 		func(context.Context, int, string) (int64, error) {
 			return 0, readErr
@@ -248,7 +258,7 @@ func TestRedisAdaptiveRefreshPropagatesCooldownReadError(t *testing.T) {
 	)
 	assert.ErrorIs(t, err, readErr)
 	assert.False(t, conflict)
-	assert.False(t, metricCalled)
+	assert.False(t, windowCalled)
 }
 
 func TestRedisRuntimeWindowDoesNotReadFutureSequenceSamples(t *testing.T) {
@@ -276,6 +286,69 @@ func TestRedisRuntimeWindowDoesNotReadFutureSequenceSamples(t *testing.T) {
 	events := channelSmartScheduleRedisWindowEvents(window, 7, "model-a", 100, 0, 10, 11)
 	require.Len(t, events, 2)
 	assert.Equal(t, []uint64{10, 11}, []uint64{events[0].EventSequence, events[1].EventSequence})
+}
+
+func TestAdaptiveRefreshUsesIndependentWindowsAndReadsNewSamplesNextRound(t *testing.T) {
+	setupChannelMonitorControllerTestDB(t)
+	now := common.GetTimestamp()
+	projection, err := service.NewChannelMonitorRedisRouteHealthProjectionForClient(common.RDB)
+	require.NoError(t, err)
+	route := model.ChannelSmartScheduleRoute{Model: "model-a", LogicalMemberIds: []int{7, 8, 9}}
+	route.SharedSamples.ObservationSince = now - 60
+	policy := channelSmartSchedulePolicy{AdaptiveSamplingWindowRequests: 1}
+	windows := channelSmartScheduleMetricWindows{
+		adaptiveStart: now - 10, performanceStart: now - 90, stabilityStart: now - 20,
+	}
+	samples := []struct {
+		channelID int
+		at        int64
+		outcome   model.ChannelMonitorEventOutcome
+	}{
+		{7, now - 61, model.ChannelMonitorEventOutcomeFailure},
+		{7, now - 60, model.ChannelMonitorEventOutcomeSuccess},
+		{7, now - 20, model.ChannelMonitorEventOutcomeFailure},
+		{7, now - 5, model.ChannelMonitorEventOutcomeFailure},
+		{7, now - 4, model.ChannelMonitorEventOutcomeSuccess},
+		{8, now - 3, model.ChannelMonitorEventOutcomeSuccess},
+		{8, now - 2, model.ChannelMonitorEventOutcomeFailure},
+		{7, now - 1, model.ChannelMonitorEventOutcomeFailure},
+	}
+	events := make([]model.ChannelMonitorEvent, len(samples))
+	for i, sample := range samples {
+		events[i] = model.NewChannelMonitorEvent(sample.channelID, model.ChannelMonitorEventSourceBusiness, sample.outcome, sample.at)
+		events[i].ModelName = route.Model
+		events[i].EventSequence = uint64(i + 1)
+		events[i].RequestDispatched = true
+	}
+	require.NoError(t, projection.Write(t.Context(), events[:7]))
+
+	// The seventh event is already projected, but was not yet visible at sequence 6.
+	first, err := readChannelSmartScheduleRefreshMetrics(t.Context(), route, windows, &policy, service.GetChannelMonitorRedisRouteHealthWindow, 6)
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), first.adaptive.RequestCount, "one latest sample from each active member")
+	assert.Zero(t, first.adaptive.FailureCount)
+	assert.Equal(t, int64(5), first.performance.RequestCount, "observation start limits the performance window")
+	assert.Equal(t, int64(4), first.stability.RequestCount)
+	assert.Equal(t, int64(2), first.stability.StabilityFailureCount)
+
+	// Queued refreshes cap the shared sample set after merging members.
+	queued, err := readChannelSmartScheduleRefreshMetrics(t.Context(), route, windows, &policy, nil, 0)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), queued.adaptive.RequestCount)
+	assert.Equal(t, int64(1), queued.adaptive.FailureCount)
+	assert.Equal(t, int64(6), queued.performance.RequestCount)
+
+	require.NoError(t, projection.Write(t.Context(), events[7:]))
+	second, err := readChannelSmartScheduleRefreshMetrics(t.Context(), route, windows, &policy, service.GetChannelMonitorRedisRouteHealthWindow, 8)
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), second.adaptive.FailureCount)
+	assert.Equal(t, int64(7), second.performance.RequestCount)
+	assert.Equal(t, int64(6), second.stability.RequestCount)
+
+	// An unavailable member contributes nothing, but a failed read must reject partial scores.
+	require.NoError(t, common.RDB.Set(t.Context(), service.ChannelMonitorRedisRouteHealthWindowKey(9, route.Model), "wrong type", 0).Err())
+	_, err = readChannelSmartScheduleRefreshMetrics(t.Context(), route, windows, &policy, service.GetChannelMonitorRedisRouteHealthWindow, 8)
+	assert.Error(t, err)
 }
 
 func TestRedisRuntimeWindowExcludesClientErrorsFromSmartScheduleSamples(t *testing.T) {

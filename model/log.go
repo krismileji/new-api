@@ -607,6 +607,7 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 // by user ID before applying these filters.
 type LogFilter struct {
 	Type              int
+	SkipTotal         bool // List clients reusing a previous count receive total=-1.
 	StartTimestamp    int64
 	EndTimestamp      int64
 	ModelName         string
@@ -658,8 +659,9 @@ func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int
 	if err != nil {
 		return nil, 0, err
 	}
-	err = tx.Model(&Log{}).Count(&total).Error
-	if err != nil {
+	if filter.SkipTotal {
+		total = -1
+	} else if err = tx.Model(&Log{}).Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
 	order := "logs.created_at desc, logs.id desc"
@@ -689,8 +691,9 @@ func GetUserLogs(userId int, filter LogFilter, startIdx int, num int) (logs []*L
 	if err != nil {
 		return nil, 0, err
 	}
-	err = tx.Model(&Log{}).Limit(logSearchCountLimit).Count(&total).Error
-	if err != nil {
+	if filter.SkipTotal {
+		total = -1
+	} else if err = tx.Model(&Log{}).Limit(logSearchCountLimit).Count(&total).Error; err != nil {
 		common.SysError(common.LogText("failed to count user logs: %s", err.Error()))
 		return nil, 0, common.NewMessage("Failed to query logs")
 	}

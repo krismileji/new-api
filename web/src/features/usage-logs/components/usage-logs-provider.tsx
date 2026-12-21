@@ -17,13 +17,23 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 /* eslint-disable react-refresh/only-export-components */
-import { createContext, useContext, useState, type ReactNode } from 'react'
+import { getRouteApi } from '@tanstack/react-router'
+import {
+  createContext,
+  useContext,
+  useMemo,
+  useState,
+  type ReactNode,
+} from 'react'
 
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { getLogsViewCapabilities, resolveLogsViewScope } from '../lib/scope'
+import { getDefaultTimeRange } from '../lib/utils'
 import type { ChannelAffinityInfo, LogsViewScope } from '../types'
+
+const route = getRouteApi('/_authenticated/usage-logs/$section')
 
 export type LogsViewAccess = 'self' | 'user-visible' | 'admin' | 'root'
 
@@ -37,6 +47,10 @@ export function resolveLogsViewAccess(
 }
 
 interface UsageLogsContextValue {
+  recentRange: ReturnType<typeof getDefaultTimeRange>
+  applyingFilters: boolean
+  applyFilters: (navigation: Promise<void>) => Promise<void>
+  refreshCount: number
   selectedUserId: number | null
   setSelectedUserId: (userId: number | null) => void
   userInfoDialogOpen: boolean
@@ -55,7 +69,10 @@ const UsageLogsContext = createContext<UsageLogsContextValue | undefined>(
   undefined
 )
 
-export function UsageLogsProvider({ children }: { children: ReactNode }) {
+export function UsageLogsProvider(props: {
+  children: ReactNode
+  section?: string
+}) {
   const [selectedUserId, setSelectedUserId] = useState<number | null>(null)
   const [userInfoDialogOpen, setUserInfoDialogOpen] = useState(false)
   const [affinityTarget, setAffinityTarget] =
@@ -63,10 +80,33 @@ export function UsageLogsProvider({ children }: { children: ReactNode }) {
   const [affinityDialogOpen, setAffinityDialogOpen] = useState(false)
   const [sensitiveVisible, setSensitiveVisible] = useState(true)
   const [viewScope, setViewScope] = useState<LogsViewScope>('all')
+  const [refreshCount, setRefreshCount] = useState(0)
+  const [applyingFilters, setApplyingFilters] = useState(false)
+  // Keep the list, totals and export on the same window while paging.
+  const recentRange = useMemo(getDefaultTimeRange, [
+    props.section,
+    viewScope,
+    refreshCount,
+  ])
+
+  // Don't fetch the previous page with a new time window while routing.
+  async function applyFilters(navigation: Promise<void>) {
+    setApplyingFilters(true)
+    try {
+      await navigation
+      setRefreshCount((count) => count + 1)
+    } finally {
+      setApplyingFilters(false)
+    }
+  }
 
   return (
     <UsageLogsContext.Provider
       value={{
+        recentRange,
+        applyingFilters,
+        applyFilters,
+        refreshCount,
         selectedUserId,
         setSelectedUserId,
         userInfoDialogOpen,
@@ -81,7 +121,7 @@ export function UsageLogsProvider({ children }: { children: ReactNode }) {
         setViewScope,
       }}
     >
-      {children}
+      {props.children}
     </UsageLogsContext.Provider>
   )
 }
@@ -92,6 +132,33 @@ export function useUsageLogsContext() {
     throw new Error('useUsageLogsContext must be used within UsageLogsProvider')
   }
   return context
+}
+
+export function useLogSearchParams() {
+  // Pagination belongs to the list only. Totals and export share the filters.
+  const { page: _page, pageSize: _pageSize, ...search } = route.useSearch()
+  const { recentRange } = useUsageLogsContext()
+  if (search.startTime != null || search.endTime != null) return search
+  return {
+    ...search,
+    startTime: recentRange.start.getTime(),
+    endTime: recentRange.end.getTime(),
+  }
+}
+
+export function useLogSearch() {
+  const { refreshCount, recentRange, applyingFilters } = useUsageLogsContext()
+  const scope = useLogsViewScope()
+  const userId = useAuthStore((state) => state.auth.user?.id)
+  const searchParams = useLogSearchParams()
+  const searchKey = [
+    scope.viewAccess,
+    userId,
+    recentRange.end.getTime(),
+    refreshCount,
+    searchParams,
+  ] as const
+  return { ...scope, userId, applyingFilters, searchParams, searchKey }
 }
 
 /** Resolves the requested scope and its independent data/UI capabilities. */
