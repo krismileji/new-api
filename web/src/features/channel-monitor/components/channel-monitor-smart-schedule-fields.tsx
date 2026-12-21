@@ -241,8 +241,8 @@ function ChannelMonitorRateLimitCooldownField(props: {
             </InputGroup>
           </FormControl>
           <FormDescription>
-            上游返回 429 后临时停止该渠道对应模型进入新请求；到期自动恢复，0
-            秒表示关闭
+            冷却期间，新请求优先避开该渠道的对应模型，到期自动恢复。0
+            秒表示关闭冷却
           </FormDescription>
           <FormMessage />
         </FormItem>
@@ -346,8 +346,8 @@ export function ChannelMonitorSmartScheduleFields(
         <FieldLegend variant='label'>429 限流处理（全局）</FieldLegend>
         <div className='flex items-center justify-between gap-4'>
           <FieldDescription>
-            所有匹配智能调度策略的分组统一使用；当前请求先保持原物理渠道和原 Key
-            重试，新请求按冷却时间避让
+            所有匹配智能调度策略的分组共用此设置。当前请求在原物理渠道用原 Key
+            重试，重试次数用尽后仍收到 429 才触发冷却。
           </FieldDescription>
           <Switch
             checked={retryEnabled}
@@ -374,7 +374,7 @@ export function ChannelMonitorSmartScheduleFields(
             max={MAX_SMART_SCHEDULE_RATE_LIMIT_RETRY_COUNT}
             unit='次'
             disabled={!retryEnabled}
-            description='0 表示关闭；次数用尽后按普通预算切换备用'
+            description='设为 0 次时，首次收到 429 即触发冷却'
           />
           <ChannelMonitorSmartScheduleRealtimeStorageField
             form={props.form}

@@ -268,8 +268,18 @@ func TestHTTPRateLimitSameCredentialRetry(t *testing.T) {
 		t.Fatalf("unsupported test dialect %q", dialect)
 	}
 	db := modelManagementDB(t, dialect, dsn)
+	if dialect == "sqlite" {
+		// Serialize the monitor's background writes with fixture cleanup.
+		sqlDB, err := db.DB()
+		require.NoError(t, err)
+		sqlDB.SetMaxOpenConns(1)
+	}
 	t.Setenv(model.ChannelLogicalGroupGlobalEnableEnv, "true")
-	require.NoError(t, db.AutoMigrate(&model.ChannelRatioMonitor{}, &model.ChannelSmartScheduleRouteState{}, &model.Token{}, &model.Log{}, &model.ChannelLogicalGroup{}, &model.ChannelLogicalGroupMember{}))
+	require.NoError(t, db.AutoMigrate(
+		&model.ChannelRatioMonitor{}, &model.ChannelSmartScheduleRouteState{}, &model.ChannelGroupMonitorConfig{},
+		&model.ChannelDailyCost{}, &model.ChannelDailyAPIKeyCost{}, &model.Token{}, &model.Log{},
+		&model.ChannelLogicalGroup{}, &model.ChannelLogicalGroupMember{},
+	))
 	// Save and reload the single global policy, including explicit zero values.
 	for _, count := range []int{0, 2} {
 		current, err := loadChannelMonitorSettings(context.Background())
@@ -300,6 +310,19 @@ func TestHTTPRateLimitSameCredentialRetry(t *testing.T) {
 		model.InitChannelCache()
 	})
 	constant.ErrorLogEnabled, common.LogConsumeEnabled, constant.CountToken = false, false, false
+	setupChannelSmartScheduleNotificationRedis(t)
+	oldRedis, oldClient := common.RedisEnabled, common.RDB
+	common.RedisEnabled, common.RDB = true, common.RDBMonitorWrite
+	t.Cleanup(func() {
+		service.StopChannelRateLimitCooldownRedisSync()
+		common.RedisEnabled, common.RDB = oldRedis, oldClient
+	})
+	// Drain the writer in attempt order before checking the monitor events.
+	t.Setenv("CHANNEL_MONITOR_EVENT_WRITER_WORKERS", "1")
+	writer, err := service.StartChannelMonitorEventWriter()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, writer.Stop(context.Background())) })
+	wantProtection := make(map[string][]bool)
 	operation_setting.GetChannelAffinitySetting().Enabled = false
 	operation_setting.AutomaticRetryStatusCodeRanges = []operation_setting.StatusCodeRange{{Start: 429, End: 429}}
 	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"rate-limit-cache-model":0}`))
@@ -316,10 +339,14 @@ func TestHTTPRateLimitSameCredentialRetry(t *testing.T) {
 			logical           bool
 			limitRPM          bool
 			task              bool
+			noRateLimitRetry  bool
+			wantProtection    []bool
 		}{
-			{name: "recovers in place", failures: 1, want: []string{"Bearer key-a", "Bearer key-a"}},
-			{name: "exhausts same-channel budget", failures: 3, retries: 1, want: []string{"Bearer key-a", "Bearer key-a", "Bearer key-a", "Bearer backup"}},
-			{name: "ordinary budget exhausted", failures: 3, want: []string{"Bearer key-a", "Bearer key-a", "Bearer key-a"}},
+			{name: "recovers in place", failures: 1, want: []string{"Bearer key-a", "Bearer key-a"}, wantProtection: []bool{false}},
+			{name: "exhausts same-channel budget", failures: 3, retries: 1, want: []string{"Bearer key-a", "Bearer key-a", "Bearer key-a", "Bearer backup"}, wantProtection: []bool{false, false, true}},
+			{name: "ordinary budget exhausted", failures: 3, want: []string{"Bearer key-a", "Bearer key-a", "Bearer key-a"}, wantProtection: []bool{false, false, true}},
+			{name: "same-channel retry disabled", noRateLimitRetry: true, failures: 1, want: []string{"Bearer key-a"}, wantProtection: []bool{true}},
+			{name: "task returns 502 after 429", task: true, want: []string{"Bearer key-a", "Bearer key-a"}, wantProtection: []bool{false, true}},
 			{name: "disabled original key", failures: 1, retries: 1, want: []string{"Bearer key-a", "Bearer backup"}, invalidate: true},
 			{name: "logical group keeps original member", failures: 1, want: []string{"Bearer key-a", "Bearer key-a"}, logical: true},
 			{name: "RPM full without ordinary budget", failures: 1, want: []string{"Bearer key-a"}, limitRPM: true},
@@ -332,10 +359,14 @@ func TestHTTPRateLimitSameCredentialRetry(t *testing.T) {
 				common.RetryTimes = tc.retries
 				policy := channelSmartScheduleTestGroupPolicy("default", channelMonitorSmartScheduleStrategySmart, false, channelMonitorSmartScheduleApplyPriorityWeight, []string{"rate-limit-cache-model"}, 5, 80, 30)
 				policy.FastFailureSameChannelRetryCount = common.GetPointer(0)
+				retryCount := "2"
+				if tc.noRateLimitRetry {
+					retryCount = "0"
+				}
 				useChannelMonitorOptionMap(t, map[string]string{
 					channelMonitorSmartScheduleEnabledOption:             "true",
 					channelMonitorSmartScheduleGroupPoliciesOption:       channelSmartScheduleTestGroupPoliciesJSON(t, policy),
-					channelMonitorSmartScheduleRateLimitRetryCountOption: "2",
+					channelMonitorSmartScheduleRateLimitRetryCountOption: retryCount,
 					channelMonitorSmartScheduleRateLimitRetryDelayOption: "0",
 					channelMonitorChannelConcurrencyWaitSecondsOption:    "0",
 				})
@@ -351,9 +382,9 @@ func TestHTTPRateLimitSameCredentialRetry(t *testing.T) {
 					assert.Equal(t, "existing-cache", body["prompt_cache_key"])
 					w.Header().Set("Content-Type", "application/json")
 					if len(credentials) <= tc.failures {
-						// The cooldown affects new requests, not this request's pending retry.
-						service.StartChannelRateLimitCooldown(channels[0].Id, "rate-limit-cache-model", 30)
-						if len(credentials) == 1 {
+						// A separate request's cooldown must not cancel a pending retry.
+						if len(credentials) == 1 && (tc.logical || tc.invalidate || tc.limitRPM) {
+							service.StartChannelRateLimitCooldown(channels[0].Id, "rate-limit-cache-model", 30)
 							newContext, _ := gin.CreateTestContext(httptest.NewRecorder())
 							selected, _, err := service.CacheGetRandomSatisfiedChannel(&service.RetryParam{Ctx: newContext, TokenGroup: "default", ModelName: "rate-limit-cache-model", RequestPath: "/v1/chat/completions"})
 							assert.NoError(t, err)
@@ -416,10 +447,15 @@ func TestHTTPRateLimitSameCredentialRetry(t *testing.T) {
 					}
 				})
 				model.InitChannelCache()
+				t.Cleanup(func() { require.NoError(t, service.FlushChannelDailyCostEvents()) })
 				recorder := httptest.NewRecorder()
 				c, _ := gin.CreateTestContext(recorder)
 				c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"rate-limit-cache-model","prompt_cache_key":"existing-cache","messages":[{"role":"user","content":"hello"}]}`))
 				c.Request.Header.Set("Content-Type", "application/json")
+				c.Set(common.RequestIdKey, t.Name())
+				if tc.wantProtection != nil {
+					wantProtection[t.Name()] = tc.wantProtection
+				}
 				common.SetContextKey(c, constant.ContextKeyUserId, user.Id)
 				common.SetContextKey(c, constant.ContextKeyTokenId, token.Id)
 				common.SetContextKey(c, constant.ContextKeyTokenKey, token.Key)
@@ -435,19 +471,20 @@ func TestHTTPRateLimitSameCredentialRetry(t *testing.T) {
 						TaskRelayInfo: &relaycommon.TaskRelayInfo{},
 					}
 					_, taskErr := executeTaskSubmissionWith(c, info, func(c *gin.Context, _ *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *taskdto.TaskError) {
+						service.MarkChannelDailyCostRequestDispatched(c)
 						credentials = append(credentials, "Bearer "+common.GetContextKeyString(c, constant.ContextKeyChannelKey))
 						status := http.StatusTooManyRequests
 						if len(credentials) > 1 {
-							status = http.StatusServiceUnavailable
+							status = http.StatusBadGateway
 						}
 						return nil, &taskdto.TaskError{StatusCode: status, Error: errors.New("temporarily busy"), Message: "temporarily busy"}
 					})
 					require.NotNil(t, taskErr)
 					assert.Equal(t, tc.want, credentials)
-					if tc.retries == 0 {
+					if len(tc.want) == 1 {
 						assert.Equal(t, http.StatusTooManyRequests, taskErr.StatusCode)
 					} else {
-						assert.Equal(t, http.StatusServiceUnavailable, taskErr.StatusCode)
+						assert.Equal(t, http.StatusBadGateway, taskErr.StatusCode)
 					}
 					return
 				}
@@ -467,6 +504,22 @@ func TestHTTPRateLimitSameCredentialRetry(t *testing.T) {
 			})
 		}
 	}
+	require.NoError(t, writer.Stop(t.Context()))
+	messages, err := common.RDB.XRange(t.Context(), service.ChannelMonitorRedisEventStream, "-", "+").Result()
+	require.NoError(t, err)
+	protection := make(map[string][]bool)
+	for _, msg := range messages {
+		payload, ok := msg.Values[service.ChannelMonitorRedisEventFieldPayload].(string)
+		require.True(t, ok)
+		event, err := model.UnmarshalChannelMonitorEvent([]byte(payload))
+		require.NoError(t, err)
+		if wantProtection[event.RequestId] == nil || event.Outcome != model.ChannelMonitorEventOutcomeFailure || !event.RequestDispatched {
+			continue
+		}
+		assert.True(t, event.SchedulingEligible)
+		protection[event.RequestId] = append(protection[event.RequestId], event.RuntimeProtectionEligible)
+	}
+	assert.Equal(t, wantProtection, protection)
 }
 
 func TestRateLimitRetryWaitsForOriginalCredential(t *testing.T) {

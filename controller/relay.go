@@ -426,8 +426,8 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 		service.RecordPolicyFailure(c, channel.Id, newAPIError, decision)
 		channelError := newRelayChannelError(c, channel)
-		processChannelErrorWithTiming(
-			c, *channelError, newAPIError, shouldRetry, attemptIndex > 0, &attemptDuration, false, relayInfo,
+		processRelayAttemptError(
+			c, *channelError, newAPIError, retryDecision, attemptIndex > 0, &attemptDuration, false, relayInfo,
 		)
 		finalRetryLogPending = shouldRetry
 		if shouldRetry {
@@ -770,11 +770,11 @@ func recordRelayChannelErrorLog(
 	model.RecordErrorLog(c, userId, channelId, modelName, tokenName, err.MaskSensitiveErrorWithStatusCode(), tokenId, useTimeSeconds, common.GetContextKeyBool(c, constant.ContextKeyIsStream), usingGroup, typedOther, isRetryAttempt)
 }
 
-func processChannelErrorWithTiming(
+func processRelayAttemptError(
 	c *gin.Context,
 	channelError types.ChannelError,
 	err *types.NewAPIError,
-	isRetryAttempt bool,
+	retryDecision relayRetryDecision,
 	monitorRetryAttempt bool,
 	attemptDuration *time.Duration,
 	finalRetrySummary bool,
@@ -783,21 +783,21 @@ func processChannelErrorWithTiming(
 	if c != nil && c.Request != nil && service.TokenAutoDisableFromContext(c.Request.Context()) != nil {
 		return
 	}
-	// Automatic channel tests are maintenance checks, not production traffic.
-	// They may still auto-disable a channel below, but must never mutate the
-	// smart-schedule runtime state or stability samples.
-	runtimeProtectionEligible := !finalRetrySummary && !isChannelTestContext(c)
+	willRetry := retryDecision != relayRetryNone
 	if !isChannelTestContext(c) {
+		// Keep every attempt observable. Only a 429 with no in-place retry
+		// left can start cooldown, even if an ordinary retry follows.
+		retryingRateLimit := err.StatusCode == http.StatusTooManyRequests && retryDecision == relayRetryFastFailureSameChannel
 		service.EmitChannelMonitorFailureEvent(
 			c,
 			channelError.ChannelId,
 			c.GetString("original_model"),
 			err,
 			monitorRetryAttempt,
-			finalRetrySummary || !isRetryAttempt,
+			finalRetrySummary || !willRetry,
 			finalRetrySummary,
 			service.WasChannelDailyCostRequestDispatched(c),
-			runtimeProtectionEligible,
+			!finalRetrySummary && !retryingRateLimit,
 			attemptDuration,
 		)
 	}
@@ -813,7 +813,7 @@ func processChannelErrorWithTiming(
 		}
 	}
 
-	recordRelayChannelErrorLog(c, channelError, err, isRetryAttempt, attemptDuration, finalRetrySummary, relayInfos...)
+	recordRelayChannelErrorLog(c, channelError, err, willRetry, attemptDuration, finalRetrySummary, relayInfos...)
 }
 
 func RelayMidjourney(c *gin.Context) {
@@ -1302,8 +1302,8 @@ func executeTaskSubmissionWith(
 		service.RecordPolicyFailure(c, channel.Id, taskAPIError, decision)
 		if !taskErr.LocalError {
 			channelError := newRelayChannelError(c, channel)
-			processChannelErrorWithTiming(
-				c, *channelError, taskErrorForChannelLog(taskErr), shouldRetry,
+			processRelayAttemptError(
+				c, *channelError, taskAPIError, retryDecision,
 				attemptIndex > 0, &attemptDuration, false, relayInfo,
 			)
 			finalRetryLogPending = shouldRetry

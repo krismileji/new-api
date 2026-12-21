@@ -335,6 +335,9 @@ describe('channel monitor settings dialog', () => {
     const count = global.getByRole('spinbutton', { name: '429 原地重试次数' })
     const delay = global.getByRole('spinbutton', { name: '429 重试间隔' })
     expect(
+      global.getByText(/重试次数用尽后仍收到 429 才触发冷却/)
+    ).toBeVisible()
+    expect(
       screen.getAllByRole('spinbutton', { name: '429 原地重试次数' })
     ).toHaveLength(1)
     await user.clear(count)
@@ -353,6 +356,9 @@ describe('channel monitor settings dialog', () => {
     )
     expect(count).toBeDisabled()
     expect(delay).toBeDisabled()
+    expect(
+      global.getByText(/设为 0 次时，首次收到 429 即触发冷却/)
+    ).toBeVisible()
     expect(
       global.getByRole('spinbutton', { name: '429 冷却时间' })
     ).toBeEnabled()
@@ -599,11 +605,8 @@ describe('channel monitor settings dialog', () => {
       /<input(?=[^>]*name="smartScheduleRateLimitCooldownSeconds")(?=[^>]*min="0")(?=[^>]*max="300")(?=[^>]*value="30")[^>]*>/
     )
     assert.ok(markup.includes('429 冷却时间'))
-    assert.ok(
-      markup.includes(
-        '上游返回 429 后临时停止该渠道对应模型进入新请求；到期自动恢复，0 秒表示关闭'
-      )
-    )
+    assert.ok(markup.includes('冷却期间，新请求优先避开该渠道的对应模型'))
+    assert.ok(markup.includes('0 秒表示关闭冷却'))
     assert.ok(markup.includes('用于首字、TPS 和业务性能评分'))
     assert.equal(markup.includes('用于成功率、失败耗时和首字抖动'), false)
     assert.match(

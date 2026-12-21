@@ -103,7 +103,8 @@ const CHANNEL_MONITOR_SMART_SCHEDULE_SETTING_HELP = {
     constraints: '响应头、空行和心跳不计为流式首字，超时按现有规则重试',
   }),
   rateLimitCooldown: smartScheduleSettingHelp({
-    meaning: '上游返回 429 后，暂停该渠道模型进入新请求、亲和、探测和采样。',
+    meaning:
+      '业务请求用尽原地重试次数后仍收到 429 才触发冷却。冷却期间，新请求和亲和选路优先避开该渠道的对应模型，探测和采样暂停。',
     unit: '秒',
     range: '0–300',
     defaultValue: '30',
@@ -316,8 +317,7 @@ const CHANNEL_MONITOR_SMART_SCHEDULE_SETTING_HELP = {
     range: '0–60000 的整数',
     defaultValue: '1000',
     scheduleRelation: NEXT_REQUEST,
-    constraints:
-      '0 表示不等待；新请求继续受全局 429 冷却控制，取消请求会中断等待',
+    constraints: '0 表示不等待，取消请求会中断等待',
   }),
   burstFailureWindowMinutes: smartScheduleSettingHelp({
     meaning: '设定硬保护统计近期请求的最长时间范围。',
