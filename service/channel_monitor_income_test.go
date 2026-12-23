@@ -631,27 +631,73 @@ func TestRealtimeProfitIncludesEachFundingDeductionAndFinalSettlement(t *testing
 		UserId: 892, TokenId: 892, TokenKey: "sk-profit-realtime", OriginModelName: "gpt-4o-realtime-preview",
 		UsingGroup: "default", BillingSource: BillingSourceWallet,
 	}
+	info.PriceData.ModelRatio = 10
 	usage := &dto.RealtimeUsage{}
 	usage.InputTokenDetails.TextTokens = 10
-	_, err := PreWssConsumeQuota(ctx, info, usage)
-	require.NoError(t, err)
-	_, err = PreWssConsumeQuota(ctx, info, usage)
-	require.NoError(t, err)
+	var reserved int
+	for range 2 {
+		charged, err := PreWssConsumeQuota(ctx, info, usage)
+		require.NoError(t, err)
+		require.Equal(t, 100, charged)
+		reserved += charged
+		assert.Equal(t, reserved, 10_000-getUserQuota(t, 892))
+		assert.Equal(t, reserved, getTokenUsedQuota(t, 892))
+	}
+	require.NoError(t, SettleBilling(ctx, info, 100))
 	require.NoError(t, SettleBilling(ctx, info, 100))
 	var user model.User
 	require.NoError(t, model.DB.First(&user, 892).Error)
+	assert.Equal(t, 100, 10_000-user.Quota)
+	assert.Equal(t, 100, getTokenUsedQuota(t, 892))
 	var incomes []model.ChannelMonitorIncome
 	require.NoError(t, model.DB.Where("user_id = ?", 892).Find(&incomes).Error)
-	require.Len(t, incomes, 3)
-	var quota, amount int64
-	for _, income := range incomes {
-		assert.Equal(t, "settled", income.Status)
-		assert.Equal(t, incomes[0].CostEventID, income.CostEventID)
-		quota += income.Quota
-		amount += income.IncomeNanoCNY
-	}
-	assert.Equal(t, int64(10_000-user.Quota), quota, "profit follows every actual wallet deduction")
-	assert.Equal(t, quota*10_000_000, amount)
+	require.Len(t, incomes, 1)
+	assert.Equal(t, "settled", incomes[0].Status)
+	assert.Equal(t, channelDailyCostEventId(ctx, 892), incomes[0].CostEventID)
+	assert.EqualValues(t, 100, incomes[0].Quota)
+	assert.EqualValues(t, 1_000_000_000, incomes[0].IncomeNanoCNY)
+
+	t.Run("subscription without wallet balance", func(t *testing.T) {
+		require.NoError(t, model.DB.Create(&model.User{Id: 893, Username: "profit-realtime-sub", AffCode: "sub893", Status: common.UserStatusEnabled}).Error)
+		seedToken(t, 893, 893, "profit-realtime-sub", 10_000)
+		sub := seedSubscriptionPlanAndInstance(t, 893, 200, 0, false, time.Hour)
+		next := &relaycommon.RelayInfo{
+			RequestId: "profit-realtime-sub", ChannelMeta: info.ChannelMeta,
+			UserId: 893, TokenId: 893, TokenKey: "profit-realtime-sub", OriginModelName: info.OriginModelName,
+			UsingGroup: "default", PriceData: info.PriceData, UserSetting: dto.UserSetting{BillingPreference: "subscription_only"},
+		}
+		require.Nil(t, PreConsumeBilling(ctx, 5, next))
+		charged, err := PreWssConsumeQuota(ctx, next, usage)
+		require.NoError(t, err)
+		assert.Equal(t, 100, charged)
+		_, err = PreWssConsumeQuota(ctx, next, usage)
+		require.Error(t, err, "the subscription cannot cover another segment")
+		assert.EqualValues(t, 105, getSubscriptionUsed(t, sub.Id))
+		assert.Equal(t, 105, getTokenUsedQuota(t, 893))
+		require.NoError(t, SettleBilling(ctx, next, 110))
+		assert.Zero(t, getUserQuota(t, 893))
+		assert.EqualValues(t, 110, getSubscriptionUsed(t, sub.Id))
+		assert.Equal(t, 110, getTokenUsedQuota(t, 893))
+	})
+
+	t.Run("lost segment acknowledgement", func(t *testing.T) {
+		next := &relaycommon.RelayInfo{
+			RequestId: "profit-realtime-uncertain", ChannelMeta: info.ChannelMeta,
+			UserId: 892, TokenId: 892, TokenKey: "profit-realtime", OriginModelName: info.OriginModelName,
+			UsingGroup: "default", ForcePreConsume: true, PriceData: info.PriceData,
+			UserSetting: dto.UserSetting{BillingPreference: "wallet_only"},
+		}
+		require.Nil(t, PreConsumeBilling(ctx, 5, next))
+		hookSettlementCommit(t, loseSettlementAcknowledgement)
+		_, err := PreWssConsumeQuota(ctx, next, usage)
+		require.ErrorIs(t, err, model.ErrSettlementCommitUnknown)
+		_, err = PreWssConsumeQuota(ctx, next, usage)
+		require.ErrorIs(t, err, model.ErrSettlementCommitUnknown)
+		require.ErrorIs(t, SettleBilling(ctx, next, 100), model.ErrSettlementCommitUnknown)
+		assert.False(t, next.Billing.NeedsRefund())
+		assert.Equal(t, 205, 10_000-getUserQuota(t, 892))
+		assert.Equal(t, 205, getTokenUsedQuota(t, 892))
+	})
 }
 
 func TestTaskBillingCorrectionsReplaceChannelMonitorIncomeSnapshot(t *testing.T) {

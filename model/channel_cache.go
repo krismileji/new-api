@@ -84,14 +84,17 @@ func InitChannelCache() {
 		if channel.Status != common.ChannelStatusEnabled {
 			continue // skip disabled channels
 		}
-		groups := strings.SplitSeq(channel.Group, ",")
-		for group := range groups {
-			models := channel.GetModels()
-			for _, model := range models {
-				if _, ok := newGroup2model2channels[group][model]; !ok {
-					newGroup2model2channels[group][model] = make([]int, 0)
-				}
-				newGroup2model2channels[group][model] = append(newGroup2model2channels[group][model], channel.Id)
+		for group := range strings.SplitSeq(channel.Group, ",") {
+			// Even a consistent snapshot can contain a channel whose group
+			// is missing from abilities after a manual edit or a failed import.
+			model2channels := newGroup2model2channels[group]
+			if model2channels == nil {
+				common.SysLog(common.LogText("channel cache: group %q of channel #%d has no abilities rows", group, channel.Id))
+				model2channels = make(map[string][]int)
+				newGroup2model2channels[group] = model2channels
+			}
+			for _, model := range channel.GetModels() {
+				model2channels[model] = append(model2channels[model], channel.Id)
 			}
 		}
 	}

@@ -17,7 +17,7 @@ func (s *BillingSession) FinishWithoutCharge(ctx context.Context) error {
 	if s.refunded {
 		return nil
 	}
-	if s.settled || s.fundingSettled {
+	if s.settled || s.settlementStartedLocked() {
 		return errors.New("请求已结算，不能改为本地响应")
 	}
 	refund := model.ChannelLocalResponseRefund{RequestID: s.relayInfo.RequestId, UserID: s.relayInfo.UserId}

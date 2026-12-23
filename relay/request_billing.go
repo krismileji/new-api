@@ -44,6 +44,9 @@ func PrepareRequestBilling(c *gin.Context, info *relaycommon.RelayInfo) *types.N
 	tokens, err := service.EstimateRequestToken(c, meta, info)
 	stages.Since("token_estimate", started)
 	if err != nil {
+		if service.IsMediaInputError(err) {
+			return types.NewError(err, types.ErrorCodeCountTokenFailed, types.ErrOptionWithStatusCode(http.StatusBadRequest), types.ErrOptionWithSkipRetry())
+		}
 		return types.NewError(err, types.ErrorCodeCountTokenFailed)
 	}
 	info.SetEstimatePromptTokens(tokens)

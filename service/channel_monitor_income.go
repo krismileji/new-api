@@ -140,10 +140,10 @@ func (s *BillingSession) settleWithIncome(c *gin.Context, actualQuota int) error
 	if s.refunded {
 		return errors.New("计费会话已退款或结算状态待核对")
 	}
-	if s.fundingSettled {
+	if s.settlementStartedLocked() {
 		return errors.New("结算已提交或状态待核对，不能再次提交")
 	}
-	delta := actualQuota - s.preConsumedQuota
+	delta := actualQuota - s.GetPreConsumedQuota()
 	// The first durable income row already includes its replay instruction.
 	// Hold the session lock through handoff so Refund cannot race the worker.
 	income, err := prepareChannelMonitorIncomeResult(c, s.relayInfo, actualQuota, "request", &delta)
@@ -164,9 +164,14 @@ func (s *BillingSession) settleWithIncome(c *gin.Context, actualQuota int) error
 	return nil
 }
 
+type postConsumeQuotaResult struct {
+	FundingApplied bool
+}
+
 func postConsumeMonitoredIncome(c *gin.Context, info *relaycommon.RelayInfo, income *model.ChannelMonitorIncome, delta, reserved int, notify bool) (postConsumeQuotaResult, error) {
 	if income == nil {
-		return postConsumeQuotaWithResult(info, delta, reserved, notify)
+		err := PostConsumeQuota(info, delta, reserved, notify)
+		return postConsumeQuotaResult{FundingApplied: err == nil}, err
 	}
 	if income.Status != "settled" && income.Quota != int64(delta)+int64(reserved) {
 		return postConsumeQuotaResult{}, errors.New("收入结算额度与已保存快照不匹配")
@@ -181,7 +186,7 @@ func postConsumeMonitoredIncome(c *gin.Context, info *relaycommon.RelayInfo, inc
 	if fundingApplied && notify && delta+reserved != 0 {
 		checkAndSendQuotaNotify(info)
 	}
-	return postConsumeQuotaResult{FundingApplied: fundingApplied, TokenApplied: fundingApplied && !info.IsPlayground}, nil
+	return postConsumeQuotaResult{FundingApplied: fundingApplied}, nil
 }
 
 func (s *BillingSession) fundingCommitted() bool {

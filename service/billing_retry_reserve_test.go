@@ -207,6 +207,9 @@ func TestForcedWalletReserveUsesAtomicDatabaseBalanceWithBatchUpdates(t *testing
 	userQuota, queryErr := model.GetUserQuota(userID, true)
 	require.NoError(t, queryErr)
 	assert.Equal(t, 10, userQuota)
+
+	require.NoError(t, session.Settle(60))
+	assert.Equal(t, 40, getUserQuota(t, userID), "forced settlement must not wait for a batch flush")
 }
 
 func TestWalletPreConsumeUsesAtomicDatabaseBalanceWithBatchUpdates(t *testing.T) {

@@ -138,7 +138,7 @@ func PersistTaskWithBilling(c *gin.Context, info *relaycommon.RelayInfo, task *m
 	}
 	session.mu.Lock()
 	defer session.mu.Unlock()
-	if session.settled || session.refunded || session.fundingSettled {
+	if session.settled || session.refunded || session.settlementStartedLocked() {
 		return fmt.Errorf("任务预扣会话已结束")
 	}
 	if _, err := prepareChannelMonitorIncomeResult(c, info, task.Quota, "request", nil); err != nil {
