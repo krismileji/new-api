@@ -2,9 +2,11 @@ package controller
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -124,6 +126,97 @@ func TestPreviewChannelMonitorNotificationEmailMatchesSelectedTypes(t *testing.T
 	assert.NotContains(t, response.Data.HTML, "示例渠道 F（ID: 1006）")
 	assert.NotContains(t, response.Data.HTML, "渠道倍率变更")
 	assert.NotContains(t, response.Data.HTML, "渠道自动禁用")
+	assert.NotContains(t, response.Data.HTML, "API Key 自动禁用")
+}
+
+func TestPreviewChannelMonitorNotificationEmailIncludesAPIKeyAutoDisable(t *testing.T) {
+	for _, types := range [][]string{{"api_key_auto_disabled"}, {"balance_warning", "api_key_auto_disabled"}} {
+		t.Run(strings.Join(types, "+"), func(t *testing.T) {
+			ctx, recorder := newChannelMonitorControllerContext(t, http.MethodPost, "/api/channel_monitor/settings/email-preview", map[string]any{
+				"notification_types": types,
+			})
+			PreviewChannelMonitorNotificationEmail(ctx)
+			require.Equal(t, http.StatusOK, recorder.Code)
+			var response struct {
+				Data struct {
+					Subject string `json:"subject"`
+					HTML    string `json:"html"`
+				} `json:"data"`
+			}
+			require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+			assert.Contains(t, response.Data.Subject, "API Key 自动禁用")
+			assert.Contains(t, response.Data.HTML, "示例内容审核规则")
+			assert.Contains(t, response.Data.HTML, "上游 HTTP 403")
+			assert.NotContains(t, response.Data.HTML, "渠道自动禁用")
+			assert.Equal(t, len(types) > 1, strings.Contains(response.Data.HTML, "上游余额预警"))
+		})
+	}
+}
+
+func TestChannelMonitorAPIKeyAutoDisableNotification(t *testing.T) {
+	const receiver = "alerts@example.org"
+	const selected = `["api_key_auto_disabled"]`
+	for _, tc := range []struct {
+		name, enabled, email, types string
+		wantMail                    bool
+	}{
+		{"selected", "true", receiver, selected, true},
+		{"default types", "true", receiver, "", true},
+		{"disabled", "false", receiver, selected, false},
+		{"no address", "true", "", selected, false},
+		{"channel only", "true", receiver, `["channel_disabled"]`, false},
+		{"none selected", "true", receiver, "[]", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			configureEmailDelivery(t, map[string]string{
+				"EmailProvider": "resend", "ResendApiKey": "test-key", "ResendFrom": "sender@example.org",
+				channelMonitorEmailNotificationOption:      tc.enabled,
+				channelMonitorNotificationEmailOption:      tc.email,
+				channelMonitorEmailNotificationTypesOption: tc.types,
+			})
+			synctest.Test(t, func(t *testing.T) {
+				var mail struct {
+					To      []string `json:"to"`
+					Subject string   `json:"subject"`
+					HTML    string   `json:"html"`
+				}
+				var calls int
+				release := make(chan struct{})
+				defer close(release)
+				http.DefaultTransport = emailHTTPTransport(func(req *http.Request) (*http.Response, error) {
+					calls++
+					assert.NoError(t, common.DecodeJson(req.Body, &mail))
+					<-release
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"id":"sent"}`))}, nil
+				})
+				returned := false
+				go func() {
+					notifyTokenAutoDisable(model.TokenAutoDisableRecord{
+						UserId: 42, TokenId: 98, TokenName: "private-name", ChannelId: 7, CreatedAt: time.Now().Unix(),
+						RuleName: "审核 <b> sk-secret", UpstreamStatus: 403, CanceledRequests: 2,
+						RuleSnapshot: "private-rule", ErrorSummary: "private-error", ResponseMessage: "private-response",
+					})
+					returned = true
+				}()
+				synctest.Wait()
+				require.True(t, returned, "mail delivery must not block the request")
+				if !tc.wantMail {
+					assert.Zero(t, calls)
+					return
+				}
+				require.Equal(t, 1, calls)
+				assert.Equal(t, []string{receiver}, mail.To)
+				assert.Equal(t, "渠道监控：API Key 自动禁用（#98）", mail.Subject)
+				assert.Contains(t, mail.HTML, "用户 #42 的 API Key #98")
+				assert.Contains(t, mail.HTML, "触发渠道：#7（上游 HTTP 403）")
+				assert.Contains(t, mail.HTML, "审核 &lt;b&gt; ***")
+				assert.Contains(t, mail.HTML, "2 个在途请求")
+				assert.Contains(t, mail.HTML, "禁用记录")
+				assert.NotContains(t, mail.HTML, "private-")
+				assert.NotContains(t, mail.HTML, "sk-secret")
+			})
+		})
+	}
 }
 
 func TestPreviewChannelMonitorNotificationEmailRejectsEmptyTypes(t *testing.T) {

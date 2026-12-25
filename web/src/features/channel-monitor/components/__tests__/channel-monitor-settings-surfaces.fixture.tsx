@@ -258,7 +258,10 @@ const notificationTypeFields = [
 const notificationTypeCheckboxes = notificationTypeFields.map((field) =>
   field.querySelector<HTMLButtonElement>('[role="checkbox"]')
 )
-assert.equal(notificationTypeCheckboxes.length, 8)
+assert.equal(
+  notificationTypeCheckboxes.length,
+  DEFAULT_CHANNEL_MONITOR_EMAIL_NOTIFICATION_TYPES.length
+)
 assert.ok(notificationTypeCheckboxes.every(Boolean))
 const allNotificationTypesSelected = notificationTypeCheckboxes.every(
   (checkbox) => checkbox?.getAttribute('aria-checked') === 'true'
@@ -351,6 +354,7 @@ await act(async () => {
   })
 })
 const generalAdapterBefore = api.defaults.adapter
+let savedNotificationTypes: string[] = []
 let savedRetryExcludeKeywords: string | undefined
 let savedRetryIncludeKeywords: string | undefined
 let finishGeneralSave: (() => void) | undefined
@@ -362,12 +366,10 @@ const generalSaveFinished = new Promise<void>((resolve) => {
   finishGeneralSave = resolve
 })
 api.defaults.adapter = async (config) => {
-  savedRetryExcludeKeywords = JSON.parse(
-    config.data as string
-  ).retry_exclude_keywords
-  savedRetryIncludeKeywords = JSON.parse(
-    config.data as string
-  ).retry_include_keywords
+  const payload = JSON.parse(config.data as string)
+  savedNotificationTypes = payload.email_notification_types
+  savedRetryExcludeKeywords = payload.retry_exclude_keywords
+  savedRetryIncludeKeywords = payload.retry_include_keywords
   generalSaveStarted?.()
   await generalSaveFinished
   return {
@@ -404,6 +406,7 @@ try {
   finishGeneralSave?.()
   api.defaults.adapter = generalAdapterBefore
 }
+assert.ok(savedNotificationTypes.includes('api_key_auto_disabled'))
 assert.equal(savedRetryIncludeKeywords, 'unsupported request\n不支持此参数')
 const retryExcludeKeywordsLoadedAndSaved =
   savedRetryExcludeKeywords === '/v1/alpha/search => 400\nunsupported endpoint'

@@ -22,6 +22,7 @@ export const CHANNEL_MONITOR_EMAIL_NOTIFICATION_TYPES = [
   'ratio_change',
   'balance_warning',
   'channel_disabled',
+  'api_key_auto_disabled',
   'group_membership_removed',
   'upstream_sync_failed',
   'task_failed',
@@ -47,6 +48,12 @@ export const CHANNEL_MONITOR_EMAIL_NOTIFICATION_TYPE_OPTIONS = [
     value: 'channel_disabled',
     label: '渠道自动禁用',
     description: '倍率、余额或连续更新失败触发自动禁用',
+  },
+  {
+    value: 'api_key_auto_disabled',
+    label: 'API Key 自动禁用',
+    description:
+      '上游错误命中规则并禁用用户 API Key 后，按系统邮件设置通知管理员',
   },
   {
     value: 'group_membership_removed',

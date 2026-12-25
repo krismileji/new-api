@@ -30,7 +30,7 @@ Root 管理入口为 `/channel-monitor`，API 前缀为 `/api/channel_monitor`�
 - [调度算法](scheduling-algorithm.md)涵盖首字上下文校正、评分、经济分类、按独立请求判断立即摘除、[429 冷却的触发条件](scheduling-algorithm.md#429-冷却)、采样与探索。同池局部刷新的执行顺序和样本复用见[运行时保护](smart-scheduling.md#运行时保护)。429 原地重试次数、间隔和冷却时间在[智能调度](smart-scheduling.md)的全局设置中统一配置。
 - [渠道并发与 RPM](channel-concurrency.md)：物理渠道租约、Responses WebSocket 逐请求准入、用量、满载重选与等待。
 - [共享上游限流](shared-limits.md)：组总额、资源等级预留、优先级等待与在线配置。
-- [用户 API Key 自动禁用](token-auto-disable.md)支持按上游错误规则禁用、查看触发请求与模型回复、人工判定、同 Key 在途取消、日志关联、Responses WebSocket 保护及解除禁用。
+- [用户 API Key 自动禁用](token-auto-disable.md)支持按上游错误规则禁用、邮件通知管理员、查看触发请求与模型回复、人工判定、同 Key 在途取消、日志关联、Responses WebSocket 保护及解除禁用。
 
 ## 探测与检测
 

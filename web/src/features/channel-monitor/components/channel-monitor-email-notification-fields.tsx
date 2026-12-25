@@ -125,7 +125,7 @@ export function ChannelMonitorEmailNotificationFields(
               <FormLabel>通知邮箱</FormLabel>
               <ChannelMonitorFieldInfo
                 label='通知邮箱'
-                description='关闭通知后仍会保留邮箱地址；邮件发送使用系统 SMTP 设置。'
+                description='关闭通知后仍会保留邮箱地址。部分监控通知需要配置系统 SMTP。'
               />
             </div>
             <FormControl>

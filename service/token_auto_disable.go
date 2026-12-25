@@ -188,6 +188,16 @@ type tokenProtectionManager struct {
 
 var tokenProtection atomic.Pointer[tokenProtectionManager]
 
+type TokenAutoDisableNotifier func(model.TokenAutoDisableRecord)
+
+var tokenAutoDisableNotifier atomic.Pointer[TokenAutoDisableNotifier]
+
+// RegisterTokenAutoDisableNotifier installs the channel monitor's notification
+// handler for newly committed incidents, including successful journal retries.
+func RegisterTokenAutoDisableNotifier(notify TokenAutoDisableNotifier) {
+	tokenAutoDisableNotifier.Store(&notify)
+}
+
 // InitTokenAutoDisable runs before accepting traffic. A failed load fails startup
 // rather than treating an unavailable deny list as an empty one.
 func InitTokenAutoDisable(ctx context.Context) error {
@@ -384,13 +394,25 @@ func observeTokenAutoDisableError(ctx context.Context, channelId, status int, me
 }
 
 func (m *tokenProtectionManager) persist(tokenId int) {
+	record := m.commitPendingDisable(tokenId)
+	if record == nil {
+		return
+	}
+	if notify := tokenAutoDisableNotifier.Load(); notify != nil && *notify != nil {
+		(*notify)(*record)
+	}
+}
+
+// Only the caller that commits the pending block receives an incident to
+// notify. Release the mutation lock before calling the channel monitor.
+func (m *tokenProtectionManager) commitPendingDisable(tokenId int) *model.TokenAutoDisableRecord {
 	m.mutationMu.Lock()
 	defer m.mutationMu.Unlock()
 	m.mu.Lock()
 	block := m.blocks[tokenId]
 	if block == nil || block.persisted {
 		m.mu.Unlock()
-		return
+		return nil
 	}
 	record := block.cause.Record
 	m.mu.Unlock()
@@ -406,9 +428,12 @@ func (m *tokenProtectionManager) persist(tokenId int) {
 	m.mu.Unlock()
 	if err != nil {
 		common.SysError(fmt.Sprintf("API Key 自动禁用保存失败 token_id=%d request_id=%s: %v", tokenId, record.RequestId, err))
-	} else if err := os.Remove(filepath.Join(m.journalDir, record.Id+".json")); err != nil && !os.IsNotExist(err) {
+		return nil
+	}
+	if err := os.Remove(filepath.Join(m.journalDir, record.Id+".json")); err != nil && !os.IsNotExist(err) {
 		common.SysError("API Key 自动禁用恢复记录清理失败: " + err.Error())
 	}
+	return &record
 }
 
 func (m *tokenProtectionManager) retryPending(ctx context.Context) {

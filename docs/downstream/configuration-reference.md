@@ -92,7 +92,7 @@
 | --- | --- | --- |
 | `ChannelMonitorEmailNotificationEnabled` | `false` | 总开关 |
 | `ChannelMonitorNotificationEmail` | 空 | 必须是合法邮箱 |
-| `ChannelMonitorEmailNotificationTypes` | 全部类型 | `ratio_change`、`balance_warning`、`channel_disabled`、`group_membership_removed`、`upstream_sync_failed`、`task_failed`、`smart_schedule_failed`、`monitoring_health` |
+| `ChannelMonitorEmailNotificationTypes` | 全部类型 | `ratio_change`、`balance_warning`、`channel_disabled`、[`api_key_auto_disabled`](channel-monitor/token-auto-disable.md#管理员邮件通知)、`group_membership_removed`、`upstream_sync_failed`、`task_failed`、`smart_schedule_failed`、`monitoring_health` |
 
 ### 保留与清理
 

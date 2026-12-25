@@ -177,6 +177,7 @@ const (
 	channelMonitorEmailTypeRatioChange                         = "ratio_change"
 	channelMonitorEmailTypeBalanceWarning                      = "balance_warning"
 	channelMonitorEmailTypeChannelDisabled                     = "channel_disabled"
+	channelMonitorEmailTypeAPIKeyAutoDisabled                  = "api_key_auto_disabled"
 	channelMonitorEmailTypeGroupMembershipRemoved              = "group_membership_removed"
 	channelMonitorEmailTypeUpstreamSyncFailed                  = "upstream_sync_failed"
 	channelMonitorEmailTypeTaskFailed                          = "task_failed"
@@ -188,6 +189,7 @@ var channelMonitorEmailNotificationTypes = []string{
 	channelMonitorEmailTypeRatioChange,
 	channelMonitorEmailTypeBalanceWarning,
 	channelMonitorEmailTypeChannelDisabled,
+	channelMonitorEmailTypeAPIKeyAutoDisabled,
 	channelMonitorEmailTypeGroupMembershipRemoved,
 	channelMonitorEmailTypeUpstreamSyncFailed,
 	channelMonitorEmailTypeTaskFailed,
@@ -196,14 +198,30 @@ var channelMonitorEmailNotificationTypes = []string{
 }
 
 func init() {
-	service.SetChannelMonitorHealthNotificationConfigProvider(func() service.ChannelMonitorHealthNotificationConfig {
-		settings := getChannelMonitorSettings()
-		return service.ChannelMonitorHealthNotificationConfig{
-			Enabled:           settings.EmailNotificationEnabled,
-			Receiver:          settings.NotificationEmail,
-			NotificationTypes: settings.EmailNotificationTypes,
-		}
-	})
+	service.SetChannelMonitorHealthNotificationConfigProvider(getChannelMonitorEmailConfig)
+	service.RegisterTokenAutoDisableNotifier(notifyTokenAutoDisable)
+}
+
+// Request-triggered alerts need only the three mail options, not the full
+// channel list and scheduling policies.
+func getChannelMonitorEmailConfig() service.ChannelMonitorHealthNotificationConfig {
+	common.OptionMapRWMutex.RLock()
+	enabled := common.OptionMap[channelMonitorEmailNotificationOption]
+	receiver := common.OptionMap[channelMonitorNotificationEmailOption]
+	types := common.OptionMap[channelMonitorEmailNotificationTypesOption]
+	common.OptionMapRWMutex.RUnlock()
+	return parseChannelMonitorEmailConfig(enabled, receiver, types)
+}
+
+func parseChannelMonitorEmailConfig(enabled, receiver, types string) service.ChannelMonitorHealthNotificationConfig {
+	// Invalid settings leave delivery disabled or the address empty.
+	active, _ := strconv.ParseBool(enabled)
+	address, _ := normalizeChannelMonitorNotificationEmail(receiver)
+	return service.ChannelMonitorHealthNotificationConfig{
+		Enabled:           active,
+		Receiver:          address,
+		NotificationTypes: parseChannelMonitorEmailNotificationTypes(types),
+	}
 }
 
 type channelMonitorSettings struct {
@@ -633,15 +651,7 @@ func channelMonitorSettingsFromOptions(options map[string]string) channelMonitor
 		cleanupIntervalMinutes > maxChannelMonitorCleanupIntervalMinutes {
 		cleanupIntervalMinutes = defaultChannelMonitorCleanupIntervalMinutes
 	}
-	notificationEmail, err := normalizeChannelMonitorNotificationEmail(rawNotificationEmail)
-	if err != nil {
-		notificationEmail = ""
-	}
-	emailNotificationEnabled, err := strconv.ParseBool(rawEmailNotificationEnabled)
-	if err != nil {
-		emailNotificationEnabled = false
-	}
-	emailNotificationTypes := parseChannelMonitorEmailNotificationTypes(rawEmailNotificationTypes)
+	email := parseChannelMonitorEmailConfig(rawEmailNotificationEnabled, rawNotificationEmail, rawEmailNotificationTypes)
 	probeResponseConfig := channelprobe.ResponseConfigFromOptions(options)
 	relayResponseHeaderTimeoutSeconds, err := strconv.Atoi(rawRelayResponseHeaderTimeout)
 	if err != nil || relayResponseHeaderTimeoutSeconds < 0 ||
@@ -717,9 +727,9 @@ func channelMonitorSettingsFromOptions(options map[string]string) channelMonitor
 		CleanupBudgetSeconds:                  cleanupBudgetSeconds,
 		CleanupContinuationSeconds:            cleanupContinuationSeconds,
 		CleanupIntervalMinutes:                cleanupIntervalMinutes,
-		EmailNotificationEnabled:              emailNotificationEnabled,
-		NotificationEmail:                     notificationEmail,
-		EmailNotificationTypes:                emailNotificationTypes,
+		EmailNotificationEnabled:              email.Enabled,
+		NotificationEmail:                     email.Receiver,
+		EmailNotificationTypes:                email.NotificationTypes,
 		ErrorMessageMapping:                   rawErrorMessageMapping,
 		ErrorMessageWhitelist:                 rawErrorMessageWhitelist,
 		ErrorMessageKeywords:                  rawErrorMessageKeywords,

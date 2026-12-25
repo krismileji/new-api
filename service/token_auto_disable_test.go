@@ -378,6 +378,12 @@ func TestTokenProtectionRejectsRulesTooLargeForAllDatabases(t *testing.T) {
 
 func TestTokenProtectionRecoversPendingDisableAfterDatabaseFailure(t *testing.T) {
 	db, token := setupTokenProtectionTest(t)
+	previous := tokenAutoDisableNotifier.Load()
+	t.Cleanup(func() { tokenAutoDisableNotifier.Store(previous) })
+	var notifications []string
+	RegisterTokenAutoDisableNotifier(func(record model.TokenAutoDisableRecord) {
+		notifications = append(notifications, record.Id)
+	})
 	_, err := SaveTokenAutoDisableSettings(t.Context(), tokenProtectionTestSettings())
 	require.NoError(t, err)
 	require.NoError(t, db.Callback().Create().Before("gorm:create").Register("test:database-unavailable", func(tx *gorm.DB) { tx.AddError(errors.New("database unavailable")) }))
@@ -385,6 +391,7 @@ func TestTokenProtectionRecoversPendingDisableAfterDatabaseFailure(t *testing.T)
 	defer done()
 	ObserveTokenAutoDisableError(ctx, 7, 403, "policy violation")
 	require.Len(t, PendingTokenAutoDisables(), 1)
+	assert.Empty(t, notifications)
 	_, unregister, denied := RegisterTokenProtection(t.Context(), token, "denied-during-outage")
 	unregister()
 	require.NotNil(t, denied)
@@ -402,6 +409,9 @@ func TestTokenProtectionRecoversPendingDisableAfterDatabaseFailure(t *testing.T)
 	assert.EqualValues(t, 1, total)
 	require.Len(t, records, 1)
 	assert.Equal(t, denied.Record.Id, records[0].Id)
+	tokenProtection.Load().persist(token.Id)
+	require.NoError(t, InitTokenAutoDisable(restart))
+	assert.Equal(t, []string{denied.Record.Id}, notifications)
 }
 
 func TestTokenProtectionConcurrentAdmissionCannotMissRevocation(t *testing.T) {

@@ -68,6 +68,12 @@ func PreviewChannelMonitorNotificationEmail(c *gin.Context) {
 		},
 	}
 	var sections []channelMonitorNotificationEmailSection
+	if channelMonitorEmailNotificationTypeEnabled(notificationTypes, channelMonitorEmailTypeAPIKeyAutoDisabled) {
+		sections = append(sections, tokenAutoDisableEmailSection(model.TokenAutoDisableRecord{
+			UserId: 1024, TokenId: 2086, ChannelId: 1005, RuleName: "示例内容审核规则",
+			UpstreamStatus: 403, CanceledRequests: 2, CreatedAt: startedAt.Unix(),
+		}))
+	}
 	if channelMonitorEmailNotificationTypeEnabled(notificationTypes, channelMonitorEmailTypeSmartScheduleFailed) {
 		sections = append(sections, channelSmartScheduleFailureEmailSection("示例智能调度任务", channelSmartScheduleTaskResult{
 			Total: 2, Failed: 1, Updated: 1,

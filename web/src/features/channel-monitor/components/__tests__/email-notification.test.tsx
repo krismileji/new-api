@@ -29,14 +29,7 @@ import type { ChannelMonitorSettingsFormValues } from '../../lib/schema'
 import { ChannelMonitorEmailNotificationFields } from '../channel-monitor-email-notification-fields'
 
 vi.mock('../../api', () => ({
-  previewChannelMonitorNotificationEmail: vi.fn().mockResolvedValue({
-    success: true,
-    data: {
-      subject: '渠道监控：智能调度失败',
-      html: '<p>路由优先级已变化</p>',
-      notification_types: ['smart_schedule_failed'],
-    },
-  }),
+  previewChannelMonitorNotificationEmail: vi.fn(),
 }))
 
 function NotificationFieldsFixture(props: { enabled?: boolean }) {
@@ -54,8 +47,17 @@ function NotificationFieldsFixture(props: { enabled?: boolean }) {
   )
 }
 
-describe('smart schedule failure notification option', () => {
-  test('selected schedule failures are included in the email preview request', async () => {
+describe.each([
+  { label: '智能调度失败', type: 'smart_schedule_failed' },
+  { label: 'API Key 自动禁用', type: 'api_key_auto_disabled' },
+] as const)('$label 邮件通知', ({ label, type }) => {
+  test('单独勾选后仅预览所选类型', async () => {
+    const subject = `渠道监控：${label}`
+    vi.mocked(previewChannelMonitorNotificationEmail).mockResolvedValueOnce({
+      success: true,
+      message: '',
+      data: { subject, html: `<p>${label}</p>`, notification_types: [type] },
+    })
     const user = userEvent.setup()
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false } },
@@ -66,7 +68,7 @@ describe('smart schedule failure notification option', () => {
       </QueryClientProvider>
     )
 
-    const option = screen.getByRole('checkbox', { name: '智能调度失败' })
+    const option = screen.getByRole('checkbox', { name: label })
     expect(option).not.toBeChecked()
     await user.click(option)
     expect(option).toBeChecked()
@@ -74,22 +76,23 @@ describe('smart schedule failure notification option', () => {
 
     await waitFor(() =>
       expect(previewChannelMonitorNotificationEmail).toHaveBeenCalledWith(
-        { notificationTypes: ['smart_schedule_failed'] },
+        { notificationTypes: [type] },
         expect.anything()
       )
     )
-    expect(await screen.findByText('渠道监控：智能调度失败')).toBeVisible()
+    expect(await screen.findByText(subject)).toBeVisible()
   })
 
-  test('disabling email notifications disables the schedule failure option', () => {
+  test('关闭邮件通知后无法勾选', () => {
     const client = new QueryClient()
     render(
       <QueryClientProvider client={client}>
         <NotificationFieldsFixture enabled={false} />
       </QueryClientProvider>
     )
-    expect(
-      screen.getByRole('checkbox', { name: '智能调度失败' })
-    ).toHaveAttribute('aria-disabled', 'true')
+    expect(screen.getByRole('checkbox', { name: label })).toHaveAttribute(
+      'aria-disabled',
+      'true'
+    )
   })
 })

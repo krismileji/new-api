@@ -862,6 +862,7 @@ export type ChannelMonitorEmailNotificationType =
   | 'ratio_change'
   | 'balance_warning'
   | 'channel_disabled'
+  | 'api_key_auto_disabled'
   | 'group_membership_removed'
   | 'upstream_sync_failed'
   | 'task_failed'
