@@ -225,10 +225,9 @@ func PrepareChannelMonitorIncomeWithReservation(ctx context.Context, record *Cha
 			}
 			// Task submissions keep reserved until task insertion and funding
 			// adjustment commit together; a crash here still needs manual review.
-			if err := tx.Model(&saved).Updates(updates).Error; err != nil {
-				return err
-			}
-			return tx.First(&saved, saved.ID).Error
+			// All assignments here are literal values. GORM applies them to
+			// the locked model too, so it already contains the final snapshot.
+			return tx.Model(&saved).Updates(updates).Error
 		}); err != nil {
 			return err
 		}
@@ -259,7 +258,15 @@ func PrepareChannelMonitorIncomeWithReservation(ctx context.Context, record *Cha
 		}
 	}
 	if saved.CostRecorded == 0 && saved.CostEventID != "" {
-		if err := reconcileChannelMonitorIncomeCost(ctx, &saved); err != nil {
+		// Most requests publish their cost only after settlement. Avoid a
+		// transaction and a MySQL gap lock for a missing event. If it exists
+		// (even if still pending), synchronize with the cost worker as usual.
+		event := DB.WithContext(ctx).Select("event_id").Where("event_id = ?", saved.CostEventID).Limit(1).Find(&ChannelDailyCostOutbox{})
+		err := event.Error
+		if err == nil && event.RowsAffected != 0 {
+			err = reconcileChannelMonitorIncomeCost(ctx, &saved)
+		}
+		if err != nil {
 			// The validated income and its funding intent already exist. Its
 			// cost_recorded=0 is sufficient to block profit until recovery;
 			// do not create a permanent missing-income gap for a retryable read.

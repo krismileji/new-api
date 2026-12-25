@@ -3,16 +3,56 @@ package model
 import (
 	"context"
 	"errors"
+	"math"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 var (
 	ErrChannelMonitorWalletInsufficient = errors.New("钱包预扣额度不足")
 	ErrChannelMonitorTokenInsufficient  = errors.New("令牌预扣额度不足")
 )
+
+// A zero wallet reservation validates both balances through commit but never
+// writes either one. Concurrent validations can share the rows with each other.
+func lockReservationBalance(tx *gorm.DB, amount int) *gorm.DB {
+	if amount == 0 && !common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+		return tx.Clauses(clause.Locking{Strength: "SHARE"})
+	}
+	return lockForUpdate(tx)
+}
+
+func reserveChannelMonitorWallet(tx *gorm.DB, userID, amount int, requireAvailable bool) error {
+	if amount < 0 || amount > common.MaxQuota {
+		return errors.New("钱包预扣额度无效")
+	}
+	if amount > 0 && requireAvailable {
+		// A successful debit owns the row until commit. Check both bounds
+		// in the UPDATE so concurrent requests cannot spend the same balance.
+		maxBefore := min(int64(math.MaxInt), int64(common.MaxWalletQuota)+int64(amount))
+		debit := tx.Model(&User{}).Where("id = ? AND quota BETWEEN ? AND ?", userID, amount, maxBefore).
+			Update("quota", gorm.Expr("quota - ?", amount))
+		if debit.Error != nil {
+			return debit.Error
+		}
+		if debit.RowsAffected == 1 {
+			return queueChannelMonitorFundingCacheRepair(tx, getUserCacheKey(userID))
+		}
+		// Distinguish insufficient funds, a missing user, and an invalid
+		// balance. Recheck under lock in case a concurrent top-up succeeded.
+	}
+	var user User
+	if err := lockReservationBalance(tx, amount).Select("id", "quota").First(&user, userID).Error; err != nil {
+		return err
+	}
+	if requireAvailable && user.Quota < amount {
+		return ErrChannelMonitorWalletInsufficient
+	}
+	return applyLockedWalletDelta(tx, &user, amount)
+}
 
 // ReserveChannelMonitorIncome persists actual reserved funds, not final usage.
 // Recovery deliberately ignores reserved rows. An interrupted request requires
@@ -91,21 +131,12 @@ func ReserveChannelMonitorIncome(ctx context.Context, record *ChannelMonitorInco
 			}).Error; err != nil {
 				return err
 			}
-		} else {
-			var user User
-			if err := lockForUpdate(tx).First(&user, record.UserID).Error; err != nil {
-				return err
-			}
-			if int64(user.Quota) < record.Quota {
-				return ErrChannelMonitorWalletInsufficient
-			}
-			if err := applyLockedWalletDelta(tx, &user, int(record.Quota)); err != nil {
-				return err
-			}
+		} else if err := reserveChannelMonitorWallet(tx, record.UserID, int(record.Quota), true); err != nil {
+			return err
 		}
 		if record.FundingTokenID > 0 {
 			var token Token
-			if err := lockForUpdate(tx).First(&token, record.FundingTokenID).Error; err != nil {
+			if err := lockReservationBalance(tx, int(record.Quota)).Select("id", "user_id", "key", "remain_quota", "used_quota", "unlimited_quota").First(&token, record.FundingTokenID).Error; err != nil {
 				return err
 			}
 			if token.UserId != record.UserID || !token.UnlimitedQuota && int64(token.RemainQuota) < record.Quota {
@@ -143,16 +174,6 @@ func AdjustChannelMonitorReservation(ctx context.Context, key string, userID, ex
 		if saved.UserID != userID || saved.Status != "reserved" || saved.Quota != int64(expected) {
 			return errors.New("预扣记录已改变，请核对后处理")
 		}
-		if delta > 0 && requireAvailable && saved.BillingSource == "wallet" {
-			var user User
-			if err := lockForUpdate(tx).First(&user, userID).Error; err != nil {
-				return err
-			}
-			if user.Quota < delta {
-				return ErrChannelMonitorWalletInsufficient
-			}
-		}
-		task := Task{UserId: userID, PrivateData: TaskPrivateData{BillingSource: saved.BillingSource, SubscriptionId: saved.FundingSubscriptionID}}
 		if delta > 0 && saved.BillingSource == taskBillingSubscriptionSource {
 			var sub UserSubscription
 			if err := lockForUpdate(tx).First(&sub, saved.FundingSubscriptionID).Error; err != nil {
@@ -171,23 +192,28 @@ func AdjustChannelMonitorReservation(ctx context.Context, key string, userID, ex
 			}
 			saved.SubscriptionPeriod = &sub.LastResetTime
 			saved.SubscriptionReserved += int64(delta)
-		}
-		if err := applyTaskFundingDelta(tx, &task, delta); err != nil {
-			return err
+			task := Task{UserId: userID, PrivateData: TaskPrivateData{BillingSource: saved.BillingSource, SubscriptionId: saved.FundingSubscriptionID}}
+			if err := applyTaskFundingDelta(tx, &task, delta); err != nil {
+				return err
+			}
+		} else if delta > 0 {
+			if err := reserveChannelMonitorWallet(tx, userID, delta, requireAvailable); err != nil {
+				return err
+			}
 		}
 		if delta > 0 && saved.FundingTokenID > 0 {
 			var token Token
-			if err := lockForUpdate(tx).First(&token, saved.FundingTokenID).Error; err != nil {
+			if err := lockForUpdate(tx).Select("id", "key", "remain_quota", "used_quota", "unlimited_quota").First(&token, saved.FundingTokenID).Error; err != nil {
 				return err
 			}
 			if !token.UnlimitedQuota && token.RemainQuota < delta {
 				return ErrChannelMonitorTokenInsufficient
 			}
-		}
-		var err error
-		tokenKey, err = applyTaskTokenDelta(tx, saved.FundingTokenID, delta)
-		if err != nil {
-			return err
+			var err error
+			tokenKey, err = applyLockedTokenDelta(tx, &token, delta)
+			if err != nil {
+				return err
+			}
 		}
 		amount, err := ChannelMonitorIncomeAmount(int64(target), saved.QuotaPerUnit, "1")
 		if err != nil {

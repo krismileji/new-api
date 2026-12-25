@@ -160,7 +160,7 @@ func applyTaskTokenDelta(tx *gorm.DB, tokenID, delta int) (string, error) {
 		return "", nil
 	}
 	var token Token
-	if err := lockForUpdate(tx).First(&token, tokenID).Error; err != nil {
+	if err := lockForUpdate(tx).Select("id", "key", "remain_quota", "used_quota").First(&token, tokenID).Error; err != nil {
 		return "", err
 	}
 	return applyLockedTokenDelta(tx, &token, delta)
@@ -482,7 +482,7 @@ func applyTaskFundingDelta(tx *gorm.DB, task *Task, delta int) error {
 	// it. Subscription usage below follows the opposite (consume-positive)
 	// convention, so keep the wallet expression explicit here.
 	var user User
-	if err := lockForUpdate(tx).Where("id = ?", task.UserId).First(&user).Error; err != nil {
+	if err := lockForUpdate(tx).Select("id", "quota").Where("id = ?", task.UserId).First(&user).Error; err != nil {
 		return err
 	}
 	return applyLockedWalletDelta(tx, &user, delta)

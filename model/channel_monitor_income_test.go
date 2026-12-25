@@ -168,6 +168,33 @@ func TestChannelMonitorIncomeReservationDatabase(t *testing.T) {
 			})
 			t.Setenv("CHANNEL_MONITOR_INCOME_GAP_DIR", t.TempDir())
 			require.NoError(t, db.Create(&ChannelMonitorIncomeState{ID: 1}).Error)
+			const walletID = 98720
+			wallet := User{Id: walletID, Username: "wallet-limits", AffCode: "limits", Quota: -1}
+			key := "wallet-limits"
+			entry := ChannelMonitorIncome{SettlementKey: ChannelMonitorIncomeKey(key, "request"), ChannelID: 1,
+				UserID: walletID, BillingSource: "wallet", QuotaPerUnit: "100"}
+			_, err := ReserveChannelMonitorIncome(t.Context(), &entry, key)
+			require.ErrorIs(t, err, gorm.ErrRecordNotFound)
+			require.NoError(t, db.Create(&wallet).Error)
+			entry.ID = 0
+			_, err = ReserveChannelMonitorIncome(t.Context(), &entry, key)
+			require.ErrorIs(t, err, ErrChannelMonitorWalletInsufficient)
+			entry.ID, entry.Quota = 0, 100
+			require.NoError(t, db.Model(&wallet).Update("quota", 100).Error)
+			_, err = ReserveChannelMonitorIncome(t.Context(), &entry, key)
+			require.NoError(t, err)
+			require.ErrorIs(t, AdjustChannelMonitorReservation(t.Context(), entry.SettlementKey, walletID, 100, 101, true), ErrChannelMonitorWalletInsufficient)
+			require.NoError(t, db.First(&wallet, walletID).Error)
+			assert.Zero(t, wallet.Quota)
+			finalWallet := ChannelMonitorIncome{SettlementKey: entry.SettlementKey, ChannelID: 2, UserID: walletID, BillingSource: "wallet",
+				Quota: 80, QuotaPerUnit: "200", FundingDelta: -20, Status: "funding_pending", CostEventID: key}
+			require.NoError(t, PrepareChannelMonitorIncomeWithReservation(t.Context(), &finalWallet, entry.SettlementKey))
+			var persisted ChannelMonitorIncome
+			require.NoError(t, db.First(&persisted, entry.ID).Error)
+			assert.Equal(t, persisted, finalWallet, "the caller needs the durable settlement snapshot including the original quota unit")
+			require.NoError(t, SettleChannelMonitorIncomeFunding(t.Context(), entry.SettlementKey, walletID, 0, 0, -20))
+			require.NoError(t, db.First(&wallet, walletID).Error)
+			assert.Equal(t, 20, wallet.Quota)
 			plan := SubscriptionPlan{Id: 98721, Title: "reservation", QuotaResetPeriod: "never"}
 			require.NoError(t, db.Create(&plan).Error)
 			for i, source := range []string{"wallet", "subscription"} {
@@ -358,6 +385,12 @@ func TestChannelMonitorIncomeIndependentReservationsDoNotWaitForBatchLocks(t *te
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 			defer cancel()
 			go func() {
+				if tc.batch {
+					// A statistics-only flush must be able to run while an
+					// unrelated wallet's reservation is still in flight.
+					addNewRecord(BatchUpdateTypeRequestCount, 98902, 1)
+					batchUpdate()
+				}
 				income := ChannelMonitorIncome{SettlementKey: ChannelMonitorIncomeKey("independent-second", "request"), UserID: 98902, ChannelID: 1, FundingTokenID: 98902, BillingSource: "wallet", Quota: 100, QuotaPerUnit: "100"}
 				_, err := ReserveChannelMonitorIncome(ctx, &income, "independent-second")
 				secondDone <- err
@@ -380,6 +413,9 @@ func TestChannelMonitorIncomeIndependentReservationsDoNotWaitForBatchLocks(t *te
 				require.NoError(t, db.First(&token, id).Error)
 				assert.Equal(t, 900, user.Quota)
 				assert.Equal(t, 900, token.RemainQuota)
+				if tc.batch && id == 98902 {
+					assert.Equal(t, 1, user.RequestCount)
+				}
 			}
 			common.BatchUpdateEnabled = true
 			addNewRecord(BatchUpdateTypeUserQuota, 98902, -10)
@@ -442,6 +478,64 @@ func TestChannelMonitorIncomeIndependentReservationsDoNotWaitForBatchLocks(t *te
 			require.NoError(t, db.First(&user, 98902).Error)
 			assert.Equal(t, 7, statsUser.UsedQuota)
 			assert.Equal(t, 690, user.Quota)
+		})
+	}
+}
+
+func TestChannelMonitorIncomeConcurrentZeroReservations(t *testing.T) {
+	for _, engine := range []string{"mysql", "postgres"} {
+		t.Run(engine, func(t *testing.T) {
+			db := setupChannelDailyCostBatchDatabase(t, engine)
+			resetBatchUpdateTestState(t)
+			redisEnabled := common.RedisEnabled
+			common.RedisEnabled = false
+			t.Cleanup(func() { common.RedisEnabled = redisEnabled })
+			tables := []any{&ChannelMonitorIncome{}, &User{}, &Token{}}
+			require.NoError(t, db.AutoMigrate(tables...))
+			t.Cleanup(func() { assert.NoError(t, db.Migrator().DropTable(tables...)) })
+			common.BatchUpdateEnabled = true
+			const id = 98903
+			require.NoError(t, db.Create(&User{Id: id, Username: "shared", Quota: 100}).Error)
+			require.NoError(t, db.Create(&Token{Id: id, UserId: id, Key: "shared", RemainQuota: 100}).Error)
+			// Pause after both balances have been checked, before commit.
+			firstCtx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			entered, release := make(chan struct{}), make(chan struct{})
+			require.NoError(t, db.Callback().Query().After("gorm:query").Register("hold-zero-reservation", func(tx *gorm.DB) {
+				if tx.Statement.Context == firstCtx && tx.Statement.Table == "tokens" {
+					close(entered)
+					select {
+					case <-release:
+					case <-firstCtx.Done():
+						tx.AddError(firstCtx.Err())
+					}
+				}
+			}))
+			t.Cleanup(func() { assert.NoError(t, db.Callback().Query().Remove("hold-zero-reservation")) })
+			first := ChannelMonitorIncome{SettlementKey: ChannelMonitorIncomeKey("zero-a", "request"), ChannelID: 1,
+				UserID: id, FundingTokenID: id, BillingSource: "wallet", QuotaPerUnit: "100"}
+			second := first
+			second.SettlementKey = ChannelMonitorIncomeKey("zero-b", "request")
+			second.ChannelID = 2
+			done := make(chan error, 1)
+			go func() {
+				_, err := ReserveChannelMonitorIncome(firstCtx, &first, "zero-a")
+				done <- err
+			}()
+			select {
+			case <-entered:
+			case err := <-done:
+				require.FailNowf(t, "first reservation did not reach token validation", "%v", err)
+			}
+			ctx, stop := context.WithTimeout(t.Context(), 3*time.Second)
+			defer stop()
+			_, err := ReserveChannelMonitorIncome(ctx, &second, "zero-b")
+			close(release)
+			require.NoError(t, <-done)
+			require.NoError(t, err, "validating a zero debit must not exclude another reader")
+			var count int64
+			require.NoError(t, db.Model(&ChannelMonitorIncome{}).Where("user_id = ? AND status = ? AND quota = 0", id, "reserved").Count(&count).Error)
+			assert.EqualValues(t, 2, count)
 		})
 	}
 }

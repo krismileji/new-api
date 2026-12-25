@@ -82,47 +82,47 @@ func pendingBatchUpdateDelta(type_ int, id int) int {
 }
 
 func batchUpdate() {
-	userQuotaBatchMutationLock.Lock()
-	tokenQuotaBatchMutationLock.Lock()
+	// A waiting writer would block new wallet reservations for every user.
+	// In the usual stats-only batch, leave both balance maps untouched.
+	userLock, tokenLock := userQuotaBatchMutationLock.RLocker(), tokenQuotaBatchMutationLock.RLocker()
+	userLock.Lock()
+	tokenLock.Lock()
+	holdQuotaLocks := common.UsingMainDatabase(common.DatabaseTypeSQLite) ||
+		len(batchUpdateStores[BatchUpdateTypeUserQuota]) > 0 || len(batchUpdateStores[BatchUpdateTypeTokenQuota]) > 0
+	if holdQuotaLocks {
+		tokenLock.Unlock()
+		userLock.Unlock()
+		userLock, tokenLock = &userQuotaBatchMutationLock, &tokenQuotaBatchMutationLock
+		userLock.Lock()
+		tokenLock.Lock()
+	}
 
-	// check if there's any data to update
+	var stores [BatchUpdateTypeCount]map[int]int
 	hasData := false
 	for i := range BatchUpdateTypeCount {
+		if !holdQuotaLocks && (i == BatchUpdateTypeUserQuota || i == BatchUpdateTypeTokenQuota) {
+			continue
+		}
 		batchUpdateLocks[i].Lock()
 		if len(batchUpdateStores[i]) > 0 {
 			hasData = true
-			batchUpdateLocks[i].Unlock()
-			break
+			stores[i] = batchUpdateStores[i]
+			batchUpdateStores[i] = make(map[int]int)
 		}
 		batchUpdateLocks[i].Unlock()
 	}
-
+	if !holdQuotaLocks || !hasData {
+		tokenLock.Unlock()
+		userLock.Unlock()
+	}
 	if !hasData {
-		tokenQuotaBatchMutationLock.Unlock()
-		userQuotaBatchMutationLock.Unlock()
 		return
 	}
 
 	common.SysLog(common.LogText("batch update started"))
-	stores := make([]map[int]int, BatchUpdateTypeCount)
-	for i := range BatchUpdateTypeCount {
-		batchUpdateLocks[i].Lock()
-		stores[i] = batchUpdateStores[i]
-		batchUpdateStores[i] = make(map[int]int)
-		batchUpdateLocks[i].Unlock()
-	}
-
 	userQuotaStore := stores[BatchUpdateTypeUserQuota]
 	usedQuotaStore := stores[BatchUpdateTypeUsedQuota]
 	requestCountStore := stores[BatchUpdateTypeRequestCount]
-	// A stats-only flush has no pending balance deltas to protect. Let
-	// row-locking databases serialize updates to individual accounts.
-	holdQuotaLocks := len(userQuotaStore) > 0 || len(stores[BatchUpdateTypeTokenQuota]) > 0 ||
-		common.UsingMainDatabase(common.DatabaseTypeSQLite)
-	if !holdQuotaLocks {
-		tokenQuotaBatchMutationLock.Unlock()
-		userQuotaBatchMutationLock.Unlock()
-	}
 
 	userIDs := make(map[int]struct{}, len(userQuotaStore)+len(usedQuotaStore)+len(requestCountStore))
 	for key := range userQuotaStore {
@@ -138,7 +138,7 @@ func batchUpdate() {
 		updateUserQuotaUsedQuotaAndRequestCount(key, userQuotaStore[key], usedQuotaStore[key], requestCountStore[key])
 	}
 	if holdQuotaLocks {
-		userQuotaBatchMutationLock.Unlock()
+		userLock.Unlock()
 	}
 
 	for i, store := range stores {
@@ -158,7 +158,7 @@ func batchUpdate() {
 		}
 	}
 	if holdQuotaLocks {
-		tokenQuotaBatchMutationLock.Unlock()
+		tokenLock.Unlock()
 	}
 	common.SysLog(common.LogText("batch update finished"))
 }
