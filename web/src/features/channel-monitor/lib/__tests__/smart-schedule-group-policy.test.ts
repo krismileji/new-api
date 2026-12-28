@@ -114,6 +114,36 @@ const defaultPolicy: ChannelMonitorSmartSchedulePolicyFormValues = {
 }
 
 describe('smart schedule group policy', () => {
+  test('validates failover settings without weakening either protection switch', () => {
+    const schema = createChannelMonitorSmartSchedulePolicySchema()
+    const order = { mode: 'manual', channel_ids: [7, 11] }
+    const policy = {
+      ...defaultPolicy,
+      fixedOrders: [{ model: 'model-a', order }],
+    }
+    expect(schema.parse(policy).fixedOrders).toEqual(policy.fixedOrders)
+    expect(
+      schema.safeParse({ ...policy, stabilityEnabled: false }).success
+    ).toBe(false)
+    expect(
+      schema.safeParse({ ...policy, immediateEjectionEnabled: false }).success
+    ).toBe(false)
+    expect(schema.safeParse({ ...policy, models: ['model-b'] }).success).toBe(
+      false
+    )
+    for (const invalid of [
+      { channel_ids: [] },
+      { channel_ids: [7, 7] },
+      { channel_ids: [-1] },
+    ]) {
+      expect(
+        schema.safeParse({
+          ...policy,
+          fixedOrders: [{ model: '', order: { ...order, ...invalid } }],
+        }).success
+      ).toBe(false)
+    }
+  })
   test('preserves the independent ejection switch across API mapping and defaults legacy policies to enabled', () => {
     const policies = channelMonitorSmartScheduleGroupPoliciesToApi([
       createChannelMonitorSmartScheduleGroupPolicy('vip', {

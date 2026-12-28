@@ -1,6 +1,7 @@
 package model
 
 import (
+	"slices"
 	"sort"
 
 	"github.com/QuantumNous/new-api/common"
@@ -35,7 +36,7 @@ func getRandomSatisfiedChannelWithoutCacheWithTrafficPolicy(
 	}
 
 	matchingModelName := ratio_setting.RoutingMatchModelName(modelName)
-	if matchingModelName != "" && matchingModelName != modelName {
+	if matchingModelName != "" && matchingModelName != modelName && !trafficPolicy.strictFixedModel(group, modelName) {
 		channel, err = getChannelFromDatabasePoolWithTrafficPolicy(
 			group, matchingModelName, modelName, retry, requestPath, options, trafficPolicy,
 		)
@@ -75,7 +76,11 @@ func getChannelFromDatabasePoolWithTrafficPolicy(
 ) (*Channel, error) {
 	query := DB.Model(&Ability{}).
 		Where(commonGroupCol+" = ? AND model = ? AND enabled = ?", group, poolModelName, true)
-	query = applyChannelSelectionOptions(query, options)
+	pool := channelSmartScheduleRoutePool{group, poolModelName}
+	observePool := trafficPolicy.fixedOrder(pool).keepIncumbent()
+	if !observePool {
+		query = applyChannelSelectionOptions(query, options)
+	}
 
 	var abilities []Ability
 	if err := query.
@@ -117,6 +122,7 @@ func getChannelFromDatabasePoolWithTrafficPolicy(
 	}
 
 	available := make([]Ability, 0, len(abilities))
+	excluded := make(map[int]bool)
 	filteredForRequest := false
 	for _, ability := range abilities {
 		if _, paused := pausedChannelIds[ability.ChannelId]; paused {
@@ -126,10 +132,19 @@ func getChannelFromDatabasePoolWithTrafficPolicy(
 		if channel == nil {
 			continue
 		}
+		if observePool && slices.Contains(options.ExcludedChannelIds, ability.ChannelId) {
+			available = append(available, ability)
+			excluded[ability.ChannelId] = true
+			continue
+		}
 		matches, kind := ChannelSatisfiesFilters(channel, requestModelName, options.Filters)
 		options.FilterResult.record(kind)
 		if !matches {
 			filteredForRequest = true
+			if observePool {
+				available = append(available, ability)
+				excluded[ability.ChannelId] = true
+			}
 			continue
 		}
 		available = append(available, ability)
@@ -139,7 +154,7 @@ func getChannelFromDatabasePoolWithTrafficPolicy(
 	}
 	allowDegradedFallback := retry > 0 || options.smartScheduleDegradedFallback
 	routes, logicalRuntime, err := channelSmartScheduleDatabaseRoutes(
-		available, channelById, group, poolModelName, trafficPolicy, allowDegradedFallback,
+		available, channelById, group, poolModelName, trafficPolicy, options, excluded, allowDegradedFallback,
 	)
 	if err != nil {
 		return nil, err
@@ -150,6 +165,7 @@ func getChannelFromDatabasePoolWithTrafficPolicy(
 	routes = filterChannelSmartScheduleStableCachedRoutes(
 		routes, group, poolModelName, trafficPolicy, allowDegradedFallback,
 	)
+	routes = applyChannelSmartScheduleFixedOrder(routes, logicalRuntime, pool, trafficPolicy, nil)
 	// Only an unfiltered pool can identify a distribution change. A request
 	// rejected by a particular endpoint still counts at its selection time.
 	distributionRoutes := routes

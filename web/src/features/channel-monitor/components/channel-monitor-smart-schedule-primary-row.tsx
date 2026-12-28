@@ -124,7 +124,11 @@ export function ChannelMonitorSmartSchedulePrimaryRow(props: {
                   : `${formatNumber(active, 'zh-CN')}/${formatNumber(entry.routes.length, 'zh-CN')} 已生效 · 详情`}
               </Button>
             </>
-          ) : (
+          ) : null}
+          {entry.kind === 'route' && entry.fixed_order_suspended && (
+            <Badge variant='warning'>手动顺序生效中，固定已暂挂</Badge>
+          )}
+          {entry.kind === 'route' && !entry.fixed_order_suspended && (
             <span className='text-muted-foreground'>
               {entry.allow_stability_degrade
                 ? '允许稳定性降级'
@@ -141,7 +145,10 @@ export function ChannelMonitorSmartSchedulePrimaryRow(props: {
               type='button'
               variant='ghost'
               size='sm'
-              disabled={props.disabled}
+              disabled={
+                props.disabled ||
+                (entry.kind === 'route' && entry.fixed_order_suspended)
+              }
               aria-label={`编辑 ${label}`}
               id={`primary-edit-${entry.key}`}
               onClick={props.onEdit}

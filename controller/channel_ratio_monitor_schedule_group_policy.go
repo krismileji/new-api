@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -44,7 +45,9 @@ const (
 )
 
 type channelSmartScheduleGroupPolicy struct {
-	FirstTokenContext *channelSmartScheduleFirstTokenContext `json:"first_token_context,omitempty"`
+	FirstTokenContext *channelSmartScheduleFirstTokenContext          `json:"first_token_context,omitempty"`
+	FixedOrder        *model.ChannelSmartScheduleFixedOrder           `json:"fixed_order,omitempty"`
+	ModelFixedOrders  map[string]model.ChannelSmartScheduleFixedOrder `json:"model_fixed_orders,omitempty"`
 
 	Group                                           string                       `json:"group"`
 	Strategy                                        *string                      `json:"strategy,omitempty"`
@@ -144,7 +147,8 @@ func (policy channelSmartScheduleGroupPolicy) MarshalJSON() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	var fields map[string]any
+	// Keep ordered channel IDs intact when removing legacy fields.
+	var fields map[string]common.RawMessage
 	if err := common.Unmarshal(raw, &fields); err != nil {
 		return nil, err
 	}
@@ -198,6 +202,9 @@ func channelSmartScheduleMinutesFromSeconds(seconds int) int {
 }
 
 type channelSmartSchedulePolicy struct {
+	FixedOrder       *model.ChannelSmartScheduleFixedOrder
+	ModelFixedOrders map[string]model.ChannelSmartScheduleFixedOrder
+
 	FirstTokenContext                               *channelSmartScheduleFirstTokenContext
 	Strategy                                        string
 	StabilityEnabled                                bool
@@ -404,6 +411,26 @@ func normalizeChannelSmartScheduleGroupPolicies(policies []channelSmartScheduleG
 			return nil, err
 		}
 		policy.Models = &models
+		if policy.FixedOrder != nil {
+			if err := policy.validateFixedOrder(*policy.FixedOrder); err != nil {
+				return nil, fmt.Errorf("分组 %s：%w", policy.Group, err)
+			}
+		}
+		if len(policy.ModelFixedOrders) > maxChannelMonitorSmartScheduleModelCount {
+			return nil, fmt.Errorf("独立调度模式不能超过 %d 个模型", maxChannelMonitorSmartScheduleModelCount)
+		}
+		for modelName, order := range policy.ModelFixedOrders {
+			if modelName == "" || strings.TrimSpace(modelName) != modelName ||
+				utf8.RuneCountInString(modelName) > maxChannelMonitorSmartScheduleModelLength {
+				return nil, errors.New("独立调度模式的模型名称无效")
+			}
+			if len(models) > 0 && !slices.Contains(models, modelName) {
+				return nil, fmt.Errorf("模型 %s 不在分组 %s 的参与模型范围内", modelName, policy.Group)
+			}
+			if err := policy.validateFixedOrder(order); err != nil {
+				return nil, fmt.Errorf("分组 %s 模型 %s：%w", policy.Group, modelName, err)
+			}
+		}
 		modelOrder, err := normalizeChannelMonitorSmartScheduleModels(policy.ModelOrder, "模型卡片顺序")
 		if err != nil {
 			return nil, err
@@ -597,6 +624,37 @@ func normalizeChannelSmartScheduleGroupPolicies(policies []channelSmartScheduleG
 	return normalized, nil
 }
 
+func (policy channelSmartScheduleGroupPolicy) validateFixedOrder(order model.ChannelSmartScheduleFixedOrder) error {
+	switch order.Mode {
+	case "manual":
+		if len(order.ChannelIDs) == 0 {
+			return errors.New("手动固定至少需要一个渠道")
+		}
+		if !*policy.StabilityEnabled || !*policy.ImmediateEjectionEnabled {
+			return errors.New("手动固定需要开启稳定性保护和立即摘除")
+		}
+	case "auto":
+		// Keep the inactive list so switching back to manual restores the same order.
+	default:
+		return errors.New("调度模式无效")
+	}
+	seen := make(map[int]struct{}, len(order.ChannelIDs))
+	for _, id := range order.ChannelIDs {
+		if id <= 0 {
+			return errors.New("固定顺序中的渠道编号必须为正整数")
+		}
+		if _, exists := seen[id]; exists {
+			return fmt.Errorf("固定顺序中的渠道编号 %d 重复", id)
+		}
+		seen[id] = struct{}{}
+	}
+	return nil
+}
+
+func (policy channelSmartSchedulePolicy) fixedOrder(modelName string) *model.ChannelSmartScheduleFixedOrder {
+	return model.ResolveChannelSmartScheduleFixedOrder(policy.FixedOrder, policy.ModelFixedOrders, modelName)
+}
+
 func (configured channelSmartScheduleGroupPolicy) policy() channelSmartSchedulePolicy {
 	immediateEjectionEnabled := true
 	if configured.ImmediateEjectionEnabled != nil {
@@ -670,6 +728,9 @@ func (configured channelSmartScheduleGroupPolicy) policy() channelSmartScheduleP
 		firstTokenContext = defaultChannelSmartScheduleFirstTokenContext()
 	}
 	return channelSmartSchedulePolicy{
+		FixedOrder:       configured.FixedOrder,
+		ModelFixedOrders: configured.ModelFixedOrders,
+
 		FirstTokenContext:                               firstTokenContext,
 		Strategy:                                        *configured.Strategy,
 		StabilityEnabled:                                *configured.StabilityEnabled,

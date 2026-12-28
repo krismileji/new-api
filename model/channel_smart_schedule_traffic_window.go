@@ -13,7 +13,8 @@ import (
 type ChannelSmartScheduleTrafficWindow struct {
 	Distribution string
 	SinceMs      int64
-	RecheckAt    int64 `json:",omitempty"`
+	RecheckAt    int64                                `json:",omitempty"`
+	FixedOrder   *channelSmartScheduleFixedOrderState `json:",omitempty"`
 }
 
 type channelSmartScheduleTrafficWindows map[string]map[string]ChannelSmartScheduleTrafficWindow
@@ -90,11 +91,12 @@ func channelSmartSchedulePoolDistribution(
 		outside := matchingChannelSmartScheduleRoutes(available, func(route *channelSmartScheduleCachedRoute) bool {
 			return !slices.Contains(cooling, route.channelId)
 		})
-		if eligible := channelSmartScheduleMonitorEligibleCandidates(outside, runtime, pool, overlays, policy); len(eligible) > 0 {
+		if eligible := channelSmartScheduleMonitorEligibleCandidates(outside, runtime, pool, overlays, policy, nil); len(eligible) > 0 {
 			return channelSmartScheduleDistribution(eligible, now)
 		}
 	}
-	return channelSmartScheduleDistribution(channelSmartScheduleMonitorEligibleCandidates(available, runtime, pool, overlays, policy), now)
+	eligible := channelSmartScheduleMonitorEligibleCandidates(available, runtime, pool, overlays, policy, nil)
+	return channelSmartScheduleDistribution(eligible, now)
 }
 
 // Publish the boundary with the monitor companion, leaving the routing payload
@@ -104,18 +106,37 @@ func buildChannelSmartScheduleTrafficWindows(
 	overlays map[channelLogicalSmartScheduleRouteKey]channelLogicalSmartScheduleRouteOverlay,
 	previous channelSmartScheduleTrafficWindows, atMs int64,
 ) channelSmartScheduleTrafficWindows {
-	policy := currentChannelSmartScheduleTrafficPolicy()
+	live := currentChannelSmartScheduleTrafficPolicy()
+	// A Redis lease, a concurrent write or a stale revision can still reject
+	// this build. Share the immutable configuration, never its live incumbents.
+	policy := &channelSmartScheduleTrafficPolicy{
+		enabled: live.enabled, faulted: live.faulted,
+		allModels: live.allModels, modelsByGroup: live.modelsByGroup, orders: live.orders,
+	}
 	windows := make(channelSmartScheduleTrafficWindows)
 	for group, models := range cache {
 		for name, routes := range models {
 			if !policy.managesPool(group, name) {
 				continue
 			}
-			key := channelSmartSchedulePoolDistribution(routes, runtime, channelSmartScheduleRoutePool{group, name}, overlays, policy, nil, atMs/1000)
+			pool := channelSmartScheduleRoutePool{group, name}
+			now := atMs / 1000
 			window := previous[group][name]
+			if policy.fixedOrder(pool).keepIncumbent() {
+				policy.restoreFixedOrder(pool, live.fixedOrderState(pool))
+				policy.restoreFixedOrder(pool, window.FixedOrder)
+				available := matchingChannelSmartScheduleRoutes(routes, func(route *channelSmartScheduleCachedRoute) bool {
+					return route.participates && route.trafficPausedUntil <= now
+				})
+				candidates := coalesceChannelSmartScheduleLogicalRoutesWithRouting(available, runtime, group, name, overlays)
+				candidates = filterChannelSmartScheduleParticipatingCachedRoutes(candidates, group, name, policy)
+				observeChannelSmartScheduleFixedOrder(candidates, runtime, pool, policy, now)
+			}
+			key := channelSmartSchedulePoolDistribution(routes, runtime, pool, overlays, policy, nil, now)
 			if window.Distribution != key || window.SinceMs == 0 {
 				window = ChannelSmartScheduleTrafficWindow{Distribution: key, SinceMs: atMs}
 			}
+			window.FixedOrder = policy.fixedOrderState(pool)
 			// A timed pause can expire without another publication. Degraded
 			// rankings can also expire independently of the snapshot.
 			window.RecheckAt = 0
@@ -129,6 +150,11 @@ func buildChannelSmartScheduleTrafficWindows(
 						window.RecheckAt = until
 					}
 				}
+			}
+			// With failback disabled a cooldown can change the incumbent
+			// independently of a snapshot publication.
+			if window.FixedOrder != nil {
+				window.RecheckAt = now
 			}
 			if windows[group] == nil {
 				windows[group] = make(map[string]ChannelSmartScheduleTrafficWindow)

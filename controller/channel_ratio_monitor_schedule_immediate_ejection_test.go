@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"errors"
 	"net/url"
 	"os"
@@ -9,8 +10,10 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/glebarez/sqlite"
 	mysqlDriver "github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/assert"
@@ -70,7 +73,7 @@ func setupImmediateEjectionDatabase(t *testing.T, engine string) *gorm.DB {
 	})
 	tables := []any{
 		&model.Option{}, &model.Channel{}, &model.Ability{}, &model.ChannelRatioMonitor{},
-		&model.ChannelSmartScheduleRouteState{}, &model.ChannelSmartScheduleGroupPause{},
+		&model.ChannelSmartScheduleRouteState{}, &model.ChannelSmartScheduleGroupPause{}, &model.ChannelSmartScheduleChannelPrimaryRule{},
 		&model.ChannelSmartScheduleModelSampleState{}, &model.ChannelMonitorRedisEffectState{},
 		&model.ChannelLogicalSmartScheduleRouteState{},
 	}
@@ -87,6 +90,155 @@ func setupImmediateEjectionDatabase(t *testing.T, engine string) *gorm.DB {
 	require.NoError(t, db.Raw(versionQuery).Scan(&version).Error)
 	t.Logf("database=%s version=%s", engine, version)
 	return db
+}
+
+func TestChannelSmartScheduleFixedOrderProtectionDatabaseMatrix(t *testing.T) {
+	for _, engine := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(engine, func(t *testing.T) {
+			db := setupImmediateEjectionDatabase(t, engine)
+			now := common.GetTimestamp()
+			for i, id := range []int{9201, 9202} {
+				priority := int64(3 - i)
+				require.NoError(t, db.Create(&model.Channel{
+					Id: id, Name: "fixed order", Status: common.ChannelStatusEnabled, Group: "vip", Models: "model-a,model-b",
+					Type: constant.ChannelTypeOpenAI, Key: "trial-key",
+				}).Error)
+				for _, name := range []string{"model-a", "model-b"} {
+					require.NoError(t, db.Create(&model.Ability{
+						ChannelId: id, Group: "vip", Model: name, Enabled: true, Priority: &priority, Weight: 100,
+					}).Error)
+					require.NoError(t, db.Create(&model.ChannelSmartScheduleRouteState{
+						ChannelId: id, GroupName: "vip", ModelName: name, ParticipationSet: true,
+						Revision: 1, BaseRank: i + 1, BasePriority: priority, BaseWeight: 100,
+					}).Error)
+				}
+			}
+			pin := model.ChannelSmartScheduleRoutePrimaryOptions{DurationMinutes: -1, AllowStabilityDegrade: false}
+			_, err := model.SaveChannelSmartScheduleRoutePrimary(9201, "vip", "model-a", pin)
+			require.NoError(t, err)
+
+			policy := channelSmartScheduleTestGroupPolicy(
+				"vip", channelMonitorSmartScheduleStrategyRatio, true, channelMonitorSmartScheduleApplyPriorityWeight,
+				[]string{"model-a", "model-b"}, 3, 80, 30,
+			)
+			policy.SampleMode = common.GetPointer(channelMonitorSmartScheduleSampleTraffic)
+			policy.ModelFixedOrders = map[string]model.ChannelSmartScheduleFixedOrder{
+				"model-a": {Mode: "manual", ChannelIDs: []int{9201, 9202}},
+			}
+			previous, revision := "original", "ordered"
+			usePersistedChannelMonitorOptions(t, db, map[string]string{
+				channelMonitorSmartScheduleEnabledOption:         "true",
+				channelMonitorSmartScheduleControlRevisionOption: previous,
+			})
+			changed, err := model.UpdateChannelMonitorSettingsOptions(map[string]string{
+				channelMonitorSmartScheduleGroupPoliciesOption:   channelSmartScheduleTestGroupPoliciesJSON(t, policy),
+				channelMonitorSmartScheduleControlRevisionOption: revision,
+			}, true, &previous)
+			require.NoError(t, err)
+			require.True(t, changed)
+			var suspended model.Ability
+			require.NoError(t, db.Where(&model.Ability{ChannelId: 9201, Group: "vip", Model: "model-a"}).First(&suspended).Error)
+			assert.Equal(t, uint(100), suspended.Weight, "fallback must not inherit a legacy pin's weight")
+
+			// Low samples would allocate exploration traffic in automatic mode.
+			conflict, err := refreshChannelSmartScheduleAdaptivePoolWithWindowReader(
+				context.Background(), channelSmartScheduleRoutePoolKey{group: "vip", model: "model-a"},
+				policy.policy(), revision, db,
+				func(context.Context, int, string) (service.ChannelMonitorRedisRouteHealthWindow, bool, error) {
+					return healthyScheduleWindow(now, 100, 20), true, nil
+				},
+				func(context.Context, int, string) (int64, error) { return 0, nil }, now, 0,
+			)
+			require.NoError(t, err)
+			require.False(t, conflict)
+			var backup model.ChannelSmartScheduleRouteState
+			require.NoError(t, db.Where("channel_id = ? AND model_name = ?", 9202, "model-a").First(&backup).Error)
+			assert.Empty(t, backup.TemporaryTrafficKind)
+			assert.False(t, backup.SamplingCandidate)
+			assert.Positive(t, backup.RollingStabilitySampleCount)
+
+			// A suspended legacy pin cannot prevent ejection, nor clear it on edit.
+			protected, err := model.ProtectChannelSmartScheduleRouteOnShortTermFailure(9201, "vip", "model-a", now+60, "失败", revision)
+			require.NoError(t, err)
+			require.True(t, protected.Handled)
+			retry := &service.RetryParam{TokenGroup: "vip", ModelName: "model-a", RequestPath: "/v1/chat/completions"}
+			assert.Nil(t, newRelayRetryRouting().eligibleSameChannel(retry, 9201, "vip", nil))
+			pin.ConfirmStabilityOverride = true
+			_, err = model.SaveChannelSmartScheduleRoutePrimary(9201, "vip", "model-a", pin)
+			require.ErrorContains(t, err, "手动顺序")
+			info, err := model.GetChannelSmartSchedulePrimaryManagement()
+			require.NoError(t, err)
+			require.Len(t, info.RoutePrimaries, 1)
+			assert.True(t, info.RoutePrimaries[0].FixedOrderSuspended)
+			_, err = model.SaveChannelSmartScheduleRoutePrimary(9201, "vip", "model-a", model.ChannelSmartScheduleRoutePrimaryOptions{})
+			require.NoError(t, err)
+			rule, err := model.SaveChannelSmartScheduleChannelPrimaryRule(9201, model.ChannelSmartScheduleChannelPrimaryRuleOptions{
+				Group: "vip", DurationMinutes: -1, ConfirmStabilityOverride: true,
+			})
+			require.NoError(t, err)
+			assert.Equal(t, 1, rule.FixedRoutes)
+			info, err = model.GetChannelSmartSchedulePrimaryManagement()
+			require.NoError(t, err)
+			require.Empty(t, info.RoutePrimaries)
+			require.Len(t, info.ChannelRules, 1)
+			require.Len(t, info.ChannelRules[0].Routes, 2)
+			assert.Equal(t, "fixed_order", info.ChannelRules[0].Routes[0].Status)
+			assert.Equal(t, "active", info.ChannelRules[0].Routes[1].Status)
+
+			released, err := model.AdvanceExpiredChannelSmartScheduleDegradedRoutes(now+60, revision, []model.ChannelSmartScheduleStabilityReleasePool{
+				{Group: "vip", Model: "model-a", StabilityReleaseMaxPromptTokens: 2048},
+			})
+			require.NoError(t, err)
+			require.Len(t, released.Released, 1)
+			policy.ModelFixedOrders["model-a"] = model.ChannelSmartScheduleFixedOrder{Mode: "manual", ChannelIDs: []int{9202, 9201}}
+			_, err = model.UpdateChannelMonitorSettingsOptions(map[string]string{
+				channelMonitorSmartScheduleGroupPoliciesOption:   channelSmartScheduleTestGroupPoliciesJSON(t, policy),
+				channelMonitorSmartScheduleControlRevisionOption: "reordered",
+			}, true, &revision)
+			require.NoError(t, err)
+			var trial model.ChannelSmartScheduleRouteState
+			require.NoError(t, db.Where("channel_id = ? AND model_name = ?", 9201, "model-a").First(&trial).Error)
+			assert.Equal(t, model.ChannelSmartScheduleStabilityProbing, trial.StabilityState)
+			assert.Equal(t, now+60, trial.StabilitySince)
+			assert.Equal(t, 2048, trial.StabilityReleaseMaxPromptTokens)
+
+			t.Run("recovery trial permits in-request retries only", func(t *testing.T) {
+				assert.Equal(t, model.ChannelSmartScheduleAffinityTemporarilyUnavailable,
+					model.ChannelSmartScheduleAffinityEligibility("vip", "model-a", 9201, retry.RequestPath))
+				for _, credential := range []*relayRetryCredential{nil, {key: "trial-key"}} {
+					routing := newRelayRetryRouting()
+					routing.retrySameChannel(&model.Channel{Id: 9201}, "vip")
+					routing.sameCredential = credential
+					selected, group, err := routing.selectChannel(retry)
+					require.NoError(t, err)
+					require.NotNil(t, selected)
+					assert.Equal(t, 9201, selected.Id)
+					assert.Equal(t, "vip", group)
+				}
+				routing := newRelayRetryRouting()
+				routing.exclude(9201)
+				assert.Nil(t, routing.eligibleSameChannel(retry, 9201, "vip", nil))
+				large := *retry
+				large.SelectionOptions.EstimatedPromptTokens = 2049
+				assert.Nil(t, newRelayRetryRouting().eligibleSameChannel(&large, 9201, "vip", nil))
+				service.StartChannelRateLimitCooldown(9201, "model-a", 60)
+				t.Cleanup(service.ClearChannelRateLimitCooldowns)
+				assert.Nil(t, newRelayRetryRouting().eligibleSameChannel(retry, 9201, "vip", nil))
+			})
+
+			_, err = model.ClearChannelSmartScheduleRouteStability(9201, "vip", "model-a", 3, 100)
+			require.NoError(t, err)
+			policy.ModelFixedOrders = nil
+			_, err = model.UpdateChannelMonitorSettingsOptions(map[string]string{
+				channelMonitorSmartScheduleGroupPoliciesOption:   channelSmartScheduleTestGroupPoliciesJSON(t, policy),
+				channelMonitorSmartScheduleControlRevisionOption: "automatic",
+			}, true, common.GetPointer("reordered"))
+			require.NoError(t, err)
+			var resumed model.Ability
+			require.NoError(t, db.Where(&model.Ability{ChannelId: 9201, Group: "vip", Model: "model-a"}).First(&resumed).Error)
+			assert.Equal(t, uint(1000), resumed.Weight, "returning to automatic must reactivate the saved channel rule")
+		})
+	}
 }
 
 func TestChannelSmartScheduleImmediateEjectionDatabaseMatrix(t *testing.T) {

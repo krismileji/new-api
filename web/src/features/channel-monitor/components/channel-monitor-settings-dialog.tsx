@@ -144,7 +144,10 @@ import {
   type ChannelMonitorSettingsUpdateMode,
 } from '../lib/settings-update'
 import { channelMonitorSmartScheduleGroupPoliciesToForm } from '../lib/smart-schedule-group-policy'
-import type { ChannelMonitorSettings } from '../types'
+import type {
+  ChannelMonitorSettings,
+  ChannelMonitorSmartScheduleRoute,
+} from '../types'
 import { channelMonitorDialogContentClassName } from './channel-monitor-dialog-layout'
 import { ChannelMonitorEmailNotificationFields } from './channel-monitor-email-notification-fields'
 import { ChannelMonitorFieldInfo } from './channel-monitor-field-info'
@@ -163,6 +166,7 @@ type ChannelMonitorSettingsDialogProps = {
 
 type ChannelMonitorSmartScheduleSettingsSheetProps = {
   settings: ChannelMonitorSettings
+  routes?: readonly ChannelMonitorSmartScheduleRoute[]
   modelOptionsByGroup: ReadonlyMap<string, string[]>
   groupOptions: string[]
   open: boolean
@@ -172,6 +176,7 @@ type ChannelMonitorSmartScheduleSettingsSheetProps = {
 
 type ChannelMonitorSettingsFormProps = {
   settings: ChannelMonitorSettings
+  routes?: readonly ChannelMonitorSmartScheduleRoute[]
   modelOptionsByGroup: ReadonlyMap<string, string[]>
   groupOptions: string[]
   initialSection: ChannelMonitorSettingsSection
@@ -999,6 +1004,7 @@ function ChannelMonitorSettingsForm(props: ChannelMonitorSettingsFormProps) {
               onSubmit={handleSubmit}
             >
               <ChannelMonitorSmartScheduleFields
+                routes={props.routes}
                 form={form}
                 modelOptionsByGroup={props.modelOptionsByGroup}
                 groupOptions={props.groupOptions}

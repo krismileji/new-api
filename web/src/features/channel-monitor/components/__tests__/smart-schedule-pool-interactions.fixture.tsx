@@ -512,7 +512,7 @@ const primaryToggle = await renderPool({
 })
 const setPrimaryButtons =
   primaryToggle.container.querySelectorAll<HTMLButtonElement>(
-    '[aria-label="固定 北京备用渠道 为主渠道"]'
+    '[aria-label="设置 北京备用渠道 的固定顺序"]'
   )
 assert.equal(setPrimaryButtons.length, 2)
 await act(async () => setPrimaryButtons[0]?.click())

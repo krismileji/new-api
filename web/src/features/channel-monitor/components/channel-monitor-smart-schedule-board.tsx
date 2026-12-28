@@ -54,7 +54,7 @@ import { Input } from '@/components/ui/input'
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Spinner } from '@/components/ui/spinner'
-import { formatTimestampToDate } from '@/lib/format'
+import { formatNumber, formatTimestampToDate } from '@/lib/format'
 import { orderGroupNames } from '@/lib/group-order'
 import { cn } from '@/lib/utils'
 
@@ -101,6 +101,10 @@ import type {
   ChannelMonitorSmartScheduleSampleItem,
 } from '../types'
 import { ChannelMonitorSmartScheduleClearDialog } from './channel-monitor-smart-schedule-clear-dialog'
+import {
+  ChannelMonitorSmartScheduleFixedOrderDialog,
+  type FixedOrderTarget,
+} from './channel-monitor-smart-schedule-fixed-order-dialog'
 import { ChannelMonitorSmartScheduleOverview } from './channel-monitor-smart-schedule-overview'
 import {
   ChannelMonitorSmartSchedulePool,
@@ -115,6 +119,7 @@ type ChannelMonitorSmartScheduleBoardProps = {
   result: ChannelMonitorSmartScheduleRouteResult | undefined
   channels: readonly ChannelMonitorItem[]
   groupPolicies: readonly ChannelMonitorSmartScheduleGroupPolicy[]
+  controlRevision: string
   groupRatios: Readonly<Record<string, number>>
   groupOrder?: readonly string[]
   isLoading: boolean
@@ -171,6 +176,8 @@ export function ChannelMonitorSmartScheduleBoard(
   const [primaryConfirmation, setPrimaryConfirmation] =
     useState<PrimaryMutationVariables | null>(null)
   const [primaryManagementOpen, setPrimaryManagementOpen] = useState(false)
+  const [fixedOrderTarget, setFixedOrderTarget] =
+    useState<FixedOrderTarget | null>(null)
   const [primaryScope, setPrimaryScope] = useState<PrimaryScope>('route')
   const [primaryDuration, setPrimaryDuration] = useState('60')
   const [allowPrimaryStabilityDegrade, setAllowPrimaryStabilityDegrade] =
@@ -333,16 +340,15 @@ export function ChannelMonitorSmartScheduleBoard(
     const channelRoutes = (props.result?.routes ?? []).filter(
       (route) =>
         route.channel_id === primaryTarget.channel_id &&
+        channelMonitorSmartScheduleRouteParticipates(route) &&
         (primaryScope === 'all' || route.group === primaryTarget.group)
     )
+    const available = channelRoutes.filter((route) => !route.fixed_order)
     return {
-      routeCount: channelRoutes.filter(
-        channelMonitorSmartScheduleRouteParticipates
-      ).length,
-      stabilityProtected: channelRoutes.filter(
-        (route) =>
-          channelMonitorSmartScheduleRouteParticipates(route) &&
-          route.state.stability_state !== ''
+      routeCount: available.length,
+      suspended: channelRoutes.length - available.length,
+      stabilityProtected: available.filter(
+        (route) => route.state.stability_state !== ''
       ).length,
     }
   }, [primaryScope, primaryTarget, props.result?.routes])
@@ -424,6 +430,17 @@ export function ChannelMonitorSmartScheduleBoard(
     setPrimaryTarget(null)
     setPrimaryScope('route')
   }
+  const openSinglePrimary = (route: ChannelMonitorSmartScheduleRoute) => {
+    setFixedOrderTarget(null)
+    const formState = createChannelMonitorSmartSchedulePrimaryFormState(
+      route,
+      Date.now() / 1000
+    )
+    setPrimaryDuration(formState.durationMinutes)
+    setAllowPrimaryStabilityDegrade(formState.allowStabilityDegrade)
+    setPrimaryScope('route')
+    setPrimaryTarget(route)
+  }
 
   const updateMutation = useMutation({
     mutationFn: updateChannelMonitorSmartScheduleRouteConfig,
@@ -494,7 +511,7 @@ export function ChannelMonitorSmartScheduleBoard(
         message = `已固定${response.data.group ? ` ${response.data.group} 分组` : '全部分组'} ${formatChannelMonitorSmartScheduleDuration(response.data.duration_minutes)}，当前 ${fixed}/${total} 个路由已固定`
       }
       if (fixed < total && response.data.duration_minutes !== 0) {
-        message += `，${response.data.skipped_routes} 个路由未参与或处于稳定性保护中`
+        message += `，${formatNumber(response.data.skipped_routes, 'zh-CN')} 个路由未生效，详情见固定项管理`
       }
       toast.success(message)
       closePrimaryDialog()
@@ -971,19 +988,14 @@ export function ChannelMonitorSmartScheduleBoard(
                   })
                 }
                 onClearProtection={setClearTarget}
-                onSetPrimary={(route) => {
-                  const formState =
-                    createChannelMonitorSmartSchedulePrimaryFormState(
-                      route,
-                      Date.now() / 1000
-                    )
-                  setPrimaryDuration(formState.durationMinutes)
-                  setAllowPrimaryStabilityDegrade(
-                    formState.allowStabilityDegrade
-                  )
-                  setPrimaryScope('route')
-                  setPrimaryTarget(route)
-                }}
+                onSetPrimary={openSinglePrimary}
+                onEditFixedOrder={(route) =>
+                  setFixedOrderTarget({
+                    group: visibleGroup,
+                    model: visibleModel,
+                    route,
+                  })
+                }
                 onClearPrimary={(route) => {
                   if (route.state.manual_primary_channel_rule) {
                     setPrimaryManagementOpen(true)
@@ -1237,10 +1249,24 @@ export function ChannelMonitorSmartScheduleBoard(
               {channelPrimaryRulePreview ? (
                 <div className='bg-muted/30 grid gap-1 rounded-md px-3 py-2 text-xs'>
                   <span>
-                    当前覆盖 {channelPrimaryRulePreview.routeCount}{' '}
+                    当前覆盖{' '}
+                    {formatNumber(
+                      channelPrimaryRulePreview.routeCount,
+                      'zh-CN'
+                    )}{' '}
                     个参与调度的模型路由；后续新增模型会自动纳入。
                   </span>
                   <span>已有单模型固定可以覆盖渠道固定。</span>
+                  {channelPrimaryRulePreview.suspended > 0 && (
+                    <span>
+                      另有{' '}
+                      {formatNumber(
+                        channelPrimaryRulePreview.suspended,
+                        'zh-CN'
+                      )}{' '}
+                      个路由使用手动顺序，单渠道规则在这些路由暂挂。
+                    </span>
+                  )}
                   {channelPrimaryRulePreview.stabilityProtected > 0 ? (
                     <span className='text-warning'>
                       {channelPrimaryRulePreview.stabilityProtected}{' '}
@@ -1347,8 +1373,25 @@ export function ChannelMonitorSmartScheduleBoard(
           }
         }}
       />
+      {fixedOrderTarget ? (
+        <ChannelMonitorSmartScheduleFixedOrderDialog
+          target={fixedOrderTarget}
+          groupPolicies={props.groupPolicies}
+          controlRevision={props.controlRevision}
+          routes={routes}
+          onClose={() => setFixedOrderTarget(null)}
+          onSinglePrimary={openSinglePrimary}
+          onActionComplete={props.onActionComplete}
+        />
+      ) : null}
       <ChannelMonitorSmartSchedulePrimaryManagementDialog
         open={primaryManagementOpen}
+        groupPolicies={props.groupPolicies}
+        routes={routes}
+        onEditFixedOrder={(target) => {
+          setPrimaryManagementOpen(false)
+          setFixedOrderTarget(target)
+        }}
         onOpenChange={setPrimaryManagementOpen}
         onActionComplete={props.onActionComplete}
       />

@@ -38,11 +38,14 @@ import { formatMonitorRatio } from '../lib/format'
 import {
   formatChannelMonitorSmartScheduleEstimatedShare,
   formatChannelMonitorSmartScheduleTemporaryTraffic,
+  formatFixedOrderDecision,
+  formatFixedOrderRank,
   formatSmartScheduleWindowHealth,
 } from '../lib/smart-schedule-display'
 import { getChannelMonitorSmartScheduleSamplingOrderLabel } from '../lib/smart-schedule-options'
 import {
   channelMonitorSmartScheduleRouteIsBreakEvenFallback,
+  channelMonitorSmartScheduleRouteIsFixed,
   channelMonitorSmartScheduleRouteIsRateLimitCoolingDown,
   channelMonitorSmartScheduleRouteParticipates,
   channelMonitorSmartScheduleRouteRuntimePriority,
@@ -66,6 +69,7 @@ import { ChannelMonitorSmartScheduleScoreDetails } from './channel-monitor-smart
 
 type ChannelMonitorSmartScheduleRouteDetailsProps = {
   open: boolean
+  manual: boolean
   route: ChannelMonitorSmartScheduleRoute | null
   channel: ChannelMonitorItem | undefined
   poolRoutes: readonly ChannelMonitorSmartScheduleRoute[]
@@ -175,7 +179,7 @@ export function ChannelMonitorSmartScheduleRouteStatus(props: {
     channelMonitorSmartScheduleRouteIsBreakEvenFallback(props.route) &&
     (status === 'primary' || status === 'candidate' || status === 'backup')
   ) {
-    if (runtimeState.manual_primary_until > 0) {
+    if (channelMonitorSmartScheduleRouteIsFixed(props.route)) {
       return <Badge variant='warning'>保本兜底 · 已手动固定</Badge>
     }
     if (props.placement?.isActualTopLayer) {
@@ -183,7 +187,11 @@ export function ChannelMonitorSmartScheduleRouteStatus(props: {
     }
     return <Badge variant='outline'>保本兜底</Badge>
   }
-  if (status === 'primary') return <Badge>实际主渠道</Badge>
+  if (status === 'primary') {
+    return (
+      <Badge>{props.route.fixed_order ? '新会话首选' : '实际主渠道'}</Badge>
+    )
+  }
   if (status === 'candidate') {
     return <Badge variant='secondary'>实际最高层</Badge>
   }
@@ -214,6 +222,7 @@ function formatPoolChannelReference(
 ) {
   if (channelId <= 0) return '-'
   const route = routes.find((item) => item.channel_id === channelId)
+  if (route?.logical_channel_id) return `逻辑组 #${route.logical_channel_id}`
   return route
     ? `${route.channel_name}（ID ${channelId}）`
     : `渠道 ID ${channelId}`
@@ -269,6 +278,8 @@ export function ChannelMonitorSmartScheduleRouteDetails(
   let nonSwitchReason = '暂无当前窗口决策'
   if (!props.placement) {
     nonSwitchReason = '路由状态未知'
+  } else if (props.manual) {
+    nonSwitchReason = formatFixedOrderDecision(route.fixed_order)
   } else if (
     decision &&
     actualPrimaryChannelId > 0 &&
@@ -309,7 +320,8 @@ export function ChannelMonitorSmartScheduleRouteDetails(
             <SheetTitle className='truncate' title={route.channel_name}>
               {route.channel_name}
             </SheetTitle>
-            {runtimeState.manual_primary_until > 0 ? (
+            {props.manual && <Badge variant='outline'>手动固定</Badge>}
+            {!props.manual && runtimeState.manual_primary_until > 0 ? (
               <Badge variant='secondary'>管理员固定</Badge>
             ) : null}
             {channelMonitorSmartScheduleRouteIsBreakEvenFallback(route) ? (
@@ -319,7 +331,7 @@ export function ChannelMonitorSmartScheduleRouteDetails(
               <Badge variant='outline'>评分第一</Badge>
             ) : null}
             {props.placement?.isActualPrimary ? (
-              <Badge>实际主渠道</Badge>
+              <Badge>{props.manual ? '新会话首选' : '实际主渠道'}</Badge>
             ) : null}
             {props.placement?.isActualTopLayer ? (
               <Badge variant='secondary'>实际最高层</Badge>
@@ -383,7 +395,9 @@ export function ChannelMonitorSmartScheduleRouteDetails(
                 </div>
               </div>
               <div className='text-right'>
-                <div className='text-muted-foreground text-xs'>预计流量</div>
+                <div className='text-muted-foreground text-xs'>
+                  {props.manual ? '无亲和绑定时的预计占比' : '预计流量'}
+                </div>
                 <div className='mt-1 font-mono text-lg font-semibold tabular-nums'>
                   {formatChannelMonitorSmartScheduleEstimatedShare(
                     props.placement
@@ -439,7 +453,9 @@ export function ChannelMonitorSmartScheduleRouteDetails(
             <div className='mb-3'>
               <h3 className='text-sm font-medium'>评分与流量依据</h3>
               <p className='text-muted-foreground mt-0.5 text-xs'>
-                用于解释本渠道为什么处于当前顺位和流量状态
+                {props.manual
+                  ? '按固定顺序调度，评分不改变顺位。'
+                  : '用于解释本渠道为什么处于当前顺位和流量状态'}
               </p>
             </div>
             <div className='grid grid-cols-2 gap-2 sm:grid-cols-4'>
@@ -510,14 +526,18 @@ export function ChannelMonitorSmartScheduleRouteDetails(
             </div>
             <div className='grid gap-x-5 gap-y-3 sm:grid-cols-2 lg:grid-cols-4'>
               <DetailMetric
-                label='评分第一'
-                value={formatPoolChannelReference(
-                  props.poolRoutes,
-                  scoringWinnerChannelId
-                )}
+                label={props.manual ? '固定顺位' : '评分第一'}
+                value={
+                  props.manual
+                    ? formatFixedOrderRank(props.placement && route.fixed_order)
+                    : formatPoolChannelReference(
+                        props.poolRoutes,
+                        scoringWinnerChannelId
+                      )
+                }
               />
               <DetailMetric
-                label='实际主渠道'
+                label={props.manual ? '新会话首选' : '实际主渠道'}
                 value={formatPoolChannelReference(
                   props.poolRoutes,
                   actualPrimaryChannelId
@@ -540,7 +560,10 @@ export function ChannelMonitorSmartScheduleRouteDetails(
                       }`
                 }
               />
-              <DetailMetric label='未切换原因' value={nonSwitchReason} />
+              <DetailMetric
+                label={props.manual ? '当前调度说明' : '未切换原因'}
+                value={nonSwitchReason}
+              />
             </div>
           </section>
 
@@ -559,6 +582,7 @@ export function ChannelMonitorSmartScheduleRouteDetails(
               </div>
               <ChannelMonitorSmartSchedulePrimaryControls
                 route={route}
+                manual={props.manual}
                 disabled={props.updateDisabled}
                 onEdit={props.onSetPrimary}
                 onClear={props.onClearPrimary}
@@ -584,6 +608,7 @@ export function ChannelMonitorSmartScheduleRouteDetails(
           <ChannelMonitorSmartScheduleScoreDetails
             details={runtimeState.last_schedule_score_details}
             snapshotLabel='最近一次实际调度快照'
+            showDecision={!props.manual}
             defaultOpen={false}
             channelNameById={channelNameById}
           />

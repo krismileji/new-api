@@ -21,10 +21,14 @@ import assert from 'node:assert/strict'
 import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import type { ComponentProps, ReactElement } from 'react'
-import { expect, test } from 'vitest'
+import { expect, test, vi } from 'vitest'
 
 import { runBunFixture } from '@/test-utils/run-bun-fixture'
 
+import {
+  CHANNEL_MONITOR_SMART_SCHEDULE_POLICY_TEMPLATE,
+  channelMonitorSmartScheduleGroupPoliciesToApi,
+} from '../../lib/smart-schedule-group-policy'
 import {
   placeChannelMonitorSmartScheduleRoutes,
   summarizeChannelMonitorSmartSchedulePools,
@@ -230,4 +234,219 @@ test('路由快照不可用时保留已记录的业务流量，不显示生效�
   expect(screen.getByRole('table')).toHaveTextContent('实际 100.0%')
   expect(screen.queryByText('实际主渠道（当前生效）')).not.toBeInTheDocument()
   expect(screen.getByRole('table')).not.toHaveTextContent('实际主渠道')
+})
+
+test('关闭自动回切时新会话仍优先使用接管渠道，并保留统一编辑入口', async () => {
+  const user = userEvent.setup()
+  const editor = vi.fn()
+  const { props } = pool(undefined, undefined, undefined)
+  const routes = props.pool.routes
+  const [other, preferred, serving] = routes
+  other.fixed_order = {
+    rank: 0,
+    eligible: false,
+    active: false,
+    next: false,
+    reason: '未参与固定顺序调度',
+  }
+  preferred.fixed_order = {
+    rank: 1,
+    eligible: true,
+    active: false,
+    next: true,
+    reason: '已关闭自动回切',
+  }
+  preferred.state.manual_primary_until = 2 ** 52
+  serving.fixed_order = {
+    rank: 2,
+    eligible: true,
+    active: true,
+    next: false,
+    reason: '当前主渠道',
+  }
+  const [policy] = channelMonitorSmartScheduleGroupPoliciesToApi([
+    { ...CHANNEL_MONITOR_SMART_SCHEDULE_POLICY_TEMPLATE, group: 'default' },
+  ])
+  policy.model_fixed_orders = {
+    'model-a': {
+      mode: 'manual',
+      channel_ids: [2, 3],
+      allow_fallback: false,
+      auto_failback: false,
+    },
+  }
+  const options = {
+    ...props,
+    pool: {
+      routes,
+      summary: summarizeChannelMonitorSmartSchedulePools(routes)[0],
+    },
+    placements: placeChannelMonitorSmartScheduleRoutes(routes),
+    policy,
+    onEditFixedOrder: editor,
+  }
+  const view = render(<ChannelMonitorSmartSchedulePool {...options} />)
+  const summary = screen.getByLabelText('调度池决策结果')
+  expect(summary).toHaveTextContent('配置首选乙')
+  expect(summary).toHaveTextContent('新会话首选丙')
+  expect(summary).toHaveTextContent('下一顺位乙')
+  expect(summary).toHaveTextContent('已关闭，当前渠道可用时继续使用')
+  expect(screen.getByText('手动固定 · 模型独立')).toBeVisible()
+  expect(screen.getByText('仅固定名单')).toBeVisible()
+  const table = within(screen.getByRole('table'))
+  expect(table.getAllByRole('row')[1]).toHaveTextContent('乙')
+  expect(table.getByRole('row', { name: /丙/ })).toHaveTextContent(
+    '预计 100.0%'
+  )
+  expect(table.getByRole('row', { name: /乙/ })).toHaveTextContent(
+    '已关闭自动回切'
+  )
+  expect(screen.getAllByRole('article')[0]).toHaveTextContent('第 1 顺位')
+  expect(screen.queryByLabelText('取消固定 乙')).not.toBeInTheDocument()
+  const append = table.getByRole('button', { name: '将 甲 加入固定顺序' })
+  expect(append).toHaveAttribute('title', '加入固定顺序')
+  await user.click(append)
+  expect(editor).toHaveBeenCalledWith(other)
+  const edit = table.getByRole('button', { name: '编辑 乙 的固定顺序' })
+  expect(edit).toHaveAttribute('title', '编辑固定顺序')
+  await user.click(edit)
+  expect(editor).toHaveBeenCalledWith(preferred)
+  await user.click(screen.getByRole('button', { name: '编辑渠道顺序' }))
+  expect(editor).toHaveBeenLastCalledWith()
+  view.rerender(
+    <ChannelMonitorSmartSchedulePool {...options} routingAvailable={false} />
+  )
+  expect(screen.queryByLabelText('调度池决策结果')).not.toBeInTheDocument()
+  expect(screen.getByRole('table')).not.toHaveTextContent('已关闭自动回切')
+  expect(screen.getByText(/预计占比未知/)).toBeVisible()
+})
+
+test('首选恢复时新会话立即回切，实际流量仍显示备用渠道上的已有请求', () => {
+  const { props } = pool(traffic(1, 0), traffic(3, 0))
+  const routes = props.pool.routes
+  routes[0].fixed_order = {
+    rank: 1,
+    active: true,
+    eligible: true,
+    next: false,
+    reason: '当前主渠道',
+  }
+  routes[1].fixed_order = {
+    rank: 2,
+    active: false,
+    eligible: true,
+    next: true,
+    reason: '备用',
+  }
+  render(
+    <ChannelMonitorSmartSchedulePool
+      {...props}
+      placements={placeChannelMonitorSmartScheduleRoutes(routes)}
+      pool={{
+        routes,
+        summary: summarizeChannelMonitorSmartSchedulePools(routes)[0],
+      }}
+    />
+  )
+  const summary = screen.getByLabelText('调度池决策结果')
+  expect(summary).toHaveTextContent('新会话首选甲')
+  expect(summary).toHaveTextContent('高优先级渠道恢复后，新会话立即回切')
+  expect(screen.getByRole('group', { name: '流量分布对比' })).toHaveTextContent(
+    '已有会话命中渠道亲和时，只要原渠道健康且符合当前策略，就可继续使用'
+  )
+  const primary = screen.getByRole('row', { name: /甲/ })
+  expect(primary).toHaveTextContent('预计 100.0%')
+  expect(primary).toHaveTextContent('实际 25.0%')
+  expect(screen.getByRole('row', { name: /乙/ })).toHaveTextContent(
+    '实际 75.0%'
+  )
+})
+
+test('首选是逻辑组且只剩名单外备用时，显示组名和自动兜底', () => {
+  const { props } = pool(undefined, undefined, undefined)
+  const routes = props.pool.routes
+  const [cooling, serving, other] = routes
+  for (const route of [cooling, serving]) {
+    route.logical_channel_id = 18
+    route.routing_candidate_channel_id = 1
+    route.fixed_order = {
+      rank: 1,
+      eligible: route === serving,
+      active: route === serving,
+      next: false,
+      reason: route === serving ? '当前主渠道' : '429 冷却中',
+    }
+  }
+  other.fixed_order = {
+    rank: 0,
+    eligible: true,
+    active: false,
+    next: false,
+    reason: '名单外备用',
+  }
+  render(
+    <ChannelMonitorSmartSchedulePool
+      {...props}
+      placements={placeChannelMonitorSmartScheduleRoutes(routes)}
+      pool={{
+        routes,
+        summary: summarizeChannelMonitorSmartSchedulePools(routes)[0],
+      }}
+    />
+  )
+  const summary = screen.getByLabelText('调度池决策结果')
+  expect(summary).toHaveTextContent('配置首选逻辑组 #18')
+  expect(summary).toHaveTextContent('新会话首选逻辑组 #18')
+  expect(summary).toHaveTextContent('下一顺位名单外自动兜底')
+  expect(summary).not.toHaveTextContent('429 冷却中')
+  expect(screen.getByRole('row', { name: /乙/ })).toHaveTextContent(
+    '预计 100.0%'
+  )
+})
+
+test('手动模式下的详情展示实际回切依据，不能直接解除已暂挂的旧固定', async () => {
+  const user = userEvent.setup()
+  const editor = vi.fn()
+  const { props } = pool(undefined)
+  const route = props.pool.routes[0]
+  route.fixed_order = {
+    rank: 1,
+    eligible: false,
+    active: false,
+    next: false,
+    reason: '稳定性降级中',
+  }
+  route.state.stability_state = 'degraded'
+  route.state.manual_primary_until = 2 ** 52
+  render(
+    <ChannelMonitorSmartSchedulePool
+      {...props}
+      onEditFixedOrder={editor}
+      placements={placeChannelMonitorSmartScheduleRoutes([route])}
+      pool={{
+        routes: [route],
+        summary: summarizeChannelMonitorSmartSchedulePools([route])[0],
+      }}
+    />
+  )
+  expect(screen.getByLabelText('调度池决策结果')).toHaveTextContent(
+    '无可用渠道'
+  )
+  expect(screen.getByText('当前没有预计流量')).toBeVisible()
+  await user.click(
+    screen.getAllByRole('button', { name: '查看 甲 的调度详情' })[0]
+  )
+  const details = await screen.findByRole('dialog')
+  expect(within(details).getByRole('heading', { name: '甲' })).toBeVisible()
+  expect(details).toHaveTextContent('固定顺位第 1 顺位')
+  expect(details).toHaveTextContent('无亲和绑定时的预计占比')
+  expect(details).toHaveTextContent('当前调度说明稳定性降级中')
+  expect(details).not.toHaveTextContent('固定期间不降级')
+  expect(details).not.toHaveTextContent('未切换原因')
+  const edit = within(details).getByRole('button', {
+    name: '编辑 甲 的固定顺序',
+  })
+  expect(edit).toHaveAttribute('title', '编辑固定顺序')
+  await user.click(edit)
+  expect(editor).toHaveBeenCalledWith(route)
 })

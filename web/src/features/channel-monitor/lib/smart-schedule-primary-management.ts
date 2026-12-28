@@ -66,6 +66,8 @@ export function primaryRouteStatus(
   switch (route.status) {
     case 'active':
       return '已生效'
+    case 'fixed_order':
+      return '手动顺序生效中，固定已暂挂'
     case 'not_eligible':
       return '未参与调度或已禁用'
     case 'single_model_override':

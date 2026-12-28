@@ -15,6 +15,7 @@ const (
 	ChannelSmartScheduleAffinityInvalid ChannelSmartScheduleAffinityStatus = iota
 	ChannelSmartScheduleAffinityEligible
 	ChannelSmartScheduleAffinityTemporarilyUnavailable
+	channelSmartScheduleTrialRetryOnly
 )
 
 // ChannelSmartScheduleAffinityEligibility applies the strict participation
@@ -27,7 +28,21 @@ func ChannelSmartScheduleAffinityEligibility(
 	options ...ChannelSelectionOptions,
 ) ChannelSmartScheduleAffinityStatus {
 	_, status, _ := resolveChannelSmartScheduleAffinity(group, modelName, channelId, requestPath, channelSelectionOptions(options), false)
+	if status == channelSmartScheduleTrialRetryOnly {
+		return ChannelSmartScheduleAffinityTemporarilyUnavailable
+	}
 	return status
+}
+
+// ChannelSmartScheduleSameChannelRetryEligibility checks the exact physical
+// member, never a sibling. An in-flight trial may retry within the same
+// request after the relay checks the live cooldown, but cannot bind a session.
+func ChannelSmartScheduleSameChannelRetryEligibility(
+	group, modelName string, channelID int, requestPath string, options ChannelSelectionOptions,
+) (eligible, trial bool) {
+	_, status, _ := resolveChannelSmartScheduleAffinity(group, modelName, channelID, requestPath, options, false)
+	trial = status == channelSmartScheduleTrialRetryOnly
+	return status == ChannelSmartScheduleAffinityEligible || trial, trial
 }
 
 // ChannelSmartScheduleAffinityCandidateEligibilityExcluding checks the
@@ -117,6 +132,9 @@ func resolveChannelSmartScheduleAffinity(
 		options.Filters = append(slices.Clone(options.Filters), dto.ChannelFilter{Kind: dto.FilterRequestPath, RequestPath: requestPath})
 	}
 	trafficPolicy := currentChannelSmartScheduleTrafficPolicy()
+	if len(modelNames) > 1 && trafficPolicy.strictFixedModel(group, modelName) {
+		modelNames = modelNames[:1]
+	}
 	if trafficPolicy == nil || !trafficPolicy.managesAnyPool(group, modelNames) {
 		if slices.Contains(options.ExcludedChannelIds, preferredID) {
 			return nil, ChannelSmartScheduleAffinityTemporarilyUnavailable, ErrLogicalChannelSelectionNoAvailableMembers
@@ -189,9 +207,10 @@ func resolveChannelSmartScheduleAffinity(
 		if len(pool.routes) == 0 {
 			continue
 		}
+		manual := trafficPolicy.fixedOrder(channelSmartScheduleRoutePool{group, poolModel}) != nil
 		if !selectMember {
 			// Same-channel retries require the exact physical member.
-			status := channelSmartScheduleCandidateAffinityStatus(pool.routes, preferredID, managed)
+			status := channelSmartScheduleCandidateAffinityStatus(pool.routes, preferredID, managed, manual, options)
 			if status == ChannelSmartScheduleAffinityInvalid && known {
 				status = ChannelSmartScheduleAffinityTemporarilyUnavailable
 			}
@@ -209,7 +228,7 @@ func resolveChannelSmartScheduleAffinity(
 			if err != nil {
 				return nil, ChannelSmartScheduleAffinityTemporarilyUnavailable, err
 			}
-			if channelSmartScheduleCandidateAffinityStatus(pool.routes, memberID, managed) != ChannelSmartScheduleAffinityEligible {
+			if channelSmartScheduleCandidateAffinityStatus(pool.routes, memberID, managed, manual, options) != ChannelSmartScheduleAffinityEligible {
 				return nil, ChannelSmartScheduleAffinityTemporarilyUnavailable, ErrLogicalChannelSelectionNoAvailableMembers
 			}
 			recordChannelRoutingDecision(options, route, memberID, group, poolModel, "affinity", cached, pool.distributionRoutes)
@@ -295,10 +314,16 @@ func channelAffinityDatabasePool(
 		return pool, err
 	}
 	channelByID := make(map[int]*Channel, len(channels))
+	key := channelSmartScheduleRoutePool{group, candidateModel}
+	observePool := trafficPolicy.fixedOrder(key).keepIncumbent()
+	excluded := make(map[int]bool)
 	for index := range channels {
 		channel := &channels[index]
 		if matches, _ := ChannelSatisfiesFilters(channel, requestModelName, selectionOptions.Filters); matches {
 			channelByID[channel.Id] = channel
+		} else if observePool {
+			channelByID[channel.Id] = channel
+			excluded[channel.Id] = true
 		}
 	}
 	allowedIDs := filterChannelIDsBySelectionOptions(channelIDs, selectionOptions)
@@ -309,17 +334,21 @@ func channelAffinityDatabasePool(
 	available := make([]Ability, 0, len(abilities))
 	for _, ability := range abilities {
 		_, isPaused := paused[ability.ChannelId]
-		if allowed[ability.ChannelId] && !isPaused && channelByID[ability.ChannelId] != nil {
+		if (observePool || allowed[ability.ChannelId]) && !isPaused && channelByID[ability.ChannelId] != nil {
 			available = append(available, ability)
+			if !allowed[ability.ChannelId] {
+				excluded[ability.ChannelId] = true
+			}
 		}
 	}
-	routes, runtime, err := channelSmartScheduleDatabaseRoutes(available, channelByID, group, candidateModel, trafficPolicy)
+	routes, runtime, err := channelSmartScheduleDatabaseRoutes(available, channelByID, group, candidateModel, trafficPolicy, selectionOptions, excluded, false)
 	if err != nil {
 		return pool, err
 	}
 	routes = filterChannelSmartScheduleParticipatingCachedRoutes(routes, group, candidateModel, trafficPolicy)
 	routes = filterChannelSmartScheduleStableCachedRoutes(routes, group, candidateModel, trafficPolicy, false)
-	if len(channelByID) == len(channels) {
+	routes = applyChannelSmartScheduleFixedOrder(routes, runtime, key, trafficPolicy, nil)
+	if len(channelByID) == len(channels) && len(excluded) == 0 {
 		pool.distributionRoutes = routes
 	}
 	routes = filterChannelSmartScheduleRequestLimits(routes, selectionOptions)
@@ -330,11 +359,11 @@ func channelAffinityDatabasePool(
 	return pool, nil
 }
 
-// Affinity may retain a member only while its effective candidate is in the
-// same first-attempt layer used by normal selection. Zero weights follow the
-// selector's all-zero fallback semantics.
+// Automatic routing limits affinity to the highest eligible layer. In an
+// ordered pool the ranks govern new selections only. The list, cooldowns,
+// capabilities, pauses and request filters have already been applied.
 func channelSmartScheduleCandidateAffinityStatus(
-	routes []channelSmartScheduleCachedRoute, channelID int, managed bool,
+	routes []channelSmartScheduleCachedRoute, channelID int, managed, manual bool, options ChannelSelectionOptions,
 ) ChannelSmartScheduleAffinityStatus {
 	var preferred *channelSmartScheduleCachedRoute
 	highestPriority := int64(0)
@@ -364,7 +393,7 @@ func channelSmartScheduleCandidateAffinityStatus(
 		return ChannelSmartScheduleAffinityEligible
 	}
 	priority, weight := channelSmartScheduleCachedRouteRouting(*preferred, true)
-	if priority != highestPriority || (weight == 0 && positiveWeight) {
+	if (!manual && priority != highestPriority) || (weight == 0 && positiveWeight) {
 		return ChannelSmartScheduleAffinityTemporarilyUnavailable
 	}
 	if len(preferred.logicalMembers) > 0 {
@@ -379,6 +408,14 @@ func channelSmartScheduleCandidateAffinityStatus(
 		if memberWeight == 0 && positiveMember {
 			return ChannelSmartScheduleAffinityTemporarilyUnavailable
 		}
+	}
+	if manual && preferred.stabilityState != "" {
+		if preferred.stabilityState == ChannelSmartScheduleStabilityProbing &&
+			!options.ShouldAvoidSmartScheduleRoute(preferred.stabilityReleaseMaxPromptTokens) &&
+			!slices.Contains(options.CooldownChannelIDs, channelID) {
+			return channelSmartScheduleTrialRetryOnly
+		}
+		return ChannelSmartScheduleAffinityTemporarilyUnavailable
 	}
 	return ChannelSmartScheduleAffinityEligible
 }

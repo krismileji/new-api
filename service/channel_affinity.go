@@ -747,7 +747,7 @@ func RecordChannelAffinity(c *gin.Context, channelID int) {
 		}
 	}
 	cacheKey, ttlSeconds, ok := getChannelAffinityContext(c)
-	if !ok {
+	if !ok || skipChannelAffinityBinding(c, channelID, setting.SwitchOnSuccess) {
 		return
 	}
 	if ttlSeconds <= 0 {

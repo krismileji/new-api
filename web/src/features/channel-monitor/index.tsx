@@ -1604,6 +1604,7 @@ function ChannelMonitorContent() {
                 result={smartScheduleResult}
                 channels={orderedChannels}
                 groupPolicies={settings.smart_schedule_group_policies}
+                controlRevision={settings.smart_schedule_control_revision}
                 groupRatios={groupRatios}
                 groupOrder={groupOrder}
                 isLoading={smartScheduleDetailQuery.isLoading}
@@ -1870,6 +1871,7 @@ function ChannelMonitorContent() {
         {smartScheduleSettingsMounted && (
           <ChannelMonitorSmartScheduleSettingsSheet
             settings={settings}
+            routes={smartScheduleRoutes}
             modelOptionsByGroup={smartScheduleModelOptionsByGroup}
             groupOptions={groups.map((group) => group.name)}
             open={smartScheduleSettingsOpen}

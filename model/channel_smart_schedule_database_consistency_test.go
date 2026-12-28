@@ -103,6 +103,19 @@ func TestChannelModifierRoutingDatabaseMatrix(t *testing.T) {
 					require.NoError(t, db.Create(&abilities).Error)
 					require.NoError(t, db.Create(&states).Error)
 					channelSmartScheduleRouteCache = buildChannelSmartScheduleRouteCacheFromStates(abilities, channelsIDM, states)
+					if tc.excludeExact {
+						t.Run("strict model order never leaks to base", func(t *testing.T) {
+							ids := []int{abilities[1].ChannelId}
+							raw, err := common.Marshal([]map[string]any{{"group": group, "models": []string{tc.request},
+								"fixed_order": map[string]any{"mode": "manual", "allow_fallback": false, "channel_ids": ids}}})
+							require.NoError(t, err)
+							useChannelSmartScheduleTrafficPolicy(t, true, string(raw))
+							selected, err := GetRandomSatisfiedChannel(group, tc.request, 0, nil, options)
+							require.NoError(t, err)
+							assert.Nil(t, selected)
+							assert.NotEqual(t, ChannelSmartScheduleAffinityEligible, ChannelSmartScheduleAffinityEligibility(group, tc.request, base.Id, "", options))
+						})
+					}
 					for _, managed := range []bool{false, true} {
 						t.Run(fmt.Sprintf("managed=%t", managed), func(t *testing.T) {
 							policies, err := common.Marshal([]map[string]any{{"group": group, "models": []string{tc.base}}})
@@ -244,7 +257,64 @@ func TestSmartScheduleRoutingDatabaseMatrix(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, selected)
 			assert.Equal(t, channels[0].Id, selected.Id)
+			t.Run("ordered logical candidates and retry exclusions", func(t *testing.T) {
+				raw, err := common.Marshal([]map[string]any{{"group": "vip", "models": []string{"model-a"},
+					"fixed_order": map[string]any{"mode": "manual", "channel_ids": []int{channels[1].Id, channels[2].Id}}}})
+				require.NoError(t, err)
+				useChannelSmartScheduleTrafficPolicy(t, true, string(raw))
+				// The listed member has zero weight. Its healthy sibling should
+				// serve even though the automatic score favors the independent route.
+				a, b, c := channels[0].Id, channels[1].Id, channels[2].Id
+				for _, tc := range []struct {
+					exclude []int
+					want    int
+				}{{nil, a}, {[]int{b}, a}, {[]int{a, b}, c}, {nil, a}} {
+					options := ChannelSelectionOptions{ExcludedChannelIds: tc.exclude}
+					ch, err := GetRandomSatisfiedChannel("vip", "model-a", 0, nil, options)
+					require.NoError(t, err)
+					require.NotNil(t, ch)
+					assert.Equal(t, tc.want, ch.Id)
+					assert.Equal(t, ChannelSmartScheduleAffinityEligible, ChannelSmartScheduleAffinityEligibility("vip", "model-a", tc.want, "", options))
+				}
+				assert.Equal(t, ChannelSmartScheduleAffinityEligible, ChannelSmartScheduleAffinityEligibility("vip", "model-a", c, ""))
+				assert.Equal(t, ChannelSmartScheduleAffinityTemporarilyUnavailable, ChannelSmartScheduleAffinityEligibility("vip", "model-a", b, ""))
+			})
 			t.Setenv(ChannelLogicalGroupGlobalEnableEnv, "false")
+			t.Run("ordered failback changes the default without displacing a healthy binding", func(t *testing.T) {
+				a, b, c := channels[2].Id, channels[1].Id, channels[0].Id
+				raw, err := common.Marshal([]map[string]any{{"group": "vip", "models": []string{"model-a"},
+					"fixed_order": map[string]any{"mode": "manual", "channel_ids": []int{a, b, c}}}})
+				require.NoError(t, err)
+				useChannelSmartScheduleTrafficPolicy(t, true, string(raw))
+				for _, tc := range []struct {
+					failed int
+					want   int
+				}{{0, a}, {a, b}, {0, a}, {b, a}} {
+					for _, id := range []int{a, b} {
+						state := ""
+						if tc.failed == id {
+							state = ChannelSmartScheduleStabilityDegraded
+						}
+						require.NoError(t, db.Model(&ChannelSmartScheduleRouteState{}).Where("channel_id = ?", id).Update("stability_state", state).Error)
+					}
+					ch, err := GetRandomSatisfiedChannel("vip", "model-a", 0, nil)
+					require.NoError(t, err)
+					require.NotNil(t, ch)
+					assert.Equal(t, tc.want, ch.Id)
+					assert.Equal(t, ChannelSmartScheduleAffinityEligible, ChannelSmartScheduleAffinityEligibility("vip", "model-a", tc.want, ""))
+					bound, status, err := SelectChannelSmartScheduleAffinity("vip", "model-a", b, "", nil, ChannelSelectionOptions{})
+					if tc.failed == b {
+						assert.ErrorIs(t, err, ErrLogicalChannelSelectionNoAvailableMembers)
+						assert.Nil(t, bound)
+						assert.Equal(t, ChannelSmartScheduleAffinityTemporarilyUnavailable, status)
+						continue
+					}
+					require.NoError(t, err)
+					require.NotNil(t, bound)
+					assert.Equal(t, b, bound.Id)
+				}
+				require.NoError(t, db.Model(&ChannelSmartScheduleRouteState{}).Where("channel_id = ?", b).Update("stability_state", "").Error)
+			})
 			views, err = GetChannelSmartScheduleRouteRuntimeViewsWithContext(context.Background(), rows)
 			require.NoError(t, err)
 			assert.Equal(t, int64(100), views[channelSmartScheduleRouteKey(channels[0].Id, "vip", "model-a")].Priority)

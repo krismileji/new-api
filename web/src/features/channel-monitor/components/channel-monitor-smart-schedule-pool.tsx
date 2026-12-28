@@ -56,6 +56,8 @@ import {
   formatChannelMonitorSmartScheduleEstimatedShare,
   formatChannelMonitorSmartScheduleTemporaryTraffic,
   formatChannelMonitorSmartScheduleUntil,
+  formatFixedOrderDecision,
+  formatFixedOrderRank,
   formatSmartScheduleWindowHealth,
   getChannelMonitorSmartScheduleTemporaryTrafficLabel,
 } from '../lib/smart-schedule-display'
@@ -89,6 +91,8 @@ import type {
   ChannelMonitorSmartScheduleRouteStability,
   ChannelMonitorSmartScheduleSampleItem,
 } from '../types'
+import { ChannelMonitorSmartScheduleFixedOrderSummary } from './channel-monitor-smart-schedule-fixed-order-summary'
+import { ChannelMonitorSmartSchedulePrimaryControls } from './channel-monitor-smart-schedule-primary-controls'
 import {
   ChannelMonitorSmartScheduleRouteDetails,
   ChannelMonitorSmartScheduleRouteStatus,
@@ -130,6 +134,7 @@ type ChannelMonitorSmartSchedulePoolProps = {
     checked: boolean
   ) => void
   onClearProtection: (route: ChannelMonitorSmartScheduleRoute) => void
+  onEditFixedOrder?: (route?: ChannelMonitorSmartScheduleRoute) => void
   onSetPrimary: (route: ChannelMonitorSmartScheduleRoute) => void
   onClearPrimary: (route: ChannelMonitorSmartScheduleRoute) => void
   onGroupPauseChange: (
@@ -520,10 +525,37 @@ function PoolDecisionSummary(props: {
   )
 }
 
+function RouteRank(props: {
+  manual: boolean
+  route: ChannelMonitorSmartScheduleRoute
+  routingAvailable: boolean
+}) {
+  if (props.manual) {
+    return props.routingAvailable
+      ? formatFixedOrderRank(props.route.fixed_order)
+      : '未知'
+  }
+  const rank = channelMonitorSmartScheduleRouteRuntimeState(
+    props.route
+  ).base_rank
+  return rank > 0 ? `第 ${formatNumber(rank, 'zh-CN')} 名` : '-'
+}
+
 function RouteDecisionBadges(props: {
+  manual: boolean
+  route: ChannelMonitorSmartScheduleRoute
   placement: ChannelMonitorSmartScheduleRoutePlacement | undefined
 }) {
   if (!props.placement) return <span className='text-muted-foreground'>-</span>
+  if (props.manual) {
+    const order = props.route.fixed_order
+    return (
+      <div className='flex flex-wrap items-center gap-1 text-xs break-words'>
+        {order?.next && <Badge variant='secondary'>下一顺位</Badge>}
+        {formatFixedOrderDecision(order)}
+      </div>
+    )
+  }
   return (
     <div className='flex flex-wrap gap-1'>
       {props.placement.isScoringWinner ? (
@@ -738,6 +770,7 @@ function TrafficDistribution(props: {
 
 function RouteActions(props: {
   route: ChannelMonitorSmartScheduleRoute
+  manual: boolean
   disabled: boolean
   detailsExpanded: boolean
   onSetPrimary: (route: ChannelMonitorSmartScheduleRoute) => void
@@ -746,11 +779,6 @@ function RouteActions(props: {
   rateLimitCooldownKey: string | null
   onOpenDetails: (route: ChannelMonitorSmartScheduleRoute) => void
 }) {
-  const fixed =
-    channelMonitorSmartScheduleRouteRuntimeState(props.route)
-      .manual_primary_until > 0
-  const fixedByChannelRule =
-    props.route.state.manual_primary_channel_rule === true
   const trafficPaused = channelMonitorSmartScheduleRouteIsTrafficPaused(
     props.route
   )
@@ -759,38 +787,16 @@ function RouteActions(props: {
   const rateLimitPending =
     props.rateLimitCooldownKey ===
     channelMonitorSmartScheduleRouteKey(props.route)
-  let primaryActionLabel = `固定 ${props.route.channel_name} 为主渠道`
-  let primaryActionTitle = '固定为主渠道'
-  if (fixed) {
-    primaryActionLabel = fixedByChannelRule
-      ? `管理 ${props.route.channel_name} 的渠道固定规则`
-      : `取消固定 ${props.route.channel_name}`
-    primaryActionTitle = fixedByChannelRule ? '管理渠道固定规则' : '取消固定'
-  }
   return (
     <div className='flex items-center justify-end gap-1'>
-      <Button
-        type='button'
-        variant='ghost'
-        size='icon-xs'
-        className={cn(fixed && 'text-primary')}
-        disabled={
-          props.disabled ||
-          (!fixed && !channelMonitorSmartScheduleRouteParticipates(props.route))
-        }
-        onClick={() => {
-          if (fixed) {
-            props.onClearPrimary(props.route)
-            return
-          }
-          props.onSetPrimary(props.route)
-        }}
-        aria-pressed={fixed}
-        aria-label={primaryActionLabel}
-        title={primaryActionTitle}
-      >
-        <HugeiconsIcon icon={PinIcon} aria-hidden='true' />
-      </Button>
+      <ChannelMonitorSmartSchedulePrimaryControls
+        compact
+        manual={props.manual}
+        route={props.route}
+        disabled={props.disabled}
+        onEdit={props.onSetPrimary}
+        onClear={props.onClearPrimary}
+      />
       <Button
         type='button'
         variant='ghost'
@@ -850,12 +856,24 @@ export function ChannelMonitorSmartSchedulePool(
 ) {
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState<RouteFilter>('all')
-  const [sort, setSort] = useState<RouteSort>('channel')
+  const [selectedSort, setSort] = useState<RouteSort | null>(null)
   const [detailRouteKey, setDetailRouteKey] = useState<string | null>(null)
   const [showHistory, setShowHistory] = useState(false)
+  const override = props.policy?.model_fixed_orders?.[props.pool.summary.model]
+  const config = override ?? props.policy?.fixed_order
+  const hasFixedOrder = props.pool.routes.some((route) => route.fixed_order)
+  const manual = config?.mode === 'manual' || hasFixedOrder
+  const routingAvailable =
+    props.routingAvailable !== false && (!manual || hasFixedOrder)
+  const sort = selectedSort ?? (manual ? 'schedule' : 'channel')
+  const editOrder = props.onEditFixedOrder ?? props.onSetPrimary
+  let trafficLabel = '池内首次请求 · 当前优先级与权重'
+  if (manual) trafficLabel = '无亲和绑定的首次请求 · 固定顺序'
+  if (props.pool.summary.degradedFallback) {
+    trafficLabel = '池内首次请求 · 降级托底'
+  }
   const hasCurrent =
-    props.routingAvailable !== false &&
-    props.pool.routes.some((route) => route.current_traffic)
+    routingAvailable && props.pool.routes.some((route) => route.current_traffic)
   const current = hasCurrent && !showHistory
   const scope: TrafficScope = current ? 'current_traffic' : 'recent_traffic'
   const filterOptions = current
@@ -890,6 +908,11 @@ export function ChannelMonitorSmartSchedulePool(
       })
       .sort((first, second) => {
         if (sort === 'channel') return 0
+        if (sort === 'schedule' && manual) {
+          const firstRank = first.fixed_order?.rank || Number.MAX_SAFE_INTEGER
+          const secondRank = second.fixed_order?.rank || Number.MAX_SAFE_INTEGER
+          return firstRank - secondRank
+        }
         const firstKey = channelMonitorSmartScheduleRouteKey(first)
         const secondKey = channelMonitorSmartScheduleRouteKey(second)
         if (sort === 'traffic') {
@@ -944,6 +967,7 @@ export function ChannelMonitorSmartSchedulePool(
       })
   }, [
     filter,
+    manual,
     props.channelsById,
     props.placements,
     props.pool.routes,
@@ -956,7 +980,7 @@ export function ChannelMonitorSmartSchedulePool(
       (route) => channelMonitorSmartScheduleRouteKey(route) === detailRouteKey
     ) ?? null
   const detailPlacement =
-    detailRoute && props.routingAvailable !== false
+    detailRoute && routingAvailable
       ? props.placements.get(channelMonitorSmartScheduleRouteKey(detailRoute))
       : undefined
   const detailPerformance = detailRouteKey
@@ -992,7 +1016,12 @@ export function ChannelMonitorSmartSchedulePool(
             >
               {props.pool.summary.model}
             </h3>
-            {props.routingAvailable === false ? (
+            <Badge variant='outline'>
+              {manual ? '手动固定' : '自动调度'}
+              {override && ' · 模型独立'}
+              {!override && manual && ' · 分组默认'}
+            </Badge>
+            {!routingAvailable ? (
               <Badge variant='warning' className='text-foreground'>
                 路由状态未知
               </Badge>
@@ -1006,7 +1035,7 @@ export function ChannelMonitorSmartSchedulePool(
             )}
           </div>
           <p className='text-muted-foreground mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-xs'>
-            {props.routingAvailable !== false ? (
+            {routingAvailable ? (
               <>
                 <span>
                   可调度 {props.pool.summary.activeCount}/
@@ -1019,7 +1048,7 @@ export function ChannelMonitorSmartSchedulePool(
                 </span>
               </>
             ) : null}
-            {props.routingAvailable !== false &&
+            {routingAvailable &&
             props.pool.summary.breakEvenFallbackCount > 0 ? (
               <span>
                 保本兜底 {props.pool.summary.breakEvenFallbackCount} 条
@@ -1028,17 +1057,49 @@ export function ChannelMonitorSmartSchedulePool(
                   : ''}
               </span>
             ) : null}
-            {props.routingAvailable !== false &&
-            props.pool.summary.pausedCount > 0 ? (
+            {routingAvailable && props.pool.summary.pausedCount > 0 ? (
               <span>流量暂停 {props.pool.summary.pausedCount} 条</span>
             ) : null}
-            <span>{formatSampleMode(props.policy)}</span>
-            <span>{formatSamplingOrder(props.policy)}</span>
+            {manual ? (
+              <span>
+                {config?.allow_fallback === false
+                  ? '仅固定名单'
+                  : '允许名单外兜底'}
+              </span>
+            ) : (
+              <>
+                <span>{formatSampleMode(props.policy)}</span>
+                <span>{formatSamplingOrder(props.policy)}</span>
+              </>
+            )}
           </p>
         </div>
+        {props.onEditFixedOrder && (
+          <Button
+            type='button'
+            variant='outline'
+            size='sm'
+            className='self-start'
+            disabled={props.updateDisabled}
+            onClick={() => props.onEditFixedOrder?.()}
+          >
+            <HugeiconsIcon
+              icon={PinIcon}
+              data-icon='inline-start'
+              aria-hidden='true'
+            />
+            编辑渠道顺序
+          </Button>
+        )}
       </header>
 
-      {props.routingAvailable !== false ? (
+      {routingAvailable && manual && (
+        <ChannelMonitorSmartScheduleFixedOrderSummary
+          routes={props.pool.routes}
+          config={config}
+        />
+      )}
+      {routingAvailable && !manual ? (
         <PoolDecisionSummary
           pool={props.pool}
           realtimeDegraded={props.realtimeDegraded}
@@ -1054,12 +1115,10 @@ export function ChannelMonitorSmartSchedulePool(
           <div className='flex flex-wrap items-baseline gap-x-3 gap-y-1'>
             <div className='text-sm font-medium'>预计流量分布</div>
             <span className='text-muted-foreground text-xs'>
-              {props.pool.summary.degradedFallback
-                ? '池内首次请求 · 降级托底'
-                : '池内首次请求 · 当前优先级与权重'}
+              {trafficLabel}
             </span>
           </div>
-          {props.routingAvailable === false ? (
+          {!routingAvailable ? (
             <p className='text-muted-foreground text-xs' role='status'>
               当前路由不可用，预计占比未知
             </p>
@@ -1071,6 +1130,11 @@ export function ChannelMonitorSmartSchedulePool(
                   ?.estimatedShare
               }
             />
+          )}
+          {routingAvailable && manual && (
+            <p className='text-muted-foreground text-xs'>
+              已有会话命中渠道亲和时，只要原渠道健康且符合当前策略，就可继续使用。实际流量可能与预计占比不同。
+            </p>
           )}
           {props.pool.summary.degradedFallback ? (
             <p className='text-muted-foreground text-xs'>
@@ -1257,7 +1321,9 @@ export function ChannelMonitorSmartSchedulePool(
                     成本倍率 /{' '}
                     {props.refreshFailed ? '上次预计得分' : '当前预计得分'}
                   </th>
-                  <th className='w-[7%] px-2 py-2 font-medium'>基础排名</th>
+                  <th className='w-[7%] px-2 py-2 font-medium'>
+                    {manual ? '固定顺位' : '基础排名'}
+                  </th>
                   <th className='w-[9%] px-2 py-2 font-medium'>基础 P / W</th>
                   <th className='w-[9%] px-2 py-2 font-medium'>当前 P / W</th>
                   <th className='w-[14%] px-2 py-2 font-medium'>决策结果</th>
@@ -1281,10 +1347,9 @@ export function ChannelMonitorSmartSchedulePool(
                   const key = channelMonitorSmartScheduleRouteKey(route)
                   const channel = props.channelsById.get(route.channel_id)
                   const remark = channel?.channel_remark || channel?.remark
-                  const placement =
-                    props.routingAvailable === false
-                      ? undefined
-                      : props.placements.get(key)
+                  const placement = routingAvailable
+                    ? props.placements.get(key)
+                    : undefined
                   const updatePending = props.updateRouteKey === key
                   const runtimeState =
                     channelMonitorSmartScheduleRouteRuntimeState(route)
@@ -1311,7 +1376,9 @@ export function ChannelMonitorSmartSchedulePool(
                             >
                               {route.channel_name}
                             </span>
-                            <ManualPrimaryIndicator route={route} />
+                            {!manual && (
+                              <ManualPrimaryIndicator route={route} />
+                            )}
                           </span>
                           <span className='text-muted-foreground mt-0.5 block truncate'>
                             ID {route.channel_id} · {remark || '暂无备注'}
@@ -1323,7 +1390,7 @@ export function ChannelMonitorSmartSchedulePool(
                           <ChannelMonitorSmartScheduleRouteStatus
                             route={route}
                             placement={placement}
-                            routingAvailable={props.routingAvailable}
+                            routingAvailable={routingAvailable}
                             onClearProtection={() =>
                               props.onClearProtection(route)
                             }
@@ -1356,9 +1423,11 @@ export function ChannelMonitorSmartSchedulePool(
                         </span>
                       </td>
                       <td className='px-2 py-2 align-middle font-mono font-medium'>
-                        {runtimeState.base_rank > 0
-                          ? `第 ${runtimeState.base_rank} 名`
-                          : '-'}
+                        <RouteRank
+                          route={route}
+                          manual={manual}
+                          routingAvailable={routingAvailable}
+                        />
                       </td>
                       <td className='px-2 py-2 align-middle font-mono'>
                         {runtimeState.base_rank > 0
@@ -1371,7 +1440,11 @@ export function ChannelMonitorSmartSchedulePool(
                           : '未知'}
                       </td>
                       <td className='px-2 py-2 align-middle'>
-                        <RouteDecisionBadges placement={placement} />
+                        <RouteDecisionBadges
+                          manual={manual}
+                          route={route}
+                          placement={placement}
+                        />
                       </td>
                       <td className='px-2 py-2 align-middle'>
                         {placement ? (
@@ -1421,9 +1494,10 @@ export function ChannelMonitorSmartSchedulePool(
                       <td className='w-[9rem] min-w-[9rem] px-3 py-2 align-middle'>
                         <RouteActions
                           route={route}
+                          manual={manual}
                           disabled={props.updateDisabled}
                           detailsExpanded={detailRouteKey === key}
-                          onSetPrimary={props.onSetPrimary}
+                          onSetPrimary={editOrder}
                           onClearPrimary={props.onClearPrimary}
                           onRateLimitCooldownChange={
                             props.onRateLimitCooldownChange
@@ -1447,10 +1521,9 @@ export function ChannelMonitorSmartSchedulePool(
               const key = channelMonitorSmartScheduleRouteKey(route)
               const channel = props.channelsById.get(route.channel_id)
               const remark = channel?.channel_remark || channel?.remark
-              const placement =
-                props.routingAvailable === false
-                  ? undefined
-                  : props.placements.get(key)
+              const placement = routingAvailable
+                ? props.placements.get(key)
+                : undefined
               const updatePending = props.updateRouteKey === key
               const runtimeState =
                 channelMonitorSmartScheduleRouteRuntimeState(route)
@@ -1470,7 +1543,7 @@ export function ChannelMonitorSmartSchedulePool(
                         <span className='truncate text-sm font-medium'>
                           {route.channel_name}
                         </span>
-                        <ManualPrimaryIndicator route={route} />
+                        {!manual && <ManualPrimaryIndicator route={route} />}
                       </span>
                       <span className='text-muted-foreground mt-0.5 block truncate text-xs'>
                         ID {route.channel_id} · {remark || '暂无备注'}
@@ -1480,7 +1553,7 @@ export function ChannelMonitorSmartSchedulePool(
                       <ChannelMonitorSmartScheduleRouteStatus
                         route={route}
                         placement={placement}
-                        routingAvailable={props.routingAvailable}
+                        routingAvailable={routingAvailable}
                         onClearProtection={() => props.onClearProtection(route)}
                       />
                       <RouteAdaptiveHealthSummary
@@ -1514,12 +1587,14 @@ export function ChannelMonitorSmartSchedulePool(
                     </div>
                     <div>
                       <span className='text-muted-foreground block'>
-                        基础排名
+                        {manual ? '固定顺位' : '基础排名'}
                       </span>
                       <span className='font-mono font-medium'>
-                        {runtimeState.base_rank > 0
-                          ? `第 ${runtimeState.base_rank} 名`
-                          : '-'}
+                        <RouteRank
+                          route={route}
+                          manual={manual}
+                          routingAvailable={routingAvailable}
+                        />
                       </span>
                     </div>
                     <div>
@@ -1571,7 +1646,11 @@ export function ChannelMonitorSmartSchedulePool(
                   </div>
 
                   <div className='mt-2'>
-                    <RouteDecisionBadges placement={placement} />
+                    <RouteDecisionBadges
+                      manual={manual}
+                      route={route}
+                      placement={placement}
+                    />
                   </div>
 
                   <div className='mt-2 flex items-center justify-between gap-3'>
@@ -1602,9 +1681,10 @@ export function ChannelMonitorSmartSchedulePool(
                       )}
                       <RouteActions
                         route={route}
+                        manual={manual}
                         disabled={props.updateDisabled}
                         detailsExpanded={detailRouteKey === key}
-                        onSetPrimary={props.onSetPrimary}
+                        onSetPrimary={editOrder}
                         onClearPrimary={props.onClearPrimary}
                         onRateLimitCooldownChange={
                           props.onRateLimitCooldownChange
@@ -1631,7 +1711,8 @@ export function ChannelMonitorSmartSchedulePool(
         metricsUnavailable={
           props.metricsUnavailable || detailRoute?.metrics_unavailable
         }
-        routingAvailable={props.routingAvailable}
+        routingAvailable={routingAvailable}
+        manual={manual}
         performance={detailPerformance}
         businessPerformance={detailBusinessPerformance}
         stability={detailStability}
@@ -1652,7 +1733,11 @@ export function ChannelMonitorSmartSchedulePool(
         }}
         onParticipationChange={props.onParticipationChange}
         onClearProtection={props.onClearProtection}
-        onSetPrimary={props.onSetPrimary}
+        onSetPrimary={
+          !manual && detailRoute?.state.manual_primary_until
+            ? props.onSetPrimary
+            : editOrder
+        }
         onClearPrimary={props.onClearPrimary}
         onGroupPauseChange={props.onGroupPauseChange}
       />

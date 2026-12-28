@@ -44,6 +44,8 @@ import { formatMonitorRatio } from '../lib/format'
 import {
   channelMonitorSmartScheduleUntilIsPermanent,
   formatChannelMonitorSmartScheduleUntil,
+  formatFixedOrderDecision,
+  formatFixedOrderRank,
 } from '../lib/smart-schedule-display'
 import {
   channelMonitorSmartScheduleRouteIsBreakEvenFallback,
@@ -180,20 +182,37 @@ function ChannelMonitorSmartScheduleCellStatus(props: {
     })
   }
 
-  const fixedRemaining = participates
-    ? formatRemainingTime(runtimeState.manual_primary_until, now)
-    : ''
+  const fixedRemaining =
+    participates && !route.fixed_order
+      ? formatRemainingTime(runtimeState.manual_primary_until, now)
+      : ''
   const breakEvenFallback =
     channelMonitorSmartScheduleRouteIsBreakEvenFallback(route)
   const decision = runtimeState.last_schedule_score_details?.decision
   const breakEvenTakingOver =
     breakEvenFallback &&
+    !route.fixed_order &&
     ((decision?.actual_highest_priority === runtimePriority &&
       (decision.actual_top_layer_channel_ids ?? []).includes(
         route.routing_candidate_channel_id ?? route.channel_id
       )) ||
       decision?.selection_reason.includes('保本兜底层接管') === true)
-  if (available && breakEvenFallback) {
+  if (route.fixed_order) {
+    const order = route.fixed_order
+    const rank = formatFixedOrderRank(order)
+    let label = rank
+    if (order.active) label += ' · 新会话首选'
+    else if (order.next) label += ' · 下一顺位'
+    statuses.push({
+      key: 'fixed-order',
+      label,
+      variant: order.active ? 'default' : 'outline',
+    })
+    details.push({
+      label: '固定顺序',
+      value: formatFixedOrderDecision(order),
+    })
+  } else if (available && breakEvenFallback) {
     let label = '保本兜底'
     if (fixedRemaining) label = '保本兜底 · 已手动固定'
     else if (breakEvenTakingOver) label = '保本兜底 · 接管中'

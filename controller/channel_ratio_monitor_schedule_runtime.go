@@ -1282,10 +1282,13 @@ func refreshChannelSmartScheduleAdaptivePoolWithWindowReader(
 		rollingStabilityByChannel[route.ChannelId] = rolling
 	}
 
+	// Ordered pools still need health updates and recovery. Their business
+	// traffic never pays for exploration or adaptive sampling.
+	fixedOrder := policy.fixedOrder(poolKey.model) != nil
 	primaryIndex := -1
 	manualPrimaryActive := false
 	for index, route := range routes {
-		if route.State.ManualPrimaryUntil > now && channelSmartScheduleAdaptiveRouteAvailable(
+		if !fixedOrder && route.State.ManualPrimaryUntil > now && channelSmartScheduleAdaptiveRouteAvailable(
 			route, now, cooldownUntilByChannel[route.ChannelId],
 		) {
 			primaryIndex = index
@@ -1293,7 +1296,7 @@ func refreshChannelSmartScheduleAdaptivePoolWithWindowReader(
 			break
 		}
 	}
-	if primaryIndex < 0 {
+	if !fixedOrder && primaryIndex < 0 {
 		for index, route := range routes {
 			if !channelSmartScheduleAdaptiveRouteAvailable(
 				route, now, cooldownUntilByChannel[route.ChannelId],
@@ -1572,7 +1575,7 @@ func refreshChannelSmartScheduleAdaptivePoolWithWindowReader(
 			route.State.TemporaryTrafficKind == model.ChannelSmartScheduleTemporaryTrafficAdaptive {
 			snapshots[route.ChannelId] = &model.ChannelSmartScheduleRoutingSnapshotUpdate{}
 		}
-		if route.State.ManualPrimaryUntil > now {
+		if !fixedOrder && route.State.ManualPrimaryUntil > now {
 			desiredPriority[route.ChannelId] = route.Priority
 			desiredWeight[route.ChannelId] = 1000
 		}

@@ -38,6 +38,62 @@ import {
   summarizeChannelMonitorSmartSchedulePools,
 } from '../smart-schedule-summary'
 
+test('关闭自动回切时预计流量仅分给当前主渠道和同层试放渠道', () => {
+  const standby = createRoute(1, 'vip', 'model-a', 15, 100)
+  const trial = createRoute(2, 'vip', 'model-a', 10, 1)
+  const primary = createRoute(3, 'vip', 'model-a', 10, 99)
+  const outside = createRoute(4, 'vip', 'model-a', 100, 100)
+  standby.fixed_order = {
+    rank: 1,
+    eligible: true,
+    active: false,
+    next: true,
+    reason: '已关闭自动回切',
+  }
+  trial.fixed_order = {
+    rank: 2,
+    eligible: true,
+    active: false,
+    next: false,
+    reason: '恢复试放',
+  }
+  trial.state.stability_state = 'probing'
+  primary.fixed_order = {
+    rank: 3,
+    eligible: true,
+    active: true,
+    next: false,
+    reason: '当前主渠道',
+  }
+  outside.fixed_order = {
+    rank: 0,
+    eligible: false,
+    active: false,
+    next: false,
+    reason: '未参与固定顺序调度',
+  }
+  const routes = [primary, standby, trial, outside]
+  const [summary] = summarizeChannelMonitorSmartSchedulePools(routes)
+  expect(summary).toMatchObject({
+    activeCount: 3,
+    actualPrimaryChannelId: 3,
+    actualTopLayerChannelIds: [2, 3],
+  })
+  const placements = placeChannelMonitorSmartScheduleRoutes(routes)
+  expect(
+    placements.get(channelMonitorSmartScheduleRouteKey(primary))?.estimatedShare
+  ).toBeCloseTo(0.99)
+  expect(
+    placements.get(channelMonitorSmartScheduleRouteKey(trial))?.estimatedShare
+  ).toBeCloseTo(0.01)
+  expect(
+    placements.get(channelMonitorSmartScheduleRouteKey(standby))?.role
+  ).toBe('backup')
+  expect(
+    placements.get(channelMonitorSmartScheduleRouteKey(outside))
+  ).toMatchObject({ estimatedShare: 0, role: 'unavailable' })
+})
+
 test('数据库已排除但已发布快照仍参与时，预计流量保留该渠道', () => {
   const route = createRoute(1, 'vip', 'model-a', 100, 100)
   route.effective_state = { ...route.state }

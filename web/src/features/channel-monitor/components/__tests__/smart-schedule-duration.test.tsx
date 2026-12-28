@@ -85,6 +85,7 @@ function renderDurationBoard(route = createSmartScheduleCellRoute()) {
     <QueryClientProvider client={client}>
       <ChannelMonitorSmartScheduleBoard
         active
+        controlRevision='revision-1'
         result={result}
         channels={[]}
         groupPolicies={channelMonitorSmartScheduleGroupPoliciesToApi([
@@ -108,7 +109,7 @@ function renderDurationBoard(route = createSmartScheduleCellRoute()) {
 const dialogCases = [
   {
     action: 'fixed primary',
-    trigger: '固定 测试渠道 为主渠道',
+    trigger: '设置 测试渠道 的固定顺序',
     input: '固定时长（分钟）',
     submit: '固定主渠道',
     endpoint: 'primary',
@@ -145,6 +146,11 @@ describe.each(dialogCases)('$action optional duration', (scenario) => {
           name: scenario.trigger,
         })
       )
+      if (scenario.endpoint === 'primary') {
+        await user.click(
+          screen.getByRole('button', { name: '限时或跨分组固定单个渠道' })
+        )
+      }
       const dialog = screen.getByRole('dialog')
       const input = within(dialog).getByRole('spinbutton', {
         name: scenario.input,
@@ -183,6 +189,11 @@ describe.each(dialogCases)('$action optional duration', (scenario) => {
         name: scenario.trigger,
       })
     )
+    if (scenario.endpoint === 'primary') {
+      await user.click(
+        screen.getByRole('button', { name: '限时或跨分组固定单个渠道' })
+      )
+    }
     const dialog = screen.getByRole('dialog')
     const input = within(dialog).getByRole('spinbutton', {
       name: scenario.input,

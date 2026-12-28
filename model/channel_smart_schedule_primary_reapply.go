@@ -141,6 +141,9 @@ func reapplyChannelSmartScheduleRoutePrimariesTxWithOptions(
 	if err := lockChannelSmartScheduleRoutePoolsTx(tx, pools); err != nil {
 		return nil, err
 	}
+	if options.trafficPolicy == nil {
+		options.trafficPolicy = currentChannelSmartScheduleTrafficPolicy()
+	}
 	now := common.GetTimestamp()
 	for _, pool := range pools {
 		var states []ChannelSmartScheduleRouteState
@@ -196,6 +199,25 @@ func reapplyChannelSmartScheduleRoutePrimariesTxWithOptions(
 			primaryState = &states[index]
 		}
 		if primaryState == nil {
+			continue
+		}
+		if options.trafficPolicy.fixedOrder(pool) != nil {
+			key := channelSmartScheduleRouteKey(primaryState.ChannelId, pool.group, pool.model)
+			original := *primaryState
+			changed, err := suspendChannelSmartSchedulePrimaryRoutingTx(tx, primaryState, abilityByKey[key])
+			if err != nil {
+				return nil, err
+			}
+			if changed || original != *primaryState {
+				if primaryState.Revision == math.MaxInt64 {
+					return nil, errors.New("智能调度路由修订号已达上限")
+				}
+				primaryState.Revision++
+				if err := saveChannelSmartScheduleRouteStateTx(tx, primaryState); err != nil {
+					return nil, err
+				}
+				changedKeys[key] = struct{}{}
+			}
 			continue
 		}
 

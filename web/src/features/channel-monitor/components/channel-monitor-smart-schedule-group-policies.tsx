@@ -86,12 +86,14 @@ import {
   getChannelMonitorSmartScheduleStrategyLabel,
 } from '../lib/smart-schedule-options'
 import { formatChannelMonitorSmartScheduleKTokens } from '../lib/smart-schedule-prompt-tokens'
+import type { ChannelMonitorSmartScheduleRoute } from '../types'
 import { channelMonitorDialogContentClassName } from './channel-monitor-dialog-layout'
 import { ChannelMonitorSettingLabel } from './channel-monitor-setting-label'
 import { ChannelMonitorSmartScheduleGroupPolicyFields } from './channel-monitor-smart-schedule-group-policy-fields'
 
 type ChannelMonitorSmartScheduleGroupPoliciesProps = {
   form: UseFormReturn<ChannelMonitorSettingsFormValues>
+  routes?: readonly ChannelMonitorSmartScheduleRoute[]
   groupOptions: string[]
   modelOptionsByGroup: ReadonlyMap<string, string[]>
 }
@@ -465,9 +467,28 @@ export function ChannelMonitorSmartScheduleGroupPolicies(
                 </div>
 
                 <dl className='col-span-2 grid min-w-0 gap-3 sm:grid-cols-2 xl:grid-cols-4'>
+                  {policy.fixedOrders?.some(
+                    ({ order }) => order.mode === 'manual'
+                  ) && (
+                    <div className='min-w-0'>
+                      <dt className='text-muted-foreground text-xs'>
+                        渠道顺序
+                      </dt>
+                      <dd className='mt-1'>
+                        <Badge variant='outline'>
+                          {policy.fixedOrders.some(
+                            ({ model, order }) =>
+                              !model && order.mode === 'manual'
+                          )
+                            ? '分组手动固定'
+                            : '部分模型手动固定'}
+                        </Badge>
+                      </dd>
+                    </div>
+                  )}
                   <div className='min-w-0'>
                     <dt className='text-muted-foreground text-xs'>
-                      调度与调整
+                      自动调度参数
                     </dt>
                     <dd className='mt-1 min-w-0 break-words'>
                       {getChannelMonitorSmartScheduleStrategyLabel(
@@ -575,6 +596,8 @@ export function ChannelMonitorSmartScheduleGroupPolicies(
 
               <ChannelMonitorSmartScheduleGroupPolicyFields
                 key={draftGroup}
+                group={draftGroup}
+                routes={props.routes}
                 form={policyForm}
                 modelOptions={
                   props.modelOptionsByGroup.get(draftGroup) ??

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"testing"
 	"time"
 
@@ -121,6 +122,87 @@ func TestNormalizeChannelSmartScheduleGroupPolicyRequiresStabilityWindow(t *test
 	_, err := normalizeChannelSmartScheduleGroupPolicies([]channelSmartScheduleGroupPolicy{policy})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "稳定性评分窗口")
+}
+
+func TestChannelSmartScheduleFixedOrderPolicyRoundTrip(t *testing.T) {
+	db := setupChannelMonitorControllerTestDB(t)
+	group := channelSmartScheduleTestGroupPolicy(
+		"vip", channelMonitorSmartScheduleStrategySmart, true,
+		channelMonitorSmartScheduleApplyPriorityWeight, nil, 5, 80, 30,
+	)
+	usePersistedChannelMonitorOptions(t, db, map[string]string{
+		channelMonitorSmartScheduleEnabledOption:         "true",
+		channelMonitorSmartScheduleGroupPoliciesOption:   channelSmartScheduleTestGroupPoliciesJSON(t, group),
+		channelMonitorSmartScheduleControlRevisionOption: "before-order",
+	})
+	previous := getChannelMonitorRuntimeSettings()
+	require.Len(t, previous.SmartScheduleGroupPolicies, 1)
+	assert.Nil(t, previous.SmartScheduleGroupPolicies[0].policy().fixedOrder("new-model"))
+
+	group.FixedOrder = &model.ChannelSmartScheduleFixedOrder{
+		Mode: "manual", ChannelIDs: []int{93, 15, 22},
+		AllowFallback: common.GetPointer(false), AutoFailback: common.GetPointer(false),
+	}
+	group.ModelFixedOrders = map[string]model.ChannelSmartScheduleFixedOrder{
+		"model-a": {Mode: "auto", ChannelIDs: []int{31, 24}},
+		"model-b": {Mode: "manual", ChannelIDs: []int{12, 49}},
+	}
+	ctx, recorder := newChannelMonitorControllerContext(t, http.MethodPut, "/api/channel_monitor/settings", map[string]any{
+		"smart_schedule_control_revision": previous.SmartScheduleControlRevision,
+		"smart_schedule_group_policies":   []channelSmartScheduleGroupPolicy{group},
+	})
+	UpdateChannelMonitorSettings(ctx)
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	var saved channelMonitorSettingsAPIResponse
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &saved))
+	require.True(t, saved.Success)
+	require.Len(t, saved.Data.SmartScheduleGroupPolicies, 1)
+	assert.Equal(t, group.ModelFixedOrders, saved.Data.SmartScheduleGroupPolicies[0].ModelFixedOrders, "auto retains the inactive list")
+	assert.NotEqual(t, previous.SmartScheduleControlRevision, saved.Data.SmartScheduleControlRevision)
+	current := getChannelMonitorRuntimeSettings()
+	require.Equal(t, saved.Data.SmartScheduleControlRevision, current.SmartScheduleControlRevision)
+	require.Len(t, current.SmartScheduleGroupPolicies, 1)
+	policy := current.SmartScheduleGroupPolicies[0].policy()
+	assert.Nil(t, policy.fixedOrder("model-a"))
+	override := policy.fixedOrder("model-b")
+	require.NotNil(t, override)
+	assert.Equal(t, []int{12, 49}, override.ChannelIDs)
+	assert.Equal(t, group.FixedOrder, policy.fixedOrder("new-model"))
+}
+
+func TestChannelSmartScheduleFixedOrderPolicyValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode, override string
+		ids                  []int
+		disableStability     bool
+		disableEjection      bool
+		want                 string
+	}{
+		{name: "unknown mode", mode: "bad", want: "调度模式"},
+		{name: "empty list", mode: "manual", want: "至少"},
+		{name: "duplicate", mode: "manual", ids: []int{31, 31}, want: "重复"},
+		{name: "invalid id", mode: "manual", ids: []int{0}, want: "渠道编号"},
+		{name: "outside scope", mode: "auto", override: "model-b", want: "参与模型"},
+		{name: "blank key", mode: "auto", override: "  ", want: "模型名称"},
+		{name: "missing stability", mode: "manual", ids: []int{12}, disableStability: true, want: "稳定性保护"},
+		{name: "missing ejection", mode: "manual", ids: []int{12}, override: "model-a", disableEjection: true, want: "立即摘除"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			group := channelSmartScheduleTestGroupPolicy(
+				"vip", channelMonitorSmartScheduleStrategySmart, !tc.disableStability,
+				channelMonitorSmartScheduleApplyPriorityWeight, []string{"model-a"}, 5, 80, 30,
+			)
+			group.ImmediateEjectionEnabled = common.GetPointer(!tc.disableEjection)
+			order := model.ChannelSmartScheduleFixedOrder{Mode: tc.mode, ChannelIDs: tc.ids}
+			if tc.override == "" {
+				group.FixedOrder = &order
+			} else {
+				group.ModelFixedOrders = map[string]model.ChannelSmartScheduleFixedOrder{tc.override: order}
+			}
+			_, err := normalizeChannelSmartScheduleGroupPolicies([]channelSmartScheduleGroupPolicy{group})
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
 }
 
 func TestNormalizeChannelSmartScheduleGroupPoliciesKeepsIndependentStabilityWindows(t *testing.T) {

@@ -26,6 +26,51 @@ func TestChannelSmartScheduleRouteResponsesExposeActiveRateLimitCooldown(t *test
 	assert.Greater(t, responses[0].RateLimitCooldownUntil, now)
 }
 
+func TestChannelSmartScheduleRouteResponsesDistinguishFixedOrderCooldowns(t *testing.T) {
+	db := setupChannelMonitorControllerTestDB(t)
+	service.ClearChannelRateLimitCooldowns()
+	t.Cleanup(service.ClearChannelRateLimitCooldowns)
+	policy := channelSmartScheduleTestGroupPolicy("vip", channelMonitorSmartScheduleStrategySmart, true,
+		channelMonitorSmartScheduleApplyPriorityWeight, nil, 3, 80, 30)
+	policy.FixedOrder = &model.ChannelSmartScheduleFixedOrder{Mode: "manual", ChannelIDs: []int{11, 12, 13}}
+	usePersistedChannelMonitorOptions(t, db, map[string]string{
+		channelMonitorSmartScheduleEnabledOption:         "true",
+		channelMonitorSmartScheduleGroupPoliciesOption:   channelSmartScheduleTestGroupPoliciesJSON(t, policy),
+		channelMonitorSmartScheduleControlRevisionOption: "cooldown",
+	})
+	now := common.GetTimestamp()
+	var routes []model.ChannelSmartScheduleRoute
+	for _, id := range policy.FixedOrder.ChannelIDs {
+		routes = append(routes, model.ChannelSmartScheduleRoute{
+			ChannelId: id, Group: "vip", Model: "model-a", ChannelStatus: common.ChannelStatusEnabled,
+			Enabled: true, State: model.ChannelSmartScheduleRouteState{ParticipationSet: true},
+		})
+		if id != 13 {
+			accepted, err := service.StartChannelStabilityBridgeCooldownUntilIfControlRevision(t.Context(), id, "model-a", now+120, "cooldown", 0)
+			require.NoError(t, err)
+			require.True(t, accepted)
+		}
+	}
+	service.StartChannelRateLimitCooldown(12, "model-a", 30)
+	limits := service.LoadChannelRateLimitMonitorSnapshot(t.Context())
+	views, err := model.GetChannelSmartScheduleRouteRuntimeViewsWithContext(t.Context(), routes, limits.CooldownExclusions(routes))
+	require.NoError(t, err)
+	responses := channelSmartScheduleRouteResponses(limits, routes, views)
+	require.Len(t, responses, 3)
+	for _, response := range responses {
+		require.NotNil(t, response.FixedOrder)
+		require.NotNil(t, response.RateLimitCoolingDown)
+	}
+	assert.Equal(t, "稳定性保护中", responses[0].FixedOrder.Reason)
+	assert.False(t, *responses[0].RateLimitCoolingDown)
+	assert.Zero(t, responses[0].RateLimitCooldownUntil)
+	assert.Equal(t, "429 冷却中", responses[1].FixedOrder.Reason)
+	assert.True(t, *responses[1].RateLimitCoolingDown)
+	assert.Greater(t, responses[1].RateLimitCooldownUntil, now)
+	assert.Less(t, responses[1].RateLimitCooldownUntil, now+120)
+	assert.True(t, responses[2].FixedOrder.Active)
+}
+
 func TestChannelSmartScheduleRouteResponsesExposeRateLimitBypassBeforeCooldown(t *testing.T) {
 	service.ClearChannelRateLimitCooldowns()
 	service.ClearChannelRateLimitBypasses()

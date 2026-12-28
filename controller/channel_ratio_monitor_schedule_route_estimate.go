@@ -170,7 +170,7 @@ func channelSmartScheduleApplyCurrentWindowScores(
 			GroupRatio:                            route.GroupRatio,
 			GrossMargin:                           route.GrossMargin,
 			EconomicRole:                          route.EconomicRole,
-			ManualPrimary:                         route.State.ManualPrimaryUntil > now,
+			ManualPrimary:                         route.State.ManualPrimaryUntil > now && policy.fixedOrder(route.Model) == nil,
 			PreviousBaseRank:                      route.State.BaseRank,
 			ManualTargetPriority:                  currentPriority,
 			HealthState:                           health.State,
@@ -218,7 +218,7 @@ func channelSmartScheduleApplyCurrentWindowScores(
 			false,
 			policy.Scoring,
 		)
-		if policy.AdaptiveSamplingEnabled {
+		if policy.AdaptiveSamplingEnabled && policy.fixedOrder(poolKey.model) == nil {
 			channelSmartScheduleApplySwitchConfirmation(&plan, candidates, policy, false)
 		}
 		for channelId, details := range plan.Details {

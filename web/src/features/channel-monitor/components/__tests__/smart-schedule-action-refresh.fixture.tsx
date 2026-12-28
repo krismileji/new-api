@@ -285,6 +285,7 @@ export function TestBoard() {
   return (
     <ChannelMonitorSmartScheduleBoard
       active
+      controlRevision='revision-1'
       result={currentResult}
       channels={[channel]}
       groupPolicies={[policy]}
@@ -329,10 +330,15 @@ await act(async () => {
 })
 
 const pinButton = container.querySelector<HTMLButtonElement>(
-  '[aria-label="固定 测试渠道 为主渠道"]'
+  '[aria-label="设置 测试渠道 的固定顺序"]'
 )
 assert.ok(pinButton)
 await act(async () => pinButton.click())
+const timedButton = [
+  ...document.querySelectorAll<HTMLButtonElement>('button'),
+].find((button) => button.textContent?.trim() === '限时或跨分组固定单个渠道')
+assert.ok(timedButton)
+await act(async () => timedButton.click())
 const submitButton = [
   ...document.querySelectorAll<HTMLButtonElement>('button'),
 ].find((button) => button.textContent?.trim() === '固定主渠道')

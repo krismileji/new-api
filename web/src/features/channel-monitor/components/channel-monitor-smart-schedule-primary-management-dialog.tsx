@@ -61,6 +61,11 @@ import {
   updatePrimaryEntry,
   type PrimaryEntry,
 } from '../lib/smart-schedule-primary-management'
+import type {
+  ChannelMonitorSmartScheduleGroupPolicy,
+  ChannelMonitorSmartScheduleRoute,
+} from '../types'
+import type { FixedOrderTarget } from './channel-monitor-smart-schedule-fixed-order-dialog'
 import { ChannelMonitorSmartSchedulePrimaryEditor } from './channel-monitor-smart-schedule-primary-editor'
 import { ChannelMonitorSmartSchedulePrimaryRow } from './channel-monitor-smart-schedule-primary-row'
 
@@ -68,6 +73,9 @@ type Props = {
   open: boolean
   onOpenChange: (open: boolean) => void
   onActionComplete: () => Promise<void>
+  groupPolicies?: readonly ChannelMonitorSmartScheduleGroupPolicy[]
+  routes?: readonly ChannelMonitorSmartScheduleRoute[]
+  onEditFixedOrder?: (target: FixedOrderTarget) => void
 }
 
 const MANAGEMENT_KEY = [
@@ -93,7 +101,34 @@ export function ChannelMonitorSmartSchedulePrimaryManagementDialog(
 
 function PrimaryManagementSession(props: Props) {
   const queryClient = useQueryClient()
-  const [kind, setKind] = useState<'channel' | 'route'>('channel')
+  const orders = useMemo(() => {
+    const names = new Map(
+      props.routes?.map((route) => [route.channel_id, route.channel_name])
+    )
+    return (props.groupPolicies ?? []).flatMap((policy) =>
+      Object.entries({
+        ...policy.model_fixed_orders,
+        '': policy.fixed_order,
+      }).flatMap(([model, order]) => {
+        if (order?.mode !== 'manual') return []
+        const ids = order.channel_ids ?? []
+        const label = `${policy.group} / ${model || '分组默认'}`
+        const sequence = ids.map((id) => names.get(id) ?? `#${id}`).join(' → ')
+        return [
+          {
+            group: policy.group,
+            model,
+            label,
+            sequence,
+            search: [label, sequence, ...ids].join(' ').toLowerCase(),
+          },
+        ]
+      })
+    )
+  }, [props.groupPolicies, props.routes])
+  const [kind, setKind] = useState<'order' | 'channel' | 'route'>(
+    orders.length ? 'order' : 'channel'
+  )
   const [search, setSearch] = useState('')
   const [group, setGroup] = useState('')
   const [status, setStatus] = useState('all')
@@ -142,6 +177,11 @@ function PrimaryManagementSession(props: Props) {
     [query.data]
   )
   const normalizedSearch = search.trim().toLowerCase()
+  const filteredOrders = orders.filter(
+    (entry) =>
+      (!group || entry.group === group) &&
+      entry.search.includes(normalizedSearch)
+  )
   const filtered = useMemo(
     () =>
       entries.filter(
@@ -170,15 +210,16 @@ function PrimaryManagementSession(props: Props) {
     [entries, kind, group, status, normalizedSearch]
   )
   const groups = [
-    ...new Set(
-      entries
+    ...new Set([
+      ...orders.map((entry) => entry.group),
+      ...entries
         .flatMap((entry) =>
           entry.kind === 'route'
             ? [entry.group]
             : [entry.group, ...entry.routes.map((route) => route.group)]
         )
-        .filter(Boolean)
-    ),
+        .filter(Boolean),
+    ]),
   ].sort()
   const refresh = async () => {
     await queryClient.invalidateQueries({ queryKey: MANAGEMENT_KEY })
@@ -345,7 +386,9 @@ function PrimaryManagementSession(props: Props) {
                 </DataTableBulkActions>
               ) : (
                 <span className='text-muted-foreground text-xs'>
-                  勾选后可批量解除固定
+                  {kind === 'order'
+                    ? '编辑时可切回自动调度或恢复继承'
+                    : '勾选后可批量解除固定'}
                 </span>
               )}
               <Button
@@ -378,13 +421,28 @@ function PrimaryManagementSession(props: Props) {
               <Tabs
                 value={kind}
                 onValueChange={(value) => {
-                  if (value !== 'channel' && value !== 'route') return
+                  if (
+                    value !== 'channel' &&
+                    value !== 'route' &&
+                    value !== 'order'
+                  ) {
+                    return
+                  }
                   setKind(value)
                   setStatus('all')
                   clearSelection()
                 }}
               >
-                <TabsList variant='line' aria-label='固定项类型'>
+                <TabsList
+                  variant='line'
+                  aria-label='固定项类型'
+                  className='max-w-full flex-wrap group-data-horizontal/tabs:h-auto'
+                >
+                  {props.groupPolicies && (
+                    <TabsTrigger value='order'>
+                      固定顺序（{formatNumber(orders.length, 'zh-CN')}）
+                    </TabsTrigger>
+                  )}
                   <TabsTrigger value='channel'>
                     渠道固定（
                     {formatNumber(
@@ -468,11 +526,53 @@ function PrimaryManagementSession(props: Props) {
                 ) : null}
               </div>
               <p className='text-muted-foreground text-xs'>
-                显示 {formatNumber(filtered.length, 'zh-CN')} 项 ·
-                单模型固定优先于渠道规则
+                显示{' '}
+                {formatNumber(
+                  kind === 'order' ? filteredOrders.length : filtered.length,
+                  'zh-CN'
+                )}{' '}
+                项 · 手动顺序优先，自动调度下单模型固定优先于渠道规则
               </p>
             </div>
-            {query.isLoading ? (
+            {kind === 'order' && (
+              <ul aria-label='手动固定顺序' className='divide-y'>
+                {!filteredOrders.length && (
+                  <li className='text-muted-foreground py-8 text-center text-sm'>
+                    {orders.length
+                      ? '没有匹配的固定顺序'
+                      : '可在模型池中设置固定渠道顺序'}
+                  </li>
+                )}
+                {filteredOrders.map((entry) => (
+                  <li
+                    key={JSON.stringify([entry.group, entry.model])}
+                    className='flex items-center justify-between gap-3 py-3'
+                  >
+                    <div className='min-w-0 text-sm break-all'>
+                      <p className='font-medium'>{entry.label}</p>
+                      <p className='text-muted-foreground mt-1'>
+                        {entry.sequence}
+                      </p>
+                    </div>
+                    <Button
+                      type='button'
+                      variant='outline'
+                      size='sm'
+                      aria-label={`编辑 ${entry.label} 的固定顺序`}
+                      onClick={() =>
+                        props.onEditFixedOrder?.({
+                          group: entry.group,
+                          model: entry.model,
+                        })
+                      }
+                    >
+                      编辑
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {kind !== 'order' && query.isLoading ? (
               <div
                 role='status'
                 className='flex min-h-40 items-center justify-center gap-2'
@@ -481,7 +581,7 @@ function PrimaryManagementSession(props: Props) {
                 正在加载固定项
               </div>
             ) : null}
-            {query.isError ? (
+            {kind !== 'order' && query.isError ? (
               <Empty>
                 <EmptyHeader>
                   <EmptyTitle>固定项加载失败</EmptyTitle>
@@ -492,7 +592,7 @@ function PrimaryManagementSession(props: Props) {
                 </Button>
               </Empty>
             ) : null}
-            {!query.isLoading && !query.isError ? (
+            {kind !== 'order' && !query.isLoading && !query.isError ? (
               <>
                 {failures.length ? (
                   <div

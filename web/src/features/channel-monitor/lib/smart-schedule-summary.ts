@@ -282,6 +282,9 @@ export function channelMonitorSmartScheduleRouteIsRateLimitCoolingDown(
 export function channelMonitorSmartScheduleRouteIsActive(
   route: ChannelMonitorSmartScheduleRoute
 ) {
+  if (route.fixed_order) {
+    return route.fixed_order.eligible || route.fixed_order.active
+  }
   return (
     channelMonitorSmartScheduleRouteRuntimeParticipates(route) &&
     channelMonitorSmartScheduleRouteIsAvailable(route) &&
@@ -295,6 +298,15 @@ export function channelMonitorSmartScheduleRouteIsBreakEvenFallback(
   route: ChannelMonitorSmartScheduleRoute
 ) {
   return route.economic_role === 'break_even_fallback'
+}
+
+export function channelMonitorSmartScheduleRouteIsFixed(
+  route: ChannelMonitorSmartScheduleRoute
+) {
+  if (route.fixed_order) return route.fixed_order.rank > 0
+  return (
+    channelMonitorSmartScheduleRouteRuntimeState(route).manual_primary_until > 0
+  )
 }
 
 export function filterChannelMonitorSmartScheduleRoutes(
@@ -491,7 +503,25 @@ function getChannelMonitorSmartSchedulePoolRoutingSnapshot(
   const outsideCooldown = eligible.filter(
     (route) => !channelMonitorSmartScheduleRouteIsRateLimitCoolingDown(route)
   )
-  const members = outsideCooldown.length > 0 ? outsideCooldown : eligible
+  // Estimate the first selection without an existing affinity binding. The
+  // server supplies serving candidates after cooldowns and failback policy.
+  const manual = routes.some((route) => route.fixed_order != null)
+  let members = outsideCooldown.length > 0 ? outsideCooldown : eligible
+  if (manual) {
+    const serving = active.filter((route) => route.fixed_order?.active)
+    const priorities = new Set(
+      serving.map(channelMonitorSmartScheduleRouteRuntimePriority)
+    )
+    members = active.filter(
+      (route) =>
+        route.fixed_order?.active ||
+        (channelMonitorSmartScheduleRouteRuntimeState(route).stability_state ===
+          'probing' &&
+          priorities.has(
+            channelMonitorSmartScheduleRouteRuntimePriority(route)
+          ))
+    )
+  }
   const candidatesById = new Map<number, SmartSchedulePoolCandidate>()
   for (const route of members) {
     const id = channelMonitorSmartScheduleRouteCandidateChannelId(route)
@@ -587,7 +617,7 @@ function getChannelMonitorSmartSchedulePoolRoutingSnapshot(
   }
 
   return {
-    activeCount: members.length,
+    activeCount: manual ? active.length : members.length,
     topLayerCandidates: actualTopLayerCandidates,
     decision,
     historicalDecision,
@@ -694,6 +724,12 @@ export function placeChannelMonitorSmartScheduleRoutes(
       } else if (rateLimited) {
         role = 'rate_limited'
         estimatedShare = isActualTopLayer ? (routeShare ?? 0) : 0
+      } else if (
+        route.fixed_order &&
+        !channelMonitorSmartScheduleRouteIsActive(route)
+      ) {
+        role = 'unavailable'
+        estimatedShare = 0
       } else if (isActualTopLayer) {
         estimatedShare = routeShare ?? 0
         role =
@@ -879,7 +915,7 @@ export function summarizeChannelMonitorSmartSchedulePools(
           route.economic_role === 'break_even_fallback' ? 1 : 0,
         breakEvenFallbackFixedCount:
           route.economic_role === 'break_even_fallback' &&
-          runtimeState.manual_primary_until > 0
+          channelMonitorSmartScheduleRouteIsFixed(route)
             ? 1
             : 0,
         breakEvenFallbackTakingOver: false,
@@ -920,7 +956,7 @@ export function summarizeChannelMonitorSmartSchedulePools(
     }
     if (route.economic_role === 'break_even_fallback') {
       existing.breakEvenFallbackCount += 1
-      if (runtimeState.manual_primary_until > 0) {
+      if (channelMonitorSmartScheduleRouteIsFixed(route)) {
         existing.breakEvenFallbackFixedCount += 1
       }
     }
@@ -975,8 +1011,7 @@ export function summarizeChannelMonitorSmartSchedulePools(
         topLayerRoutes.every(
           (route) =>
             channelMonitorSmartScheduleRouteIsBreakEvenFallback(route) &&
-            channelMonitorSmartScheduleRouteRuntimeState(route)
-              .manual_primary_until <= 0
+            !channelMonitorSmartScheduleRouteIsFixed(route)
         ),
     }
   })

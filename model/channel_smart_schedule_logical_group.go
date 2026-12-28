@@ -1,6 +1,7 @@
 package model
 
 import (
+	"slices"
 	"sort"
 
 	"github.com/QuantumNous/new-api/common"
@@ -57,8 +58,14 @@ func coalesceChannelSmartScheduleLogicalRoutesWithRouting(
 	copy(result, routes[:firstGrouped])
 	groupIndex := make(map[int64]int)
 	now := common.GetTimestamp()
+	fixedOrder := ChannelSmartScheduleFixedOrderForPool(groupName, modelName)
 	sampleModel := channelSmartScheduleModelName(modelName)
 	for _, route := range routes[firstGrouped:] {
+		if fixedOrder != nil {
+			// A historical single pin must not narrow an ordered logical group
+			// down to the one physical member that identified it.
+			route.manualPrimaryUntil = 0
+		}
 		identity, ok := runtime.Channels[route.channelId]
 		if !ok || identity.Revision <= 0 {
 			result = append(result, route)
@@ -196,15 +203,15 @@ func logicalGroupMemberWeight(group LogicalChannelGroupSnapshot, channelID int) 
 
 // channelSmartScheduleDatabaseRoutes adapts the already-filtered database
 // abilities to the same transient logical candidate representation used by
-// the memory-cache selector. It intentionally runs after physical status,
-// path/model, exclusion, pause, and request-limit filters.
+// the memory-cache selector. Manual pools observe all healthy candidates
+// before exclusions specific to this request are applied.
 func channelSmartScheduleDatabaseRoutes(
 	abilities []Ability,
 	channelByID map[int]*Channel,
 	group string,
 	modelName string,
 	trafficPolicy *channelSmartScheduleTrafficPolicy,
-	allowDegradedFallback ...bool,
+	options ChannelSelectionOptions, excluded map[int]bool, allowDegradedFallback bool,
 ) ([]channelSmartScheduleCachedRoute, *LogicalChannelRuntimeSnapshot, error) {
 	routes := make([]channelSmartScheduleCachedRoute, 0, len(abilities))
 	channelIDs := make([]int, 0, len(abilities))
@@ -241,32 +248,40 @@ func channelSmartScheduleDatabaseRoutes(
 			stabilityReleaseMaxPromptTokens: state.StabilityReleaseMaxPromptTokens,
 		})
 	}
-	if trafficPolicy == nil || !trafficPolicy.managesPool(group, modelName) ||
-		!IsLogicalChannelGroupingEnabled() {
-		return routes, nil, nil
-	}
-	runtime, err := loadChannelSmartScheduleLogicalRuntime(channelIDs)
-	if err != nil {
-		return nil, nil, err
-	}
-	if runtime == nil {
-		return routes, nil, nil
-	}
-	if !IsLogicalChannelGroupingEnabled() {
-		return routes, runtime, nil
-	}
-	logicalIDs := make([]int64, 0, len(runtime.Groups))
-	for logicalID, logicalGroup := range runtime.Groups {
-		if IsLogicalChannelGroupActive(logicalGroup.Status) {
-			logicalIDs = append(logicalIDs, logicalID)
+	var runtime *LogicalChannelRuntimeSnapshot
+	var routings map[channelLogicalSmartScheduleRouteKey]channelLogicalSmartScheduleRouteOverlay
+	if trafficPolicy.managesPool(group, modelName) && IsLogicalChannelGroupingEnabled() {
+		var err error
+		runtime, err = loadChannelSmartScheduleLogicalRuntime(channelIDs)
+		if err != nil {
+			return nil, nil, err
+		}
+		if runtime != nil {
+			logicalIDs := make([]int64, 0, len(runtime.Groups))
+			for logicalID, logicalGroup := range runtime.Groups {
+				if IsLogicalChannelGroupActive(logicalGroup.Status) {
+					logicalIDs = append(logicalIDs, logicalID)
+				}
+			}
+			routings, err = loadLogicalSmartScheduleRouteOverlays(logicalIDs, group, modelName)
+			if err != nil {
+				return nil, nil, err
+			}
 		}
 	}
-	routings, err := loadLogicalSmartScheduleRouteOverlays(logicalIDs, group, modelName)
-	if err != nil {
-		return nil, nil, err
+	pool := channelSmartScheduleRoutePool{group, modelName}
+	if trafficPolicy.fixedOrder(pool).keepIncumbent() {
+		available := matchingChannelSmartScheduleRoutes(routes, func(route *channelSmartScheduleCachedRoute) bool {
+			return !slices.Contains(options.CooldownChannelIDs, route.channelId)
+		})
+		full := coalesceChannelSmartScheduleLogicalRoutesWithRouting(available, runtime, group, modelName, routings)
+		observeChannelSmartScheduleFixedOrder(full, runtime, pool, trafficPolicy, common.GetTimestamp())
+		routes = matchingChannelSmartScheduleRoutes(routes, func(route *channelSmartScheduleCachedRoute) bool {
+			return !excluded[route.channelId]
+		})
 	}
 	return coalesceChannelSmartScheduleLogicalRoutesWithRouting(
-		routes, runtime, group, modelName, routings, allowDegradedFallback...,
+		routes, runtime, group, modelName, routings, allowDegradedFallback,
 	), runtime, nil
 }
 

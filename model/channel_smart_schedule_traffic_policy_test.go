@@ -276,6 +276,102 @@ func TestChannelSmartScheduleCachedSelectionKeepsPriorityLayersAcrossRequests(t 
 	}
 }
 
+func TestChannelSmartScheduleFixedOrderFailbackPreservesHealthyBindings(t *testing.T) {
+	useSmartScheduleRoutingConsistencyFixture(t)
+	useChannelSmartScheduleTrafficPolicy(t, true, `[{"group":"vip","models":[],"fixed_order":{"mode":"manual","channel_ids":[9453,9452,9451]}}]`)
+	cache := channelSmartScheduleRouteCache["vip"]["model-a"]
+	// Start on A, fail over twice, then let the higher ranks recover. The
+	// default changes immediately, but the existing session on C stays warm.
+	for _, tc := range []struct {
+		a, b string
+		want int
+	}{
+		{"", "", 9453},
+		{ChannelSmartScheduleStabilityDegraded, "", 9452},
+		{ChannelSmartScheduleStabilityDegraded, ChannelSmartScheduleStabilityDegraded, 9451},
+		{ChannelSmartScheduleStabilityDegraded, "", 9452},
+		{"", "", 9453},
+	} {
+		cache[2].stabilityState, cache[1].stabilityState = tc.a, tc.b
+		selected, err := GetRandomSatisfiedChannel("vip", "model-a", 0, nil)
+		require.NoError(t, err)
+		require.NotNil(t, selected)
+		assert.Equal(t, tc.want, selected.Id)
+		bound, err := SelectChannelSmartScheduleAffinityMember("vip", "model-a", 9451, "")
+		require.NoError(t, err)
+		require.NotNil(t, bound)
+		assert.Equal(t, 9451, bound.Id)
+	}
+}
+
+func TestChannelSmartScheduleFixedOrderAffinityHonorsAdmission(t *testing.T) {
+	useSmartScheduleRoutingConsistencyFixture(t)
+	useChannelSmartScheduleTrafficPolicy(t, true, `[{"group":"vip","models":[],"model_fixed_orders":{"model-a":{"mode":"manual","channel_ids":[9453,9452],"allow_fallback":false}}}]`)
+	cache := channelSmartScheduleRouteCache["vip"]["model-a"]
+	assert.Equal(t, ChannelSmartScheduleAffinityEligible, ChannelSmartScheduleAffinityEligibility("vip", "model-a", 9452, ""))
+	for _, tc := range []struct {
+		name    string
+		id      int
+		state   string
+		pause   int64
+		cooling map[int]struct{}
+	}{
+		{name: "unlisted", id: 9451},
+		{name: "paused", id: 9452, pause: common.ChannelMonitorSmartSchedulePermanentUntil},
+		{name: "cooling", id: 9452, cooling: map[int]struct{}{9452: {}}},
+		{name: "degraded", id: 9452, state: ChannelSmartScheduleStabilityDegraded},
+		{name: "probing", id: 9452, state: ChannelSmartScheduleStabilityProbing},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cache[1].stabilityState, cache[1].trafficPausedUntil = tc.state, tc.pause
+			ch, status, err := SelectChannelSmartScheduleAffinity("vip", "model-a", tc.id, "", tc.cooling, ChannelSelectionOptions{})
+			assert.ErrorIs(t, err, ErrLogicalChannelSelectionNoAvailableMembers)
+			assert.NotEqual(t, ChannelSmartScheduleAffinityEligible, status)
+			assert.Nil(t, ch)
+		})
+	}
+}
+
+func TestChannelSmartScheduleFixedOrderPreservesWarmBackupAcrossRetriesAndEdits(t *testing.T) {
+	useSmartScheduleRoutingConsistencyFixture(t)
+	const config = `[{"group":"vip","models":["model-a"],"fixed_order":{"mode":"manual","channel_ids":[9453,9452,9451],"auto_failback":false}}]`
+	useChannelSmartScheduleTrafficPolicy(t, true, config)
+	cache := channelSmartScheduleRouteCache["vip"]["model-a"]
+	for _, tc := range []struct {
+		options ChannelSelectionOptions
+		want    int
+	}{
+		{ChannelSelectionOptions{}, 9453},
+		{ChannelSelectionOptions{ExcludedChannelIds: []int{9453}}, 9452},
+		{ChannelSelectionOptions{ExcludedChannelIds: []int{9453, 9452}}, 9451},
+		{ChannelSelectionOptions{}, 9453},
+		{ChannelSelectionOptions{ExcludedChannelIds: []int{9453}, CooldownChannelIDs: []int{9453}}, 9452},
+		{ChannelSelectionOptions{}, 9452},
+	} {
+		selected, err := GetRandomSatisfiedChannel("vip", "model-a", 0, nil, tc.options)
+		require.NoError(t, err)
+		require.NotNil(t, selected)
+		assert.Equal(t, tc.want, selected.Id)
+	}
+	common.OptionMapRWMutex.Lock()
+	common.OptionMap[channelMonitorSmartScheduleGroupPoliciesOption] = strings.Replace(config, "model-a", `model-a","model-b`, 1)
+	common.OptionMapRWMutex.Unlock()
+	assert.Equal(t, ChannelSmartScheduleAffinityEligible, ChannelSmartScheduleAffinityEligibility("vip", "model-a", 9452, ""))
+	cache[2].stabilityState = ChannelSmartScheduleStabilityProbing
+	cache[2].stabilityReleaseMaxPromptTokens = 100
+	assert.Equal(t, ChannelSmartScheduleAffinityTemporarilyUnavailable, ChannelSmartScheduleAffinityEligibility("vip", "model-a", 9453, ""))
+	selected, err := GetRandomSatisfiedChannel("vip", "model-a", 0, nil, ChannelSelectionOptions{EstimatedPromptTokens: 101})
+	require.NoError(t, err)
+	require.NotNil(t, selected)
+	assert.Equal(t, 9452, selected.Id)
+	cache[2].stabilityState = ""
+	cache[1].stabilityState = ChannelSmartScheduleStabilityDegraded
+	selected, err = GetRandomSatisfiedChannel("vip", "model-a", 0, nil)
+	require.NoError(t, err)
+	require.NotNil(t, selected)
+	assert.Equal(t, 9453, selected.Id)
+}
+
 func TestChannelSmartScheduleTrafficPolicyDisabledRestoresOfficialCandidates(t *testing.T) {
 	db := setupChannelSmartScheduleRouteTestDB(t)
 	useDatabaseChannelSelection(t)

@@ -182,6 +182,28 @@ test('搜索路由后按需展开生效原因，编辑仅改变降级设置时�
   expect(screen.getByRole('button', { name: '编辑 固定渠道甲' })).toHaveFocus()
 })
 
+test('手动顺序暂挂既有固定时展示原因，单模型仍可解除但不能覆盖顺序', async () => {
+  const data = management()
+  data.channel_rules[0].routes[0].status = 'fixed_order'
+  data.route_primaries[0].fixed_order_suspended = true
+  mount(data)
+  const user = userEvent.setup()
+  await user.click(
+    await screen.findByRole('button', { name: '0/1 已生效 · 详情' })
+  )
+  expect(screen.getByText('手动顺序生效中，固定已暂挂')).toBeVisible()
+  await user.click(screen.getByRole('tab', { name: /单模型固定/ }))
+  expect(screen.getByText('手动顺序生效中，固定已暂挂')).toBeVisible()
+  expect(
+    screen.getByRole('button', { name: '编辑 单模型渠道 / default / model-a' })
+  ).toBeDisabled()
+  expect(
+    screen.getByRole('button', {
+      name: '解除 单模型渠道 / default / model-a 的固定',
+    })
+  ).toBeEnabled()
+})
+
 test('单模型支持自定义时长校验、保护确认与失败保留编辑内容', async () => {
   let attempts = 0
   const { requests } = mount(management(), (_config, body) => {

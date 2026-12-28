@@ -54,6 +54,7 @@ import {
   MIN_SMART_SCHEDULE_WINDOW_MINUTES,
   type ChannelMonitorSettingsFormValues,
 } from '../lib/schema'
+import type { ChannelMonitorSmartScheduleRoute } from '../types'
 import {
   ChannelMonitorSettingLabel,
   type ChannelMonitorSettingHelpKey,
@@ -62,6 +63,7 @@ import { ChannelMonitorSmartScheduleGroupPolicies } from './channel-monitor-smar
 
 type ChannelMonitorSmartScheduleFieldsProps = {
   form: UseFormReturn<ChannelMonitorSettingsFormValues>
+  routes?: readonly ChannelMonitorSmartScheduleRoute[]
   modelOptionsByGroup: ReadonlyMap<string, string[]>
   groupOptions: string[]
 }
@@ -397,6 +399,7 @@ export function ChannelMonitorSmartScheduleFields(
         render={() => (
           <FormItem className='min-w-0'>
             <ChannelMonitorSmartScheduleGroupPolicies
+              routes={props.routes}
               form={props.form}
               groupOptions={props.groupOptions}
               modelOptionsByGroup={props.modelOptionsByGroup}

@@ -22,7 +22,14 @@ import { describe, expect, test } from 'vitest'
 
 import type { ChannelMonitorSettingsFormValues } from '../../lib/schema'
 import { createChannelMonitorSettingsUpdatePayload } from '../../lib/settings-update'
-import type { ChannelMonitorSettings } from '../../types'
+import {
+  channelMonitorSmartScheduleGroupPoliciesToForm,
+  createChannelMonitorSmartScheduleGroupPolicy,
+} from '../../lib/smart-schedule-group-policy'
+import type {
+  ChannelMonitorSettings,
+  ChannelMonitorSmartScheduleFixedOrder,
+} from '../../types'
 
 type OptionalKeys<T> = {
   [K in keyof T]-?: {} extends Pick<T, K> ? K : never
@@ -191,6 +198,48 @@ const formValues = {
 } as ChannelMonitorSettingsFormValues
 
 describe('channel monitor settings submit payload', () => {
+  test('retains ordered fallbacks, automatic failback and per-model exceptions when editing an existing group', () => {
+    const groupOrder = {
+      mode: 'manual',
+      channel_ids: [27, 4, 18],
+      auto_failback: false,
+      allow_fallback: false,
+    } satisfies ChannelMonitorSmartScheduleFixedOrder
+    const overrides = {
+      'gpt-5.1': { mode: 'auto', channel_ids: [18] },
+      'model.b': { mode: 'manual', channel_ids: [4, 27] },
+    } satisfies Record<string, ChannelMonitorSmartScheduleFixedOrder>
+    const payload = createChannelMonitorSettingsUpdatePayload(
+      'schedule',
+      formValues,
+      'revision-a'
+    )
+    const base = payload.smart_schedule_group_policies?.[0]
+    assert.ok(base)
+    expect(base.fixed_order).toBeUndefined()
+    const [draft] = channelMonitorSmartScheduleGroupPoliciesToForm([
+      {
+        ...base,
+        models: [],
+        immediate_ejection_enabled: true,
+        fixed_order: groupOrder,
+        model_fixed_orders: overrides,
+      },
+    ])
+    const saved = createChannelMonitorSmartScheduleGroupPolicy('vip', draft)
+    const update = createChannelMonitorSettingsUpdatePayload(
+      'schedule',
+      {
+        ...formValues,
+        smartScheduleGroupPolicies: [saved],
+      },
+      'revision-a'
+    )
+    expect(update.smart_schedule_group_policies?.[0]).toMatchObject({
+      fixed_order: groupOrder,
+      model_fixed_orders: overrides,
+    })
+  })
   test('general settings submit all probe inputs with their corresponding outputs', () => {
     const payload = createChannelMonitorSettingsUpdatePayload(
       'general',

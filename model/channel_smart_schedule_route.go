@@ -948,6 +948,14 @@ func SaveChannelSmartScheduleRoutePrimary(
 
 	now := common.GetTimestamp()
 	err = DB.Transaction(func(tx *gorm.DB) error {
+		trafficPolicy, err := channelSmartScheduleTrafficPolicyTx(lockForUpdate(tx))
+		if err != nil {
+			return err
+		}
+		pool := channelSmartScheduleRoutePool{group: group, model: modelName}
+		if durationMinutes != 0 && trafficPolicy.fixedOrder(pool) != nil {
+			return errors.New("该调度池已使用手动顺序，请在分组策略中调整渠道顺位")
+		}
 		channels, err := lockChannelSmartScheduleRoutePoolChannelsTx(tx, group, modelName, channelId)
 		if err != nil {
 			return err
@@ -998,6 +1006,11 @@ func SaveChannelSmartScheduleRoutePrimary(
 		}
 
 		if durationMinutes == 0 {
+			if trafficPolicy.fixedOrder(pool) != nil {
+				result.RoutingChanged, err = restoreChannelSmartScheduleRoutePrimaryTx(tx, targetState, targetAbility)
+				result.State = *targetState
+				return err
+			}
 			if targetState.ManualPrimaryUntil <= 0 && !targetState.ManualPrimarySaved {
 				changedKeys, reapplyErr := reapplyChannelSmartScheduleRoutePrimariesTxWithChanges(
 					tx, []channelSmartScheduleRoutePool{{group: group, model: modelName}},
@@ -1364,6 +1377,30 @@ func restoreChannelSmartScheduleRoutePrimaryTx(
 	if state.Revision == math.MaxInt64 {
 		return false, errors.New("智能调度路由修订号已达上限")
 	}
+	routingChanged, err = suspendChannelSmartSchedulePrimaryRoutingTx(tx, state, ability)
+	if err != nil {
+		return false, err
+	}
+	state.ManualPrimaryUntil = 0
+	state.ManualPrimaryAllowStabilityDegrade = false
+	state.ManualPrimaryChannelRule = false
+	state.ManualPrimarySaved = false
+	state.ManualPrimarySavedPriority = 0
+	state.ManualPrimarySavedWeight = 0
+	state.Revision++
+	if err := saveChannelSmartScheduleRouteStateTx(tx, state); err != nil {
+		return false, err
+	}
+	return routingChanged, nil
+}
+
+// Withdraw only the pin's priority and weight. The caller persists the state
+// after deciding whether the underlying pin is suspended or released.
+func suspendChannelSmartSchedulePrimaryRoutingTx(
+	tx *gorm.DB,
+	state *ChannelSmartScheduleRouteState,
+	ability *Ability,
+) (routingChanged bool, err error) {
 	if state.ManualPrimarySaved && state.StabilityState == "" && ability != nil && state.Participates() {
 		if ability.Priority == nil || abilityPriority(*ability) != state.ManualPrimarySavedPriority ||
 			ability.Weight != state.ManualPrimarySavedWeight {
@@ -1398,16 +1435,6 @@ func restoreChannelSmartScheduleRoutePrimaryTx(
 		state.StabilitySavedPriority = state.ManualPrimarySavedPriority
 		state.StabilitySavedWeight = state.ManualPrimarySavedWeight
 	}
-	state.ManualPrimaryUntil = 0
-	state.ManualPrimaryAllowStabilityDegrade = false
-	state.ManualPrimaryChannelRule = false
-	state.ManualPrimarySaved = false
-	state.ManualPrimarySavedPriority = 0
-	state.ManualPrimarySavedWeight = 0
-	state.Revision++
-	if err := saveChannelSmartScheduleRouteStateTx(tx, state); err != nil {
-		return false, err
-	}
 	return routingChanged, nil
 }
 
@@ -1441,6 +1468,9 @@ func clearChannelSmartScheduleRoutePoolTemporaryTrafficTx(
 		state := &states[index]
 		if state.GroupName != group || state.ModelName != modelName ||
 			(state.TemporaryTrafficKind == "" && state.StabilityReleaseMaxPromptTokens == 0) {
+			continue
+		}
+		if state.StabilityState == ChannelSmartScheduleStabilityProbing && ChannelSmartScheduleFixedOrderForPool(group, modelName) != nil {
 			continue
 		}
 		if state.Revision == math.MaxInt64 {
@@ -1502,22 +1532,40 @@ func ClearChannelSmartScheduleTemporaryTraffic() (routingChanged bool, err error
 }
 
 func clearChannelSmartScheduleTemporaryTrafficTx(tx *gorm.DB) (routingChanged bool, err error) {
-	var affectedStates []ChannelSmartScheduleRouteState
-	if err := tx.
-		Where(
-			"temporary_traffic_kind <> ? OR stability_state = ? OR stability_release_max_prompt_tokens <> ?",
-			"", ChannelSmartScheduleStabilityProbing, 0,
-		).
-		Order("channel_id ASC, group_name ASC, model_name ASC").
-		Find(&affectedStates).Error; err != nil {
+	previous := currentChannelSmartScheduleTrafficPolicy()
+	trafficPolicy, err := channelSmartScheduleTrafficPolicyTx(tx)
+	if err != nil {
 		return false, err
 	}
-	if len(affectedStates) == 0 {
-		return false, nil
+	query := tx.Where(
+		"temporary_traffic_kind <> ? OR stability_state = ? OR stability_release_max_prompt_tokens <> ?",
+		"", ChannelSmartScheduleStabilityProbing, 0,
+	)
+	// Reconcile existing pins in the same transaction as mode changes, even
+	// for quiet pools with no temporary traffic. Channel rules may exist only
+	// on the rule table while an ordered pool is ignoring them.
+	now := common.GetTimestamp()
+	if len(trafficPolicy.orders) > 0 || len(previous.orders) > 0 {
+		query = query.Or("manual_primary_until > ?", now)
+	}
+	if len(previous.orders) > 0 && tx.Migrator().HasTable(&ChannelSmartScheduleChannelPrimaryRule{}) {
+		query = query.Or("channel_id IN (?)", tx.Model(&ChannelSmartScheduleChannelPrimaryRule{}).
+			Select("channel_id").Where("manual_primary_until > ?", now))
+	}
+	var affectedStates []ChannelSmartScheduleRouteState
+	if err := query.Order("channel_id ASC, group_name ASC, model_name ASC").Find(&affectedStates).Error; err != nil {
+		return false, err
 	}
 	pools := make([]channelSmartScheduleRoutePool, 0, len(affectedStates))
 	for _, state := range affectedStates {
-		pools = append(pools, channelSmartScheduleRoutePool{group: state.GroupName, model: state.ModelName})
+		pool := channelSmartScheduleRoutePool{group: state.GroupName, model: state.ModelName}
+		if state.TemporaryTrafficKind != "" || state.StabilityState == ChannelSmartScheduleStabilityProbing ||
+			state.StabilityReleaseMaxPromptTokens != 0 || previous.fixedOrder(pool) != nil || trafficPolicy.fixedOrder(pool) != nil {
+			pools = append(pools, pool)
+		}
+	}
+	if len(pools) == 0 {
+		return false, nil
 	}
 	pools = channelSmartScheduleRoutePoolsFromAbilities(nil, pools...)
 	if tx.Migrator().HasTable(&Channel{}) {
@@ -1556,6 +1604,13 @@ func clearChannelSmartScheduleTemporaryTrafficTx(tx *gorm.DB) (routingChanged bo
 		state := &states[index]
 		if state.TemporaryTrafficKind == "" && state.StabilityState != ChannelSmartScheduleStabilityProbing &&
 			state.StabilityReleaseMaxPromptTokens == 0 {
+			continue
+		}
+		// Editing the queue must not restart a recovery trial or strand a
+		// previously released channel in degradation with no expiry.
+		pool := channelSmartScheduleRoutePool{group: state.GroupName, model: state.ModelName}
+		if state.StabilityState == ChannelSmartScheduleStabilityProbing &&
+			(previous.fixedOrder(pool) != nil || trafficPolicy.fixedOrder(pool) != nil) {
 			continue
 		}
 		if state.Revision == math.MaxInt64 {
@@ -1601,7 +1656,9 @@ func clearChannelSmartScheduleTemporaryTrafficTx(tx *gorm.DB) (routingChanged bo
 			return false, err
 		}
 	}
-	if err := reapplyChannelSmartScheduleRoutePrimariesTx(tx, pools); err != nil {
+	if _, err := reapplyChannelSmartScheduleRoutePrimariesTxWithOptions(tx, pools, channelSmartSchedulePrimaryRuleApplyOptions{
+		trafficPolicy: trafficPolicy,
+	}); err != nil {
 		return false, err
 	}
 	if len(states) > 0 {
@@ -1804,14 +1861,15 @@ func protectChannelSmartScheduleRouteOnRuntimeFailure(
 		}
 		activeTemporaryTraffic := state.TemporaryTrafficKind != "" ||
 			state.StabilityState == ChannelSmartScheduleStabilityProbing
-		activeFixedPrimary := state.ManualPrimaryUntil > now &&
+		legacyPin := state.ManualPrimaryUntil > now && ChannelSmartScheduleFixedOrderForPool(group, modelName) == nil
+		activeFixedPrimary := legacyPin &&
 			state.ManualPrimaryAllowStabilityDegrade && state.StabilityState == ""
 		normalRouteEligible := allowNormalRoute &&
 			(state.StabilityState == "" || state.StabilityState == ChannelSmartScheduleStabilityDegraded)
 		recoveryProbeEligible := recoveryProbeOnly &&
 			(state.StabilityState == ChannelSmartScheduleStabilityDegraded ||
 				state.StabilityState == ChannelSmartScheduleStabilityProbing)
-		manualPrimaryBlocksDegrade := state.ManualPrimaryUntil > now &&
+		manualPrimaryBlocksDegrade := legacyPin &&
 			!state.ManualPrimaryAllowStabilityDegrade && state.StabilityState == ""
 		if manualPrimaryBlocksDegrade ||
 			(!activeTemporaryTraffic && !activeFixedPrimary && !normalRouteEligible && !recoveryProbeEligible) {
@@ -1872,7 +1930,7 @@ func protectChannelSmartScheduleRouteOnRuntimeFailure(
 		state.StabilitySavedWeight = savedWeight
 		state.RuntimeProtectionUntil = max(state.RuntimeProtectionUntil, protectionUntil)
 
-		if state.ManualPrimaryUntil > now {
+		if legacyPin {
 			changed, clearErr := clearChannelSmartScheduleRoutePoolTemporaryTrafficTx(
 				tx, states, abilities, group, modelName, now,
 			)
@@ -2474,7 +2532,7 @@ func ClearChannelSmartScheduleRouteStability(channelId int, group string, modelN
 			return clearErr
 		}
 		now := common.GetTimestamp()
-		if state.ManualPrimaryUntil <= now || !ability.Enabled ||
+		if state.ManualPrimaryUntil <= now || !ability.Enabled || ChannelSmartScheduleFixedOrderForPool(group, modelName) != nil ||
 			channelStatusById[channelId] != common.ChannelStatusEnabled {
 			return nil
 		}

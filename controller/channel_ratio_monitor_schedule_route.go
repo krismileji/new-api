@@ -357,6 +357,12 @@ func runChannelSmartScheduleByRouteOnce(
 	for _, route := range selectedRoutes {
 		policy := policyByGroup[route.Group]
 		poolKey := channelSmartScheduleRoutePoolKey{group: route.Group, model: route.Model}
+		// Keep scoring the automatic baseline for fallback and for switching
+		// back. Suspend legacy pins in this planning copy only.
+		if policy.fixedOrder(route.Model) != nil {
+			route.State.ManualPrimaryUntil = 0
+			route.State.ManualPrimaryAllowStabilityDegrade = false
+		}
 		manualPrimary := route.State.ManualPrimaryUntil > now
 		key := channelSmartScheduleRouteKey{channelId: route.ChannelId, group: route.Group, model: route.Model}
 		monitor, monitorAvailable := monitorByChannel[route.ChannelId]
@@ -608,6 +614,9 @@ func runChannelSmartScheduleByRouteOnce(
 	fixedPriorityByPool := make(map[channelSmartScheduleRoutePoolKey]int64)
 	fixedPriorityBlockedByPool := make(map[channelSmartScheduleRoutePoolKey]bool)
 	for poolKey, routes := range poolRoutes {
+		if policyByGroup[poolKey.group].fixedOrder(poolKey.model) != nil {
+			continue
+		}
 		fixedChannelId := 0
 		fixedTargetPriority := int64(1)
 		for _, route := range routes {
@@ -680,7 +689,7 @@ func runChannelSmartScheduleByRouteOnce(
 			candidates, policy.Strategy, policy.StabilityEnabled,
 			policy.ApplyMode, policy.MinSamples, forceReset, policy.Scoring,
 		)
-		if policy.AdaptiveSamplingEnabled {
+		if policy.AdaptiveSamplingEnabled && policy.fixedOrder(poolKey.model) == nil {
 			channelSmartScheduleApplySwitchConfirmation(&plan, candidates, policy, forceReset)
 		}
 		result.Planned += len(plan.Items)
@@ -706,7 +715,9 @@ func runChannelSmartScheduleByRouteOnce(
 				score = &value
 			}
 			message := ""
-			if route := routeByKey[key]; route.State.ManualPrimaryUntil > now {
+			if policy.fixedOrder(poolKey.model) != nil {
+				message = "按手动顺序选路，自动评分仅用于展示和名单外兜底"
+			} else if route := routeByKey[key]; route.State.ManualPrimaryUntil > now {
 				message = "管理员已永久固定为主渠道"
 				if route.State.ManualPrimaryUntil < common.ChannelMonitorSmartSchedulePermanentUntil {
 					message = fmt.Sprintf("管理员已固定为主渠道，固定至 %s",

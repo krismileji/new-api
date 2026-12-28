@@ -9,15 +9,38 @@ import (
 
 const channelRoutingDecisionKey = "channel_routing_decision"
 const channelRoutingAttemptsKey = "channel_routing_attempts"
+const channelAffinityProtectedSelectionsKey = "channel_affinity_protected_selections"
 
 func observeChannelRouting(c *gin.Context, retry bool) func(model.ChannelRoutingDecision) {
 	return func(decision model.ChannelRoutingDecision) {
 		decision.Retry = retry
 		if retry {
 			decision.Source = "retry"
+		} else if decision.SkipAffinityBinding {
+			// Admission can replace the initial choice before the first
+			// attempt is recorded. Keep protected choices across reselection.
+			protected, _ := common.GetContextKeyType[map[int]bool](c, channelAffinityProtectedSelectionsKey)
+			if protected == nil {
+				protected = make(map[int]bool)
+				c.Set(channelAffinityProtectedSelectionsKey, protected)
+			}
+			protected[decision.ChannelID] = true
 		}
 		c.Set(channelRoutingDecisionKey, decision)
 	}
+}
+
+// HTTP can bind the initial channel even after a successful retry. WebSocket
+// calls pass their locked channel. Check the matching selection's snapshot.
+func skipChannelAffinityBinding(c *gin.Context, channelID int, switchOnSuccess bool) bool {
+	if !switchOnSuccess {
+		protected, _ := common.GetContextKeyType[map[int]bool](c, channelAffinityProtectedSelectionsKey)
+		if protected[channelID] {
+			return true
+		}
+	}
+	selected, _ := common.GetContextKeyType[model.ChannelRoutingDecision](c, channelRoutingDecisionKey)
+	return selected.ChannelID == channelID && selected.SkipAffinityBinding
 }
 
 func MarkChannelRoutingConcurrencyFallback(c *gin.Context) {

@@ -70,6 +70,7 @@ type ChannelSmartScheduleManualPrimaryInfo struct {
 	Model                 string `json:"model"`
 	ManualPrimaryUntil    int64  `json:"manual_primary_until"`
 	AllowStabilityDegrade bool   `json:"allow_stability_degrade"`
+	FixedOrderSuspended   bool   `json:"fixed_order_suspended,omitempty"`
 }
 
 type ChannelSmartSchedulePrimaryManagement struct {
@@ -80,10 +81,32 @@ type ChannelSmartSchedulePrimaryManagement struct {
 var ErrChannelSmartScheduleChannelPrimaryRuleStabilityProtected = errors.New("渠道固定规则涉及处于稳定性保护中的模型路由，需要管理员确认")
 
 type channelSmartSchedulePrimaryRuleApplyOptions struct {
+	trafficPolicy                *channelSmartScheduleTrafficPolicy
 	confirmStabilityOverride     bool
 	requireStabilityConfirmation bool
 	fallbackPriority             int64
 	fallbackWeight               uint
+}
+
+// Pin writes can explicitly clear stability protection. Read the committed
+// order under the settings lock even on a node with stale cached options.
+func channelSmartScheduleTrafficPolicyTx(tx *gorm.DB) (*channelSmartScheduleTrafficPolicy, error) {
+	if !hasChannelSmartScheduleOptionTable(tx) {
+		return currentChannelSmartScheduleTrafficPolicy(), nil
+	}
+	var settings []Option
+	keys := []string{channelMonitorSmartScheduleEnabledOption, channelMonitorSmartScheduleGroupPoliciesOption}
+	if err := tx.Where(commonKeyCol+" IN ?", keys).Order(commonKeyCol).Find(&settings).Error; err != nil {
+		return nil, err
+	}
+	if len(settings) == 0 {
+		return currentChannelSmartScheduleTrafficPolicy(), nil
+	}
+	values := make(map[string]string, len(settings))
+	for _, option := range settings {
+		values[option.Key] = option.Value
+	}
+	return parseChannelSmartScheduleTrafficPolicy(values[channelMonitorSmartScheduleEnabledOption], values[channelMonitorSmartScheduleGroupPoliciesOption]), nil
 }
 
 func normalizeChannelSmartSchedulePrimaryRuleApplyOptions(
@@ -149,6 +172,10 @@ func SaveChannelSmartScheduleChannelPrimaryRule(
 	defer channelStatusLock.Unlock()
 
 	err = DB.Transaction(func(tx *gorm.DB) error {
+		trafficPolicy, err := channelSmartScheduleTrafficPolicyTx(lockForUpdate(tx))
+		if err != nil {
+			return err
+		}
 		var channel Channel
 		if err := lockForUpdate(tx).Select("id", commonGroupCol).Where("id = ?", channelId).First(&channel).Error; err != nil {
 			return err
@@ -228,7 +255,8 @@ func SaveChannelSmartScheduleChannelPrimaryRule(
 		}
 
 		applyOptions := normalizeChannelSmartSchedulePrimaryRuleApplyOptions(channelSmartSchedulePrimaryRuleApplyOptions{
-			confirmStabilityOverride:     options.ConfirmStabilityOverride,
+			trafficPolicy:                trafficPolicy,
+			confirmStabilityOverride:     durationMinutes != 0 && options.ConfirmStabilityOverride,
 			requireStabilityConfirmation: durationMinutes != 0,
 			fallbackPriority:             options.StabilityFallbackPriority,
 			fallbackWeight:               options.StabilityFallbackWeight,
@@ -303,7 +331,7 @@ func reconcileChannelSmartSchedulePrimaryRulePoolTx(
 	}
 
 	var winningRule *ChannelSmartScheduleChannelPrimaryRule
-	if explicitPrimary == nil {
+	if explicitPrimary == nil && options.trafficPolicy.fixedOrder(pool) == nil {
 		for index := range rules {
 			rule := &rules[index]
 			if rule.Group != "" && rule.Group != pool.group {
@@ -432,6 +460,7 @@ func GetChannelSmartSchedulePrimaryManagement() (ChannelSmartSchedulePrimaryMana
 		return result, nil
 	}
 	now := common.GetTimestamp()
+	trafficPolicy := currentChannelSmartScheduleTrafficPolicy()
 	var channels []Channel
 	if err := DB.Select("id", "name", "status").Find(&channels).Error; err != nil {
 		return result, err
@@ -463,6 +492,7 @@ func GetChannelSmartSchedulePrimaryManagement() (ChannelSmartSchedulePrimaryMana
 				Group: state.GroupName, Model: state.ModelName,
 				ManualPrimaryUntil:    state.ManualPrimaryUntil,
 				AllowStabilityDegrade: state.ManualPrimaryAllowStabilityDegrade,
+				FixedOrderSuspended:   trafficPolicy.fixedOrder(channelSmartScheduleRoutePool{group: state.GroupName, model: state.ModelName}) != nil,
 			})
 		}
 	}
@@ -526,6 +556,11 @@ func GetChannelSmartSchedulePrimaryManagement() (ChannelSmartSchedulePrimaryMana
 				continue
 			}
 			pool := channelSmartScheduleRoutePool{group: ability.Group, model: ability.Model}
+			if trafficPolicy.fixedOrder(pool) != nil {
+				routeInfo.Status = "fixed_order"
+				info.Routes = append(info.Routes, routeInfo)
+				continue
+			}
 			if explicitPrimary, exists := explicitByPool[pool]; exists {
 				routeInfo.Status = "single_model_override"
 				routeInfo.CurrentPrimaryChannelId = explicitPrimary.ChannelId

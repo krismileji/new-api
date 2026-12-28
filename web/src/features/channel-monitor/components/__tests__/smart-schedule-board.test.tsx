@@ -23,12 +23,17 @@ import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import type { ReactElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, test } from 'vitest'
+import { describe, expect, test, vi } from 'vitest'
 
 import { CHANNEL_STATUS } from '@/features/channels/constants'
 import { api } from '@/lib/api'
 import { formatTimestampToDate } from '@/lib/format'
 
+import {
+  CHANNEL_MONITOR_SMART_SCHEDULE_POLICY_TEMPLATE,
+  channelMonitorSmartScheduleGroupPoliciesToApi,
+  createChannelMonitorSmartScheduleGroupPolicy,
+} from '../../lib/smart-schedule-group-policy'
 import { sortChannelMonitorItems } from '../../lib/sort'
 import type {
   ChannelMonitorItem,
@@ -683,6 +688,7 @@ function createBoardElement(options: {
     <QueryClientProvider client={queryClient}>
       <ChannelMonitorSmartScheduleBoard
         active
+        controlRevision='revision-1'
         result={options.result ?? createResult()}
         channels={
           options.channels ?? [
@@ -789,13 +795,155 @@ function createBoardElement(options: {
   )
 }
 
+test('从已有固定主渠道追加备用，保持顺序并带原设置版本保存当前模型', async () => {
+  const user = userEvent.setup()
+  const result = createResult()
+  result.routes[0].state.manual_primary_until = 2 ** 52
+  const put = vi.spyOn(api, 'put').mockResolvedValue({
+    data: { success: true, data: {} },
+  })
+  try {
+    render(createBoardElement({ result }))
+    const buttons = screen.getAllByRole('button', {
+      name: '设置 备用渠道 的固定顺序',
+    })
+    expect(buttons).toHaveLength(2)
+    for (const button of buttons) {
+      expect(button).toHaveAttribute('title', '设置固定顺序')
+    }
+    await user.click(buttons[0])
+    const dialog = within(screen.getByRole('dialog', { name: '固定渠道顺序' }))
+    expect(dialog.getByRole('switch', { name: '恢复后自动回切' })).toBeChecked()
+    expect(dialog.getByText(/有效亲和绑定的会话/)).toBeVisible()
+    expect(dialog.queryByRole('spinbutton')).not.toBeInTheDocument()
+    const order = dialog.getByRole('list', { name: '固定渠道顺序' })
+    expect(order.textContent).toMatch(/首选高速渠道.*备 1备用渠道/)
+    await user.click(dialog.getByRole('button', { name: '保存当前模型' }))
+    await waitFor(() =>
+      expect(put).toHaveBeenCalledWith(
+        '/api/channel_monitor/settings',
+        {
+          smart_schedule_control_revision: 'revision-1',
+          smart_schedule_group_policies: [
+            expect.objectContaining({
+              group: 'vip',
+              model_fixed_orders: {
+                'model-fast': { mode: 'manual', channel_ids: [1, 3] },
+              },
+            }),
+            expect.objectContaining({
+              group: 'default',
+              stability_enabled: false,
+            }),
+          ],
+        },
+        expect.any(Object)
+      )
+    )
+  } finally {
+    put.mockRestore()
+  }
+})
+
+test('缺少分组保护时先说明影响，确认后才能保存单渠道顺序', async () => {
+  const user = userEvent.setup()
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true, data: {} } })
+  try {
+    render(createBoardElement({ groupOrder: ['default', 'vip'] }))
+    await user.click(
+      within(screen.getByRole('table')).getByRole('button', {
+        name: '设置 默认分组渠道 的固定顺序',
+      })
+    )
+    const save = screen.getByRole('button', { name: '保存当前模型' })
+    expect(save).toBeDisabled()
+    await user.click(
+      screen.getByRole('checkbox', { name: /为整个分组开启稳定性保护/ })
+    )
+    await user.click(save)
+    await waitFor(() =>
+      expect(put).toHaveBeenCalledWith(
+        '/api/channel_monitor/settings',
+        expect.objectContaining({
+          smart_schedule_group_policies: [
+            expect.objectContaining({ group: 'vip' }),
+            expect.objectContaining({
+              group: 'default',
+              stability_enabled: true,
+              immediate_ejection_enabled: true,
+              model_fixed_orders: {
+                'model-standard': { mode: 'manual', channel_ids: [5] },
+              },
+            }),
+          ],
+        }),
+        expect.any(Object)
+      )
+    )
+  } finally {
+    put.mockRestore()
+  }
+})
+
+test('使用固定项管理查找并调整分组默认顺序，保持模型例外', async () => {
+  const user = userEvent.setup()
+  const [policy] = channelMonitorSmartScheduleGroupPoliciesToApi([
+    createChannelMonitorSmartScheduleGroupPolicy(
+      'vip',
+      CHANNEL_MONITOR_SMART_SCHEDULE_POLICY_TEMPLATE
+    ),
+  ])
+  policy.fixed_order = { mode: 'manual', channel_ids: [1, 3] }
+  policy.model_fixed_orders = { 'model-fast': { mode: 'auto' } }
+  policy.stability_enabled = true
+  policy.immediate_ejection_enabled = true
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true, data: {} } })
+  const get = vi.spyOn(api, 'get').mockResolvedValue({
+    data: { success: true, data: { channel_rules: [], route_primaries: [] } },
+  })
+  try {
+    render(createBoardElement({ groupPolicies: [policy] }))
+    await user.click(screen.getByRole('button', { name: '固定项管理' }))
+    const search = screen.getByRole('searchbox', { name: '搜索固定项' })
+    await user.type(search, '备用')
+    expect(screen.getByText('高速渠道 → 备用渠道')).toBeVisible()
+    await user.click(
+      screen.getByRole('button', { name: '编辑 vip / 分组默认 的固定顺序' })
+    )
+    await user.click(screen.getByRole('button', { name: /上移 备用渠道/ }))
+    await user.click(screen.getByRole('button', { name: '保存分组默认' }))
+    await waitFor(() =>
+      expect(put).toHaveBeenCalledWith(
+        '/api/channel_monitor/settings',
+        {
+          smart_schedule_control_revision: 'revision-1',
+          smart_schedule_group_policies: [
+            { ...policy, fixed_order: { mode: 'manual', channel_ids: [3, 1] } },
+          ],
+        },
+        expect.any(Object)
+      )
+    )
+  } finally {
+    put.mockRestore()
+    get.mockRestore()
+  }
+})
+
 test('channel fixed scope selects the current group or all groups', async () => {
   const user = userEvent.setup()
   const result = createResult()
   render(createBoardElement({ result }))
 
   await user.click(
-    screen.getAllByRole('button', { name: '固定 高速渠道 为主渠道' })[0]
+    screen.getAllByRole('button', { name: '设置 高速渠道 的固定顺序' })[0]
+  )
+  await user.click(
+    screen.getByRole('button', { name: '限时或跨分组固定单个渠道' })
   )
   const groupScope = screen.getByRole('radio', {
     name: '固定当前分组的所有模型',
@@ -862,7 +1010,10 @@ test('channel fixed scope confirms before clearing stability protection', async 
   try {
     render(createBoardElement({ result }))
     await user.click(
-      screen.getAllByRole('button', { name: '固定 高速渠道 为主渠道' })[0]
+      screen.getAllByRole('button', { name: '设置 高速渠道 的固定顺序' })[0]
+    )
+    await user.click(
+      screen.getByRole('button', { name: '限时或跨分组固定单个渠道' })
     )
     await user.click(
       screen.getByRole('radio', { name: '固定当前分组的所有模型' })

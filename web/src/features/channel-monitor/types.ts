@@ -726,7 +726,16 @@ export type ChannelMonitorSmartScheduleScoring = {
   ratio: ChannelMonitorSmartScheduleMetricPercentages
 }
 
+export type ChannelMonitorSmartScheduleFixedOrder = {
+  mode: 'auto' | 'manual'
+  channel_ids?: number[]
+  allow_fallback?: boolean
+  auto_failback?: boolean
+}
+
 export type ChannelMonitorSmartScheduleGroupPolicy = {
+  fixed_order?: ChannelMonitorSmartScheduleFixedOrder
+  model_fixed_orders?: Record<string, ChannelMonitorSmartScheduleFixedOrder>
   first_token_context?: {
     enabled: boolean
     base_tokens: number
@@ -1091,6 +1100,13 @@ export type ChannelMonitorSmartScheduleSharedSamples = {
 }
 
 export type ChannelMonitorSmartScheduleRoute = {
+  fixed_order?: {
+    rank: number
+    eligible: boolean
+    active: boolean
+    next: boolean
+    reason: string
+  }
   channel_id: number
   channel_name: string
   channel_status: number
@@ -1278,6 +1294,7 @@ export type ChannelMonitorSmartSchedulePrimaryRuleRoute = {
     | 'single_model_override'
     | 'channel_rule_conflict'
     | 'stability_protected'
+    | 'fixed_order'
   current_primary_channel_id: number
   current_primary_channel_name: string
 }
@@ -1293,6 +1310,7 @@ export type ChannelMonitorSmartScheduleChannelPrimaryRule = {
 }
 
 export type ChannelMonitorSmartScheduleManualPrimary = {
+  fixed_order_suspended?: boolean
   channel_id: number
   channel_name: string
   group: string

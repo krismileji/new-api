@@ -16,13 +16,30 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { formatTimestampToDate } from '@/lib/format'
+import { formatNumber, formatTimestampToDate } from '@/lib/format'
 
 import type {
+  ChannelMonitorSmartScheduleRoute,
   ChannelMonitorSmartScheduleRouteSnapshotStatus,
   ChannelMonitorSmartScheduleScoreDetails,
 } from '../types'
 import type { ChannelMonitorSmartScheduleRoutePlacement } from './smart-schedule-summary'
+
+export function formatFixedOrderRank(
+  order: ChannelMonitorSmartScheduleRoute['fixed_order']
+): string {
+  if (!order) return '未知'
+  return order.rank > 0
+    ? `第 ${formatNumber(order.rank, 'zh-CN')} 顺位`
+    : '名单外'
+}
+
+export function formatFixedOrderDecision(
+  order: ChannelMonitorSmartScheduleRoute['fixed_order']
+): string {
+  if (!order) return '路由状态未知'
+  return order.reason || '暂无调度说明'
+}
 
 export function isSmartScheduleRoutingAvailable(
   snapshot: ChannelMonitorSmartScheduleRouteSnapshotStatus | undefined

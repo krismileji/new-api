@@ -41,6 +41,8 @@ type channelSmartScheduleRouteResponse struct {
 	LogicalRevision           int64                                   `json:"logical_revision,omitempty"`
 	LogicalMemberIds          []int                                   `json:"logical_member_ids,omitempty"`
 	LogicalMemberWeights      []uint                                  `json:"logical_member_weights,omitempty"`
+
+	FixedOrder *model.ChannelSmartScheduleFixedOrderStatus `json:"fixed_order,omitempty"`
 }
 
 type channelSmartScheduleSampleItem struct {
@@ -91,6 +93,14 @@ func channelSmartScheduleRouteResponses(
 		if rateLimitCoolingDown != nil {
 			cooling := *rateLimitCoolingDown && rateLimitUntil > 0
 			rateLimitCoolingDown = &cooling
+			if runtimeView.FixedOrderCooldown && runtimeView.FixedOrder != nil {
+				order := *runtimeView.FixedOrder
+				order.Reason = "稳定性保护中"
+				if cooling {
+					order.Reason = "429 冷却中"
+				}
+				runtimeView.FixedOrder = &order
+			}
 		}
 		responses = append(responses, channelSmartScheduleRouteResponse{
 			ChannelId: route.ChannelId, ChannelName: route.ChannelName,
@@ -107,6 +117,7 @@ func channelSmartScheduleRouteResponses(
 			State: route.State, EffectivePriority: runtimeView.Priority,
 			EffectiveWeight: runtimeView.Weight, EffectiveState: effectiveState,
 			DegradedFallback:          runtimeView.DegradedFallback,
+			FixedOrder:                runtimeView.FixedOrder,
 			RoutingCandidateChannelId: runtimeView.CandidateChannelId,
 			LogicalChannelId:          runtimeView.LogicalChannelId,
 			LogicalRevision:           runtimeView.LogicalRevision,

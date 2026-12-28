@@ -178,6 +178,9 @@ func channelSmartScheduleRouteSnapshotUsable(now time.Time) bool {
 }
 
 func channelSmartScheduleRouteSnapshotNeedsRenewal(now time.Time) bool {
+	if common.RedisMonitorWriteClient() != nil && currentChannelSmartScheduleTrafficPolicy().handoffPending.Load() {
+		return true
+	}
 	channelSyncLock.RLock()
 	metadata := channelSmartScheduleLocalSnapshotMetadataCache
 	routesAvailable := channelSmartScheduleRouteCache != nil
@@ -280,10 +283,39 @@ func buildChannelSmartScheduleRouteSnapshot(ctx context.Context) (*channelSmartS
 	channelSyncLock.RLock()
 	dirtyGeneration := channelSmartScheduleRouteSnapshotDirtyGeneration
 	var previous channelSmartScheduleTrafficWindows
+	var redisRevision int64
 	if current := channelSmartScheduleLocalSnapshotMetadataCache; current != nil {
 		previous = current.TrafficWindows
+		if current.FromRedis && previous != nil {
+			redisRevision = current.Revision
+		}
 	}
 	channelSyncLock.RUnlock()
+	// A writer can acquire the lease before its next poll. Merge the last
+	// committed handoffs from the writer connection even if the local reader
+	// lags. Only an out-of-date writer needs to fetch the companion payload.
+	if client := common.RedisMonitorWriteClient(); client != nil && currentChannelSmartScheduleTrafficPolicy().keepsIncumbents() {
+		revision, err := readChannelSmartScheduleRouteCounter(ctx, client, channelSmartScheduleRouteSnapshotPointerKey)
+		if err != nil {
+			return nil, err
+		}
+		if revision > 0 && revision != redisRevision {
+			data, err := client.Get(ctx, channelSmartScheduleRouteSnapshotVersionKey(revision)+":monitor").Result()
+			if err != nil && !errors.Is(err, redis.Nil) {
+				return nil, err
+			}
+			if err == nil {
+				var companion struct {
+					Revision       int64
+					TrafficWindows channelSmartScheduleTrafficWindows
+				}
+				if common.UnmarshalJsonStr(data, &companion) != nil || companion.Revision != revision {
+					return nil, ErrChannelSmartScheduleRouteSnapshotInvalid
+				}
+				previous = companion.TrafficWindows
+			}
+		}
+	}
 	databaseSnapshot, logicalRuntime, err := loadChannelSmartScheduleRouteSnapshotSource(ctx)
 	if err != nil {
 		return nil, err
@@ -920,6 +952,7 @@ func applyChannelSmartScheduleRouteSnapshot(snapshot *channelSmartScheduleRouteS
 	}
 	if snapshot.Monitor != nil {
 		channelSmartScheduleLocalSnapshotMetadataCache.TrafficWindows = snapshot.Monitor.TrafficWindows
+		currentChannelSmartScheduleTrafficPolicy().installFixedOrders(snapshot.Monitor.TrafficWindows, snapshot.fromRedis)
 	}
 	publishChannelSmartScheduleRuntimeRouteIndex(index)
 	channelSyncLock.Unlock()
@@ -960,6 +993,7 @@ func markLocalChannelSmartScheduleRouteSnapshot(generatedAt int64, monitor ...*c
 		Revision: revision, GeneratedAt: generatedAt,
 		SourceWatermark: sourceWatermark,
 	}
+	currentChannelSmartScheduleTrafficPolicy().installFixedOrders(channelSmartScheduleLocalSnapshotMetadataCache.TrafficWindows, false)
 	channelSmartScheduleMonitorReadCache = nil
 	if len(monitor) > 0 && monitor[0] != nil {
 		monitor[0].Revision, monitor[0].SourceWatermark, monitor[0].GeneratedAt = revision, sourceWatermark, generatedAt

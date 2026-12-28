@@ -28,13 +28,20 @@ import {
   FieldLabel,
 } from '@/components/ui/field'
 import { Switch } from '@/components/ui/switch'
+import { cn } from '@/lib/utils'
+
 import { formatChannelMonitorSmartScheduleUntil } from '../lib/smart-schedule-display'
-import { channelMonitorSmartScheduleRouteParticipates } from '../lib/smart-schedule-summary'
+import {
+  channelMonitorSmartScheduleRouteParticipates,
+  channelMonitorSmartScheduleRouteRuntimeState,
+} from '../lib/smart-schedule-summary'
 import type { ChannelMonitorSmartScheduleRoute } from '../types'
 
 type ChannelMonitorSmartSchedulePrimaryControlsProps = {
   route: ChannelMonitorSmartScheduleRoute
   disabled: boolean
+  compact?: boolean
+  manual?: boolean
   onEdit: (route: ChannelMonitorSmartScheduleRoute) => void
   onClear: (route: ChannelMonitorSmartScheduleRoute) => void
 }
@@ -70,19 +77,48 @@ export function ChannelMonitorSmartSchedulePrimaryStabilityField(
 export function ChannelMonitorSmartSchedulePrimaryControls(
   props: ChannelMonitorSmartSchedulePrimaryControlsProps
 ) {
-  if (props.route.state.manual_primary_until <= 0) {
+  const route = props.route
+  const pinned = props.compact
+    ? channelMonitorSmartScheduleRouteRuntimeState(route).manual_primary_until >
+      0
+    : route.state.manual_primary_until > 0
+  if (props.manual || props.compact || !pinned) {
+    let label = `设置 ${route.channel_name} 的固定顺序`
+    let title = '设置固定顺序'
+    let highlighted = pinned
+    let action = props.onEdit
+    if (props.manual) {
+      highlighted = (route.fixed_order?.rank ?? 0) > 0
+      if (highlighted) {
+        label = `编辑 ${route.channel_name} 的固定顺序`
+        title = '编辑固定顺序'
+      } else if (route.fixed_order) {
+        label = `将 ${route.channel_name} 加入固定顺序`
+        title = '加入固定顺序'
+      }
+    } else if (pinned) {
+      action = props.onClear
+      label = route.state.manual_primary_channel_rule
+        ? `管理 ${route.channel_name} 的渠道固定规则`
+        : `取消固定 ${route.channel_name}`
+      title = route.state.manual_primary_channel_rule
+        ? '管理渠道固定规则'
+        : '取消固定'
+    }
     return (
       <Button
         type='button'
         variant='ghost'
         size='icon-xs'
-        onClick={() => props.onEdit(props.route)}
+        className={cn(highlighted && 'text-primary')}
+        onClick={() => action(route)}
         disabled={
           props.disabled ||
-          !channelMonitorSmartScheduleRouteParticipates(props.route)
+          (!highlighted && !channelMonitorSmartScheduleRouteParticipates(route))
         }
-        aria-label={`固定 ${props.route.channel_name} 为主渠道`}
-        title='固定为主渠道'
+        aria-pressed={highlighted}
+        aria-label={label}
+        title={title}
       >
         <HugeiconsIcon icon={PinIcon} aria-hidden='true' />
       </Button>

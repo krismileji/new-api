@@ -31,6 +31,7 @@ import {
 } from '../../lib/schema'
 import { CHANNEL_MONITOR_SMART_SCHEDULE_POLICY_TEMPLATE } from '../../lib/smart-schedule-group-policy'
 import { ChannelMonitorSmartScheduleGroupPolicyFields } from '../channel-monitor-smart-schedule-group-policy-fields'
+import { createSmartScheduleCellRoute } from './smart-schedule-cell-test-data'
 
 const enabledFeatures = {
   sampleMode: 'traffic',
@@ -44,6 +45,7 @@ const enabledFeatures = {
 
 function PolicySectionsForm(props: {
   values?: Partial<ChannelMonitorSmartSchedulePolicyFormValues>
+  routes?: ReturnType<typeof createSmartScheduleCellRoute>[]
   onSubmit?: (values: ChannelMonitorSmartSchedulePolicyFormValues) => void
 }) {
   const form = useForm<ChannelMonitorSmartSchedulePolicyFormValues>({
@@ -68,6 +70,8 @@ function PolicySectionsForm(props: {
       >
         <ChannelMonitorSmartScheduleGroupPolicyFields
           form={form}
+          group='default'
+          routes={props.routes}
           modelOptions={['model-a']}
         />
         <button type='submit'>保存策略</button>
@@ -122,6 +126,143 @@ const sections = [
 ] as const
 
 describe('smart schedule policy sections', () => {
+  test('manual order keeps the active pin, groups logical members and retains failback preferences across mode changes', async () => {
+    const user = userEvent.setup()
+    const onSubmit = vi.fn()
+    render(
+      <PolicySectionsForm
+        values={{ stabilityEnabled: false, immediateEjectionEnabled: false }}
+        routes={[
+          createSmartScheduleCellRoute({
+            state: { manual_primary_until: 4_000_000_000 },
+          }),
+          createSmartScheduleCellRoute({
+            channel_id: 12,
+            channel_name: '备援甲',
+            logical_channel_id: 6,
+          }),
+          createSmartScheduleCellRoute({
+            channel_id: 14,
+            channel_name: '备援乙',
+            logical_channel_id: 6,
+          }),
+          createSmartScheduleCellRoute({
+            group: 'vip',
+            channel_id: 16,
+            channel_name: '其他分组',
+          }),
+        ]}
+        onSubmit={onSubmit}
+      />
+    )
+    const scope = within(screen.getByRole('group', { name: '渠道顺序' }))
+    await user.click(scope.getByRole('button', { name: '手动固定' }))
+    expect(scope.getByText('测试渠道 #7')).toBeVisible()
+    for (const name of ['稳定性保护', '立即摘除']) {
+      const toggle = screen.getByRole('switch', { name })
+      expect(toggle).toBeChecked()
+      expect(toggle).toHaveAttribute('aria-disabled', 'true')
+    }
+    await user.click(scope.getByRole('combobox', { name: '添加固定渠道' }))
+    const logical = await screen.findByRole('option', { name: /逻辑组 #6/ })
+    expect(screen.getAllByRole('option')).toHaveLength(1)
+    await user.click(logical)
+    await user.click(scope.getByRole('button', { name: /上移 逻辑组 #6/ }))
+    const failback = scope.getByRole('switch', { name: '恢复后自动回切' })
+    expect(failback).toBeChecked()
+    expect(scope.getByText(/新请求立即按顺位选路/)).toBeVisible()
+    await user.click(failback)
+    await user.click(scope.getByRole('button', { name: '自动调度' }))
+    expect(failback).not.toBeInTheDocument()
+    expect(screen.getByRole('switch', { name: '稳定性保护' })).not.toBeChecked()
+    expect(screen.getByRole('switch', { name: '立即摘除' })).not.toBeChecked()
+    await user.click(scope.getByRole('button', { name: '手动固定' }))
+    expect(
+      scope.getByRole('switch', { name: '恢复后自动回切' })
+    ).not.toBeChecked()
+    await user.click(scope.getByRole('combobox', { name: '渠道顺序适用范围' }))
+    await user.click(await screen.findByRole('option', { name: 'model-a' }))
+    expect(scope.getByText(/继承分组顺序/)).toBeVisible()
+    await user.click(scope.getByRole('button', { name: '自动调度' }))
+    await user.click(screen.getByRole('button', { name: '保存策略' }))
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledOnce())
+    expect(onSubmit.mock.calls[0][0].fixedOrders).toEqual([
+      {
+        model: '',
+        order: {
+          mode: 'manual',
+          channel_ids: [12, 7],
+          auto_failback: false,
+        },
+      },
+      { model: 'model-a', order: { mode: 'auto' } },
+    ])
+  })
+
+  test('empty manual order blocks saving until a channel is selected or automatic mode is restored', async () => {
+    const user = userEvent.setup()
+    const onSubmit = vi.fn()
+    render(<PolicySectionsForm onSubmit={onSubmit} />)
+    await user.click(screen.getByRole('button', { name: '手动固定' }))
+    await user.click(screen.getByRole('button', { name: '保存策略' }))
+    expect(await screen.findByText(/手动固定至少需要一个渠道/)).toBeVisible()
+    expect(onSubmit).not.toHaveBeenCalled()
+    await user.click(screen.getByRole('button', { name: '自动调度' }))
+    await user.click(screen.getByRole('button', { name: '保存策略' }))
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledOnce())
+  })
+
+  test('restoring model inheritance removes only its override and keeps the group fallback settings', async () => {
+    const user = userEvent.setup()
+    const onSubmit = vi.fn()
+    render(
+      <PolicySectionsForm
+        values={{
+          fixedOrders: [
+            {
+              model: '',
+              order: {
+                mode: 'manual',
+                channel_ids: [7],
+              },
+            },
+            { model: 'model-a', order: { mode: 'auto' } },
+          ],
+        }}
+        routes={[createSmartScheduleCellRoute()]}
+        onSubmit={onSubmit}
+      />
+    )
+    const scope = within(screen.getByRole('group', { name: '渠道顺序' }))
+    await user.click(scope.getByRole('switch', { name: '允许名单外渠道兜底' }))
+    await user.click(scope.getByRole('switch', { name: '恢复后自动回切' }))
+    expect(scope.getByText(/当前渠道可用时继续承接流量/)).toBeVisible()
+    await user.click(scope.getByRole('combobox', { name: '渠道顺序适用范围' }))
+    await user.click(
+      await screen.findByRole('option', { name: 'model-a · 自动调度' })
+    )
+    await user.click(scope.getByRole('button', { name: '继承分组' }))
+    expect(scope.getByText(/继承分组顺序/)).toHaveTextContent('测试渠道 #7')
+    await user.click(scope.getByRole('combobox', { name: '渠道顺序适用范围' }))
+    await user.click(await screen.findByRole('option', { name: '分组默认' }))
+    expect(
+      scope.getByRole('switch', { name: '恢复后自动回切' })
+    ).not.toBeChecked()
+    await user.click(screen.getByRole('button', { name: '保存策略' }))
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledOnce())
+    expect(onSubmit.mock.calls[0][0].fixedOrders).toEqual([
+      {
+        model: '',
+        order: {
+          mode: 'manual',
+          channel_ids: [7],
+          allow_fallback: false,
+          auto_failback: false,
+        },
+      },
+    ])
+  })
+
   test('turning off immediate ejection after clearing a threshold allows saving with a valid default', async () => {
     const user = userEvent.setup()
     const onSubmit = vi.fn()

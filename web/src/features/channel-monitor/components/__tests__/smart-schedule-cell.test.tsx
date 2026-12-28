@@ -52,6 +52,23 @@ function renderCell(
 }
 
 describe('channel monitor smart schedule cell status', () => {
+  test('手动模式显示新会话首选顺位，隐藏已暂挂的旧固定标记', () => {
+    const markup = renderCell([
+      createRoute({
+        fixed_order: {
+          rank: 2,
+          eligible: true,
+          active: true,
+          next: false,
+          reason: '当前主渠道',
+        },
+        state: { manual_primary_until: 2 ** 52 },
+      }),
+    ])
+    expect(markup).toContain('第 2 顺位 · 新会话首选')
+    expect(markup).not.toContain('固定主渠道 · 永久')
+  })
+
   test('shows fixed priority and weight placeholders when the channel has no routes', () => {
     const markup = renderCell([])
     const switchElement = markup.match(/<[^>]*role="switch"[^>]*>/)?.[0] ?? ''

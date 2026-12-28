@@ -21,6 +21,7 @@ type ChannelRoutingDecision struct {
 	AttemptNumber       int    `json:"attempt_number,omitempty"`
 	Retry               bool   `json:"retry,omitempty"`
 	RateLimitFallback   bool   `json:"rate_limit_fallback,omitempty"`
+	SkipAffinityBinding bool   `json:"-"`
 }
 
 // MatchedPoolModel reports the pool selected for this attempt. Pinned and
@@ -44,6 +45,7 @@ func recordChannelRoutingDecision(options ChannelSelectionOptions, route channel
 		Source:       source, Group: group, Model: modelName, ChannelID: channelID,
 		CandidateChannelID: route.channelId, LogicalChannelID: route.logicalChannelID,
 		LogicalRevision: route.logicalRevision, RateLimitFallback: options.RateLimitFallback,
+		SkipAffinityBinding: route.skipAffinityBinding,
 	}
 	if cached && channelSmartScheduleLocalSnapshotMetadataCache != nil {
 		metadata := channelSmartScheduleLocalSnapshotMetadataCache

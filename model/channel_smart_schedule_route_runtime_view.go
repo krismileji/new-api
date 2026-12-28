@@ -27,6 +27,8 @@ type ChannelSmartScheduleRouteRuntimeView struct {
 	ChannelStatus        *int
 	RateLimitCoolingDown *bool
 	DegradedFallback     bool
+	FixedOrder           *ChannelSmartScheduleFixedOrderStatus
+	FixedOrderCooldown   bool
 }
 
 func GetChannelSmartScheduleRouteRuntimeViewsWithContext(
@@ -120,6 +122,7 @@ func applyChannelSmartScheduleCachedRuntimeViews(
 	physical := make(map[ChannelSmartScheduleRouteKey]channelSmartScheduleCachedRoute)
 	candidates := make(map[ChannelSmartScheduleRouteKey]channelSmartScheduleCachedRoute)
 	windows := make(map[channelSmartScheduleRoutePool]ChannelSmartScheduleTrafficWindow, len(pools))
+	fixed := make(map[channelSmartScheduleRoutePool]map[int]ChannelSmartScheduleFixedOrderStatus)
 	for pool := range pools {
 		managed := policy != nil && policy.managesPool(pool.group, pool.model)
 		coolingIDs := make(map[int]bool, len(cooldowns[pool.model]))
@@ -163,7 +166,12 @@ func applyChannelSmartScheduleCachedRuntimeViews(
 				candidates[channelSmartScheduleRouteKey(member.channelID, pool.group, pool.model)] = candidate
 			}
 		}
-		eligible := channelSmartScheduleMonitorEligibleCandidates(available, runtime, pool, routings, policy)
+		var statuses map[int]ChannelSmartScheduleFixedOrderStatus
+		if managed && policy.fixedOrder(pool) != nil {
+			statuses = make(map[int]ChannelSmartScheduleFixedOrderStatus, len(available))
+			fixed[pool] = statuses
+		}
+		var eligible []channelSmartScheduleCachedRoute
 		if len(coolingIDs) > 0 {
 			outsideCooldown := make([]channelSmartScheduleCachedRoute, 0, len(available))
 			for _, route := range available {
@@ -171,10 +179,10 @@ func applyChannelSmartScheduleCachedRuntimeViews(
 					outsideCooldown = append(outsideCooldown, route)
 				}
 			}
-			outsideCooldown = channelSmartScheduleMonitorEligibleCandidates(outsideCooldown, runtime, pool, routings, policy)
-			if len(outsideCooldown) > 0 {
-				eligible = outsideCooldown
-			}
+			eligible = channelSmartScheduleMonitorEligibleCandidates(outsideCooldown, runtime, pool, routings, policy, statuses)
+		}
+		if len(eligible) == 0 {
+			eligible = channelSmartScheduleMonitorEligibleCandidates(available, runtime, pool, routings, policy, statuses)
 		}
 		if managed {
 			window := ChannelSmartScheduleTrafficWindow{Distribution: channelSmartScheduleDistribution(eligible, now)}
@@ -218,7 +226,8 @@ func applyChannelSmartScheduleCachedRuntimeViews(
 	for _, row := range routes {
 		key := channelSmartScheduleRouteKey(row.ChannelId, row.Group, row.Model)
 		view := views[key]
-		view.TrafficWindow = windows[channelSmartScheduleRoutePool{row.Group, row.Model}]
+		pool := channelSmartScheduleRoutePool{row.Group, row.Model}
+		view.TrafficWindow = windows[pool]
 		cached, exists := physical[key]
 		managed := policy != nil && policy.managesPool(row.Group, row.Model)
 		enabled := exists
@@ -260,6 +269,53 @@ func applyChannelSmartScheduleCachedRuntimeViews(
 		state.TemporaryTrafficKind, state.TemporaryTrafficSince = cached.temporaryTrafficKind, cached.temporaryTrafficSince
 		state.ExplorationMaxPromptTokens = cached.explorationMaxPromptTokens
 		state.StabilityReleaseMaxPromptTokens = cached.stabilityReleaseMaxPromptTokens
+		if statuses := fixed[pool]; statuses != nil {
+			// Keep the original pin and sampling configuration on row.State;
+			// neither controls requests in manual mode. Recovery trials still do.
+			state.ManualPrimaryUntil = 0
+			state.ManualPrimaryChannelRule = false
+			state.ManualPrimaryAllowStabilityDegrade = false
+			state.TemporaryTrafficKind = ""
+			state.TemporaryTrafficSince = 0
+			state.TemporaryTrafficTargetPercent = 0
+			state.ExplorationMaxPromptTokens = 0
+			state.SamplingCandidate = false
+			decision := statuses[row.ChannelId]
+			order := policy.fixedOrder(pool)
+			if !decision.Eligible {
+				decision.Rank = order.rank(row.ChannelId, runtime)
+			}
+			if view.DegradedFallback {
+				decision.Active, decision.Eligible, decision.Next = true, true, false
+				decision.Reason = "全部可用渠道均已降级，按最近有效评分托底"
+			} else if !decision.Eligible {
+				switch {
+				case status != common.ChannelStatusEnabled:
+					decision.Reason = "渠道已禁用"
+				case !enabled:
+					decision.Reason = "模型路由已禁用"
+				case !view.Participates:
+					decision.Reason = "未参与智能调度"
+				case view.TrafficPausedUntil > now:
+					decision.Reason = "流量已暂停"
+				case view.RateLimitCoolingDown != nil && *view.RateLimitCoolingDown:
+					// Selection exclusions include the stability bridge. Only
+					// the service snapshot can identify an actual upstream 429.
+					view.FixedOrderCooldown = true
+					decision.Reason = "冷却中"
+				case state.StabilityState == ChannelSmartScheduleStabilityDegraded:
+					decision.Reason = "稳定性降级中"
+				case state.StabilityState == ChannelSmartScheduleStabilityProbing:
+					decision.Reason = "稳定性试放中"
+				case decision.Rank == 0 && order.AllowFallback != nil && !*order.AllowFallback:
+					decision.Reason = "未列入固定顺序，名单外兜底未启用"
+				case decision.Reason == "":
+					decision.Reason = "未参与固定顺序调度"
+				}
+				view.Priority, view.Weight = 0, 0
+			}
+			view.FixedOrder = &decision
+		}
 		view.State = &state
 		views[key] = view
 	}
@@ -273,6 +329,7 @@ func channelSmartScheduleMonitorEligibleCandidates(
 	pool channelSmartScheduleRoutePool,
 	routings map[channelLogicalSmartScheduleRouteKey]channelLogicalSmartScheduleRouteOverlay,
 	policy *channelSmartScheduleTrafficPolicy,
+	statuses map[int]ChannelSmartScheduleFixedOrderStatus,
 ) []channelSmartScheduleCachedRoute {
 	if policy == nil || !policy.managesPool(pool.group, pool.model) {
 		return physical
@@ -281,6 +338,8 @@ func channelSmartScheduleMonitorEligibleCandidates(
 		candidates := coalesceChannelSmartScheduleLogicalRoutesWithRouting(physical, runtime, pool.group, pool.model, routings, fallback)
 		candidates = filterChannelSmartScheduleParticipatingCachedRoutes(candidates, pool.group, pool.model, policy)
 		candidates = filterChannelSmartScheduleStableCachedRoutes(candidates, pool.group, pool.model, policy, fallback)
+		clear(statuses)
+		candidates = applyChannelSmartScheduleFixedOrder(candidates, runtime, pool, policy, statuses)
 		if len(candidates) > 0 {
 			return candidates
 		}
@@ -377,6 +436,7 @@ func GetChannelSmartScheduleMonitorRuntimeSnapshot(ctx context.Context, routes [
 	if status.ProtectionMode {
 		for key, view := range views {
 			view.DegradedFallback = false
+			view.FixedOrder = nil
 			views[key] = view
 		}
 	}

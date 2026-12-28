@@ -16,15 +16,20 @@ const (
 )
 
 type channelSmartScheduleTrafficPolicyGroup struct {
-	Group  string    `json:"group"`
-	Models *[]string `json:"models"`
+	Group            string                                    `json:"group"`
+	Models           *[]string                                 `json:"models"`
+	FixedOrder       *ChannelSmartScheduleFixedOrder           `json:"fixed_order"`
+	ModelFixedOrders map[string]ChannelSmartScheduleFixedOrder `json:"model_fixed_orders"`
 }
 
 type channelSmartScheduleTrafficPolicy struct {
-	enabled       bool
-	faulted       bool
-	allModels     map[string]struct{}
-	modelsByGroup map[string]map[string]struct{}
+	enabled        bool
+	faulted        bool
+	allModels      map[string]struct{}
+	modelsByGroup  map[string]map[string]struct{}
+	orders         map[string]channelSmartScheduleTrafficPolicyGroup
+	incumbents     sync.Map // channelSmartScheduleRoutePool -> *channelSmartScheduleFixedOrderRuntime
+	handoffPending atomic.Bool
 }
 
 type channelSmartScheduleTrafficPolicySnapshot struct {
@@ -77,6 +82,9 @@ func currentChannelSmartScheduleTrafficPolicy() *channelSmartScheduleTrafficPoli
 	}
 
 	policy := parseChannelSmartScheduleTrafficPolicy(rawEnabled, rawPolicies)
+	if previous := channelSmartScheduleTrafficPolicyCache.Load(); previous != nil {
+		policy.inheritFixedOrders(previous.policy)
+	}
 	channelSmartScheduleTrafficPolicyCache.Store(&channelSmartScheduleTrafficPolicySnapshot{
 		rawEnabled: rawEnabled, rawPolicies: rawPolicies, policy: policy,
 	})
@@ -92,6 +100,7 @@ func parseChannelSmartScheduleTrafficPolicy(rawEnabled string, rawPolicies strin
 		enabled:       enabled,
 		allModels:     make(map[string]struct{}),
 		modelsByGroup: make(map[string]map[string]struct{}),
+		orders:        make(map[string]channelSmartScheduleTrafficPolicyGroup),
 	}
 	if !policy.enabled {
 		return policy
@@ -122,6 +131,9 @@ func parseChannelSmartScheduleTrafficPolicy(rawEnabled string, rawPolicies strin
 			return policy
 		}
 		seenGroups[group] = struct{}{}
+		if groupPolicy.FixedOrder != nil || len(groupPolicy.ModelFixedOrders) > 0 {
+			policy.orders[group] = groupPolicy
+		}
 		if len(*groupPolicy.Models) == 0 {
 			policy.allModels[group] = struct{}{}
 			continue

@@ -31,6 +31,7 @@ type channelSmartScheduleCachedRoute struct {
 	officialWeight                  uint
 	officialInherited               bool
 	participates                    bool
+	skipAffinityBinding             bool // request-local fixed-order projection only
 	trafficPausedUntil              int64
 	temporaryTrafficKind            string
 	temporaryTrafficSince           int64
@@ -211,6 +212,7 @@ func RefreshChannelSmartScheduleRoutePoolCache(group string, modelName string) e
 		models[modelName] = updated[group][modelName]
 		metadata.TrafficWindows[group] = models
 		channelSmartScheduleLocalSnapshotMetadataCache = &metadata
+		currentChannelSmartScheduleTrafficPolicy().installFixedOrders(updated, false)
 	}
 	if len(poolRoutes) == 0 {
 		if modelRoutes != nil {
@@ -389,7 +391,7 @@ func getRandomSatisfiedChannelByAbilityWithTrafficPolicy(
 	if len(routes) == 0 {
 		normalizedModel := ratio_setting.RoutingMatchModelName(modelName)
 		exactManaged := managedPool
-		if normalizedModel != "" && normalizedModel != modelName {
+		if normalizedModel != "" && normalizedModel != modelName && !trafficPolicy.strictFixedModel(group, modelName) {
 			selectionModelName = normalizedModel
 			managedPool = trafficPolicy.managesPool(group, selectionModelName)
 			routes = prepareChannelSmartScheduleCachedRoutes(
@@ -494,6 +496,14 @@ func prepareChannelSmartScheduleCachedRoutes(
 	routes = filterChannelSmartScheduleParticipatingCachedRoutes(
 		routes, group, selectionModelName, trafficPolicy,
 	)
+	pool := channelSmartScheduleRoutePool{group, selectionModelName}
+	if trafficPolicy.fixedOrder(pool).keepIncumbent() {
+		available := filterChannelSmartScheduleCachedRouteAvailability(routes, "", requestModelName,
+			ChannelSelectionOptions{ExcludedChannelIds: options.CooldownChannelIDs})
+		full := coalesceChannelSmartScheduleLogicalRoutesWithRouting(available, logicalChannelRuntimeCache,
+			group, selectionModelName, channelLogicalSmartScheduleRoutingCache)
+		observeChannelSmartScheduleFixedOrder(full, logicalChannelRuntimeCache, pool, trafficPolicy, common.GetTimestamp())
+	}
 	routes = filterChannelSmartScheduleCachedRouteAvailability(
 		routes, requestPath, requestModelName, options,
 	)
@@ -510,6 +520,7 @@ func prepareChannelSmartScheduleCachedRoutes(
 	routes = filterChannelSmartScheduleStableCachedRoutes(
 		routes, group, selectionModelName, trafficPolicy, allowDegradedFallback,
 	)
+	routes = applyChannelSmartScheduleFixedOrder(routes, logicalChannelRuntimeCache, pool, trafficPolicy, nil)
 	routes = filterChannelSmartScheduleRequestLimits(routes, options)
 	if managedPool {
 		routes = bestChannelSmartScheduleDegradedRoute(routes, common.GetTimestamp())

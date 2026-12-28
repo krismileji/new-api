@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { Refresh01Icon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
-import { useMemo, useRef } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { useWatch, type UseFormReturn } from 'react-hook-form'
 
 import { MultiSelect } from '@/components/multi-select'
@@ -85,15 +85,22 @@ import {
   CHANNEL_MONITOR_SMART_SCHEDULE_SAMPLING_ORDER_OPTIONS,
   CHANNEL_MONITOR_SMART_SCHEDULE_STRATEGY_OPTIONS,
 } from '../lib/smart-schedule-options'
+import type { ChannelMonitorSmartScheduleRoute } from '../types'
 import {
   ChannelMonitorSettingLabel,
   type ChannelMonitorSettingHelpKey,
 } from './channel-monitor-setting-label'
+import {
+  ChannelMonitorSmartScheduleFixedOrder,
+  FixedOrderPicker,
+} from './channel-monitor-smart-schedule-fixed-order'
 import { ChannelMonitorSmartScheduleModelOrder } from './channel-monitor-smart-schedule-model-order'
 
 type ChannelMonitorSmartScheduleGroupPolicyFieldsProps = {
   form: UseFormReturn<ChannelMonitorSmartSchedulePolicyFormValues>
   modelOptions: string[]
+  group?: string
+  routes?: readonly ChannelMonitorSmartScheduleRoute[]
 }
 
 type SmartScheduleMetricGroup = 'smart' | 'ratio'
@@ -338,6 +345,37 @@ export function ChannelMonitorSmartScheduleGroupPolicyFields(
     control: props.form.control,
     name: 'models',
   })
+  const [scope, setScope] = useState('')
+  const previousProtection = useRef<{
+    stabilityEnabled: boolean
+    immediateEjectionEnabled: boolean
+  } | null>(null)
+  const fixedOrders =
+    useWatch({
+      control: props.form.control,
+      name: 'fixedOrders',
+    }) ?? []
+  const manual = fixedOrders.some(({ order }) => order.mode === 'manual')
+  const byModel = new Map(fixedOrders.map(({ model, order }) => [model, order]))
+  const models = selectedModels.length ? selectedModels : props.modelOptions
+  const scopes = new Set(['', ...byModel.keys(), ...models])
+  const selectedScope = scopes.has(scope) ? scope : ''
+  const scopeOptions = [...scopes].map((model) => {
+    const order = byModel.get(model)
+    let label = model || '分组默认'
+    if (model && order) {
+      label += order.mode === 'auto' ? ' · 自动调度' : ' · 手动固定'
+    }
+    return { value: model, label }
+  })
+  const routes = useMemo(() => {
+    const allowed = new Set(selectedModels)
+    return (props.routes ?? []).filter(
+      (route) =>
+        route.group === props.group &&
+        (!allowed.size || allowed.has(route.model))
+    )
+  }, [props.routes, props.group, selectedModels])
   let sampleModeDescription = '不主动补充样本，样本不足的渠道保持当前路由'
   if (sampleMode === 'traffic') {
     sampleModeDescription =
@@ -390,9 +428,75 @@ export function ChannelMonitorSmartScheduleGroupPolicyFields(
   return (
     <div className='flex flex-col gap-5'>
       <FieldSet className='min-w-0 rounded-lg border p-4'>
+        <FieldLegend variant='label'>渠道顺序</FieldLegend>
+        <FieldDescription>
+          先设置分组默认策略，选择具体模型后可单独调整。恢复继承将清除该模型的独立配置。
+        </FieldDescription>
+        <FixedOrderPicker
+          label='渠道顺序适用范围'
+          options={scopeOptions}
+          value={selectedScope}
+          onSelect={setScope}
+          placeholder='分组默认或搜索模型'
+        />
+        <FormField
+          control={props.form.control}
+          name='fixedOrders'
+          render={({ field }) => (
+            <FormItem>
+              <ChannelMonitorSmartScheduleFixedOrder
+                key={selectedScope}
+                group={props.group ?? ''}
+                model={selectedScope}
+                routes={routes}
+                order={byModel.get(selectedScope)}
+                groupOrder={byModel.get('')}
+                onChange={(order) => {
+                  const next = fixedOrders.filter(
+                    (item) => item.model !== selectedScope
+                  )
+                  if (order) next.push({ model: selectedScope, order })
+                  const needsProtection = next.some(
+                    (entry) => entry.order.mode === 'manual'
+                  )
+                  if (!manual && needsProtection) {
+                    previousProtection.current = {
+                      stabilityEnabled,
+                      immediateEjectionEnabled,
+                    }
+                    props.form.setValue('stabilityEnabled', true, {
+                      shouldDirty: true,
+                    })
+                    props.form.setValue('immediateEjectionEnabled', true, {
+                      shouldDirty: true,
+                    })
+                  } else if (!needsProtection && previousProtection.current) {
+                    const previous = previousProtection.current
+                    props.form.setValue(
+                      'stabilityEnabled',
+                      previous.stabilityEnabled,
+                      { shouldDirty: true }
+                    )
+                    props.form.setValue(
+                      'immediateEjectionEnabled',
+                      previous.immediateEjectionEnabled,
+                      { shouldDirty: true }
+                    )
+                    previousProtection.current = null
+                  }
+                  field.onChange(next)
+                }}
+              />
+              <FormMessage />
+            </FormItem>
+          )}
+        />
+      </FieldSet>
+
+      <FieldSet className='min-w-0 rounded-lg border p-4'>
         <FieldLegend variant='label'>基础调度</FieldLegend>
         <FieldDescription>
-          设置调度方式、参与模型和展示顺序，作为各功能组共用的基础配置
+          设置评分方式、参与模型和展示顺序。自动调度使用评分及流量参数，手动固定时仅保留评分供参考。
         </FieldDescription>
         <div className='grid gap-4 md:grid-cols-2'>
           <FormField
@@ -931,7 +1035,9 @@ export function ChannelMonitorSmartScheduleGroupPolicyFields(
                   helpKey='stability'
                 />
                 <FormDescription>
-                  开启后参与稳定性评分与降级保护；关闭并保存后解除已有保护，“立即摘除”同时停止生效
+                  {manual
+                    ? '手动固定需要开启稳定性保护'
+                    : '开启后参与稳定性评分与降级保护；关闭并保存后解除已有保护，“立即摘除”同时停止生效'}
                 </FormDescription>
               </div>
               <FormControl>
@@ -939,6 +1045,7 @@ export function ChannelMonitorSmartScheduleGroupPolicyFields(
                   checked={field.value}
                   onCheckedChange={field.onChange}
                   aria-label='分组稳定性保护'
+                  disabled={manual}
                 />
               </FormControl>
             </FormItem>
@@ -1196,7 +1303,9 @@ export function ChannelMonitorSmartScheduleGroupPolicyFields(
                   helpKey='immediateEjection'
                 />
                 <FormDescription>
-                  连续失败或窗口失败率达到阈值时立即摘除；关闭后仍保留稳定性评分及已有保护的恢复流程
+                  {manual
+                    ? '手动固定需要开启立即摘除，达到失败阈值后由下一顺位接管'
+                    : '连续失败或窗口失败率达到阈值时立即摘除；关闭后仍保留稳定性评分及已有保护的恢复流程'}
                 </FormDescription>
               </div>
               <FormControl>
@@ -1204,6 +1313,7 @@ export function ChannelMonitorSmartScheduleGroupPolicyFields(
                   checked={field.value}
                   onCheckedChange={field.onChange}
                   aria-label='立即摘除'
+                  disabled={manual}
                 />
               </FormControl>
             </FormItem>

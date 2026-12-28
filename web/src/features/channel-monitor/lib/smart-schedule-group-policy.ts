@@ -106,6 +106,15 @@ export function channelMonitorSmartScheduleGroupPoliciesToForm(
 ): ChannelMonitorSmartScheduleGroupPolicyFormValues[] {
   return policies.map((policy) => ({
     group: policy.group,
+    fixedOrders: [
+      ...(policy.fixed_order ? [{ model: '', order: policy.fixed_order }] : []),
+      ...Object.entries(policy.model_fixed_orders ?? {}).map(
+        ([model, order]) => ({
+          model,
+          order,
+        })
+      ),
+    ],
     firstTokenContext: {
       enabled: policy.first_token_context?.enabled ?? true,
       baseTokens: policy.first_token_context?.base_tokens ?? 20000,
@@ -215,6 +224,14 @@ export function channelMonitorSmartScheduleGroupPoliciesToApi(
 ): ChannelMonitorSmartScheduleGroupPolicy[] {
   return policies.map((policy) => ({
     group: policy.group,
+    fixed_order: policy.fixedOrders?.find((entry) => !entry.model)?.order,
+    model_fixed_orders: policy.fixedOrders?.some((entry) => entry.model)
+      ? Object.fromEntries(
+          policy.fixedOrders
+            .filter((entry) => entry.model)
+            .map(({ model, order }) => [model, order])
+        )
+      : undefined,
     first_token_context: policy.firstTokenContext
       ? {
           enabled: policy.firstTokenContext.enabled,
@@ -291,6 +308,9 @@ export function createChannelMonitorSmartScheduleGroupPolicy(
 ): ChannelMonitorSmartScheduleGroupPolicyFormValues {
   return {
     group,
+    ...(policy.fixedOrders
+      ? { fixedOrders: structuredClone(policy.fixedOrders) }
+      : {}),
     ...(policy.firstTokenContext
       ? { firstTokenContext: { ...policy.firstTokenContext } }
       : {}),

@@ -557,14 +557,15 @@ func protectLogicalChannelSmartScheduleRouteOnRuntimeFailure(
 		}
 		activeTemporaryTraffic := state.TemporaryTrafficKind != "" ||
 			state.StabilityState == ChannelSmartScheduleStabilityProbing
-		activeFixedPrimary := state.ManualPrimaryUntil > now &&
+		legacyPin := state.ManualPrimaryUntil > now && ChannelSmartScheduleFixedOrderForPool(groupName, modelName) == nil
+		activeFixedPrimary := legacyPin &&
 			state.ManualPrimaryAllowStabilityDegrade && state.StabilityState == ""
 		normalRouteEligible := allowNormalRoute &&
 			(state.StabilityState == "" || state.StabilityState == ChannelSmartScheduleStabilityDegraded)
 		recoveryProbeEligible := recoveryProbeOnly &&
 			(state.StabilityState == ChannelSmartScheduleStabilityDegraded ||
 				state.StabilityState == ChannelSmartScheduleStabilityProbing)
-		manualPrimaryBlocksDegrade := state.ManualPrimaryUntil > now &&
+		manualPrimaryBlocksDegrade := legacyPin &&
 			!state.ManualPrimaryAllowStabilityDegrade && state.StabilityState == ""
 		if manualPrimaryBlocksDegrade ||
 			(!activeTemporaryTraffic && !activeFixedPrimary && !normalRouteEligible && !recoveryProbeEligible) {
