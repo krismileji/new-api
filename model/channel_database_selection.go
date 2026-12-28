@@ -159,20 +159,12 @@ func getChannelFromDatabasePoolWithTrafficPolicy(
 	if err != nil {
 		return nil, err
 	}
-	routes = filterChannelSmartScheduleParticipatingCachedRoutes(
-		routes, group, poolModelName, trafficPolicy,
-	)
-	routes = filterChannelSmartScheduleStableCachedRoutes(
-		routes, group, poolModelName, trafficPolicy, allowDegradedFallback,
-	)
-	routes = applyChannelSmartScheduleFixedOrder(routes, logicalRuntime, pool, trafficPolicy, nil)
+	routes, distributionRoutes := projectChannelSmartScheduleTraffic(routes, logicalRuntime, pool, trafficPolicy, options, allowDegradedFallback, nil)
 	// Only an unfiltered pool can identify a distribution change. A request
 	// rejected by a particular endpoint still counts at its selection time.
-	distributionRoutes := routes
 	if filteredForRequest {
 		distributionRoutes = nil
 	}
-	routes = filterChannelSmartScheduleRequestLimits(routes, options)
 	if trafficPolicy.managesPool(group, poolModelName) {
 		routes = bestChannelSmartScheduleDegradedRoute(routes, common.GetTimestamp())
 	}

@@ -12,6 +12,8 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -163,6 +165,10 @@ func TestResponsesWSDownstreamDialRetryReleasesAdmission(t *testing.T) {
 	t.Cleanup(failed.Close)
 	broken := addResponsesWSAdmissionChannel(t, fixture.channel, "dial-failure", 200, true)
 	require.NoError(t, model.DB.Model(broken).Update("base_url", failed.URL).Error)
+	// A cooldown on an unrelated channel resets priority-based retry offsets.
+	// The failed handshake must still be excluded from the next dial.
+	service.StartChannelRateLimitCooldown(broken.Id+10000, "ws-billing", 120)
+	t.Cleanup(service.ClearChannelRateLimitCooldowns)
 	previousRetry := common.RetryTimes
 	common.RetryTimes = 1
 	t.Cleanup(func() { common.RetryTimes = previousRetry })
@@ -172,6 +178,17 @@ func TestResponsesWSDownstreamDialRetryReleasesAdmission(t *testing.T) {
 	require.Equal(t, "response.completed", readResponsesWSTestEvent(t, fixture.client)["type"])
 	assert.Equal(t, int32(1), handshakes.Load())
 	assert.Equal(t, int32(1), calls.Load())
+	var consumed model.Log
+	require.NoError(t, model.LOG_DB.Where("token_id = ? AND type = ?", fixture.token.Id, model.LogTypeConsume).First(&consumed).Error)
+	var details struct {
+		Admin struct {
+			Routing []model.ChannelRoutingDecision `json:"channel_routing"`
+		} `json:"admin_info"`
+	}
+	require.NoError(t, common.UnmarshalJsonStr(consumed.Other, &details))
+	require.Len(t, details.Admin.Routing, 2)
+	assert.Equal(t, "retry", details.Admin.Routing[1].Source)
+	assert.True(t, details.Admin.Routing[1].Retry)
 	snapshot, err := service.GetChannelConcurrencySnapshotWithRPM(t.Context())
 	require.NoError(t, err)
 	assert.Zero(t, snapshot[broken.Id].Active)
@@ -184,6 +201,105 @@ func TestResponsesWSDownstreamDialRetryReleasesAdmission(t *testing.T) {
 	var failedCosts int64
 	require.NoError(t, model.DB.Model(&model.ChannelDailyCost{}).Where("channel_id = ?", broken.Id).Count(&failedCosts).Error)
 	assert.Zero(t, failedCosts, "a rejected handshake never sent a generation")
+}
+
+func TestResponsesWSDialRetryRestartsExhaustedRound(t *testing.T) {
+	var calls, handshakes atomic.Int32
+	fixture := newResponsesWSAdmissionTest(t, &calls)
+	failed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		handshakes.Add(1)
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	t.Cleanup(failed.Close)
+	require.NoError(t, model.DB.Model(fixture.channel).Update("base_url", failed.URL).Error)
+	previousRetry := common.RetryTimes
+	common.RetryTimes = 1
+	t.Cleanup(func() { common.RetryTimes = previousRetry })
+	require.NoError(t, fixture.client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"ws-billing","input":"hello"}`)))
+	require.Equal(t, "error", readResponsesWSTestEvent(t, fixture.client)["type"])
+	assert.Equal(t, int32(2), handshakes.Load())
+	assert.Zero(t, calls.Load())
+}
+
+func TestResponsesWSAffinityFollowsCompletedGenerations(t *testing.T) {
+	for _, tc := range []struct{ name, terminal, status string }{
+		{"failed", "failed", "failed"},
+		{"incomplete", "incomplete", "incomplete"},
+		{"cancelled", "cancelled", "cancelled"},
+		{"completed", "completed", "completed"},
+		{"canceled", "done", "canceled"},
+		{"in_progress", "done", "in_progress"},
+		{"protected dial", "completed", "completed"},
+		{"cooling on reuse", "failed", "failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newResponsesWSBillingTest(t, `tier("base", p * 2)`, func(ws *websocket.Conn, _ *http.Request) {
+				if _, _, err := ws.ReadMessage(); err != nil {
+					return
+				}
+				for _, body := range []string{
+					`{"type":"response.created","response":{"id":"r1","status":"in_progress"}}`,
+					fmt.Sprintf(`{"type":"response.%s","response":{"id":"r1","status":"%s","usage":{"input_tokens":20,"output_tokens":5}}}`, tc.terminal, tc.status),
+				} {
+					if err := ws.WriteMessage(websocket.TextMessage, []byte(body)); err != nil {
+						return
+					}
+				}
+				if _, _, err := ws.ReadMessage(); err == nil {
+					_ = ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"id":"r2","status":"completed","usage":{"input_tokens":20,"output_tokens":5}}}`))
+				}
+				_, _, _ = ws.ReadMessage()
+			})
+			common.RedisEnabled = false
+			service.ClearChannelRateLimitCooldowns()
+			t.Cleanup(service.ClearChannelRateLimitCooldowns)
+			if tc.name == "protected dial" {
+				service.StartChannelRateLimitCooldown(fixture.channel.Id, "ws-billing", 120)
+			}
+			affinity := operation_setting.GetChannelAffinitySetting()
+			previous := *affinity
+			t.Cleanup(func() { *affinity = previous })
+			affinity.Enabled, affinity.SwitchOnSuccess = true, true
+			affinity.Rules = []operation_setting.ChannelAffinityRule{{
+				Name: t.Name(), ModelRegex: []string{"^ws-billing$"}, SessionMode: "strict", IncludeRuleName: true,
+				KeySources: []operation_setting.ChannelAffinityKeySource{{Type: "request_header", Key: "Content-Type"}},
+			}}
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			ctx.Request.Header.Set("Content-Type", "application/json")
+			t.Cleanup(func() { service.ClearCurrentChannelAffinityCache(ctx) })
+			require.NoError(t, fixture.client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"ws-billing","input":"hello"}`)))
+			require.Equal(t, "response.created", readResponsesWSTestEvent(t, fixture.client)["type"])
+			require.Equal(t, "response."+tc.terminal, readResponsesWSTestEvent(t, fixture.client)["type"])
+			bound, found := service.GetPreferredChannelByAffinity(ctx, "ws-billing", "default")
+			assert.Equal(t, tc.name == "completed", found)
+			switch tc.name {
+			case "completed":
+				assert.Equal(t, fixture.channel.Id, bound)
+				// Another connection has already moved this session.
+				service.RecordChannelAffinity(ctx, fixture.channel.Id+1)
+			case "protected dial":
+				service.ClearChannelRateLimitCooldowns()
+			case "cooling on reuse":
+				service.StartChannelRateLimitCooldown(fixture.channel.Id, "ws-billing", 120)
+			}
+			require.NoError(t, fixture.client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"ws-billing","input":"again"}`)))
+			require.Equal(t, "response.completed", readResponsesWSTestEvent(t, fixture.client)["type"])
+			bound, found = service.GetPreferredChannelByAffinity(ctx, "ws-billing", "default")
+			switch tc.name {
+			case "protected dial", "cooling on reuse":
+				assert.False(t, found)
+			case "completed":
+				require.True(t, found)
+				assert.Equal(t, fixture.channel.Id+1, bound)
+			default:
+				require.True(t, found)
+				assert.Equal(t, fixture.channel.Id, bound)
+			}
+			assert.Equal(t, int32(1), fixture.connections.Load())
+			fixture.closeAndWait(t)
+		})
+	}
 }
 
 func TestResponsesWSDownstreamSetupFailureReleasesWithoutCost(t *testing.T) {

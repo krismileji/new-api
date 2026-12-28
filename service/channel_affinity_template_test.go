@@ -3,6 +3,7 @@ package service
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,8 +13,10 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/cachex"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -233,7 +236,7 @@ func TestGetPreferredChannelByAffinity_RequestHeaderKeySource(t *testing.T) {
 	cacheKeySuffix := buildChannelAffinityCacheKeySuffix(rule, "gpt-5", "default", affinityValue)
 
 	cache := getChannelAffinityCache()
-	require.NoError(t, cache.SetWithTTL(cacheKeySuffix, 9528, time.Minute))
+	require.NoError(t, cache.SetWithTTL(cacheKeySuffix, cachex.VersionedID{ID: 9528}, time.Minute))
 	t.Cleanup(func() {
 		_, _ = cache.DeleteMany([]string{cacheKeySuffix})
 	})
@@ -267,7 +270,7 @@ func TestClearCurrentChannelAffinityCache(t *testing.T) {
 	cacheKeySuffix := fmt.Sprintf("codex cli trace:default:clear-current-%d", time.Now().UnixNano())
 	cacheKeyFull := channelAffinityCacheNamespace + ":" + cacheKeySuffix
 	cache := getChannelAffinityCache()
-	require.NoError(t, cache.SetWithTTL(cacheKeySuffix, 9527, time.Minute))
+	require.NoError(t, cache.SetWithTTL(cacheKeySuffix, cachex.VersionedID{ID: 9527}, time.Minute))
 	t.Cleanup(func() {
 		_, _ = cache.DeleteMany([]string{cacheKeySuffix})
 	})
@@ -308,7 +311,7 @@ func TestChannelAffinityHitCodexTemplatePassHeadersEffective(t *testing.T) {
 	cacheKeySuffix := buildChannelAffinityCacheKeySuffix(*codexRule, "gpt-5", "default", affinityValue)
 
 	cache := getChannelAffinityCache()
-	require.NoError(t, cache.SetWithTTL(cacheKeySuffix, 9527, time.Minute))
+	require.NoError(t, cache.SetWithTTL(cacheKeySuffix, cachex.VersionedID{ID: 9527}, time.Minute))
 	t.Cleanup(func() {
 		_, _ = cache.DeleteMany([]string{cacheKeySuffix})
 	})
@@ -400,6 +403,113 @@ func TestMidjourneyPolicyAcceptance(t *testing.T) {
 	}
 }
 
+func TestDefaultSessionRulesSeparateModelsAndAllowRetries(t *testing.T) {
+	setting := operation_setting.GetChannelAffinitySetting()
+	previous := *setting
+	t.Cleanup(func() { *setting = previous })
+	defaults, err := model.BuildRequestPolicy(nil)
+	require.NoError(t, err)
+	*setting = defaults.Affinity
+	for _, tc := range []struct{ path, family, payload string }{
+		{"/v1/responses", "gpt-", `{"prompt_cache_key":"test-default-binds-by-model"}`},
+		{"/v1/messages", "claude-", `{"metadata":{"user_id":"test-default-binds-by-model"}}`},
+	} {
+		t.Run(tc.family, func(t *testing.T) {
+			for _, attempt := range []struct {
+				model, group string
+				bound        bool
+			}{{"a", "vip", false}, {"b", "vip", false}, {"a", "default", false}, {"a", "vip", true}} {
+				ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+				ctx.Request = httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.payload))
+				ctx.Request.Header.Set("Content-Type", "application/json")
+				id, found := GetPreferredChannelByAffinity(ctx, tc.family+attempt.model, attempt.group)
+				require.Equal(t, attempt.bound, found)
+				if found {
+					assert.Equal(t, 9511, id)
+					MarkChannelAffinityUsed(ctx, attempt.group, id)
+				}
+				assert.Equal(t, "prefer", RequestPolicy(ctx).SessionMode)
+				assert.False(t, ShouldSkipRetryAfterChannelAffinityFailure(ctx))
+				decision := DecideRelayRetry(ctx, types.NewOpenAIError(errors.New("upstream"), types.ErrorCodeBadResponseStatusCode, http.StatusTooManyRequests), 2)
+				assert.Equal(t, "retry", decision.Action)
+				if !found {
+					RecordChannelAffinity(ctx, 9511)
+					t.Cleanup(func() { ClearCurrentChannelAffinityCache(ctx) })
+				}
+			}
+		})
+	}
+}
+
+func TestPersistedSessionRulesUpgradeOnlyUnmodifiedDefaults(t *testing.T) {
+	defaults, err := model.BuildRequestPolicy(nil)
+	require.NoError(t, err)
+	const key = "channel_affinity_setting.rules"
+	var legacy []map[string]any
+	require.NoError(t, common.UnmarshalJsonStr(defaults.Options[key], &legacy))
+	require.Len(t, legacy, 2)
+	for _, rule := range legacy {
+		delete(rule, "session_mode")
+		rule["skip_retry_on_failure"] = true
+		rule["include_model_name"] = false
+	}
+	// The former visual editor emitted these two empty fields on every save.
+	editorRules := make([]map[string]any, len(legacy))
+	for i, rule := range legacy {
+		editorRules[i] = maps.Clone(rule)
+		editorRules[i]["user_agent_include"] = []string{}
+		editorRules[i]["key_sources"] = []map[string]string{
+			{"type": "gjson", "path": defaults.Affinity.Rules[i].KeySources[0].Path, "key": ""},
+		}
+	}
+	filtered := maps.Clone(editorRules[0])
+	filtered["user_agent_include"] = []string{"custom-client"}
+	customSource := maps.Clone(editorRules[1])
+	customSource["key_sources"] = []map[string]string{
+		{"type": "gjson", "path": "metadata.user_id", "key": "", "future_field": "keep"},
+	}
+	for _, mode := range []string{"prefer", "strict", "off"} {
+		t.Run(mode, func(t *testing.T) {
+			custom := maps.Clone(legacy[0])
+			custom["session_mode"] = mode
+			extended := maps.Clone(legacy[1])
+			extended["future_field"] = "preserve"
+			changed := maps.Clone(legacy[0])
+			changed["ttl_seconds"] = 180
+			raw, err := common.Marshal([]map[string]any{
+				custom, legacy[0], legacy[1], editorRules[0], editorRules[1], extended, changed, filtered, customSource,
+			})
+			require.NoError(t, err)
+			snapshot, err := model.BuildRequestPolicy(map[string]string{key: string(raw), "channel_affinity_setting.session_mode": mode})
+			require.NoError(t, err)
+			runtime := defaults.Affinity
+			require.NoError(t, config.UpdateConfigFromMap(&runtime, map[string]string{"rules": string(raw)}))
+			require.Equal(t, snapshot.Affinity.Rules, runtime.Rules)
+			require.Len(t, runtime.Rules, 9)
+			assert.Equal(t, mode, runtime.Rules[0].SessionMode)
+			assert.False(t, runtime.Rules[0].IncludeModelName)
+			for _, rule := range runtime.Rules[1:5] {
+				assert.True(t, rule.IncludeModelName)
+				assert.False(t, rule.SkipRetryOnFailure)
+				effective, source := EffectiveSessionMode(&snapshot.Affinity, rule)
+				assert.Equal(t, mode, effective)
+				assert.Equal(t, "global", source)
+			}
+			for _, rule := range runtime.Rules[5:] {
+				assert.Empty(t, rule.SessionMode)
+				assert.False(t, rule.IncludeModelName)
+				assert.True(t, rule.SkipRetryOnFailure)
+			}
+			assert.Contains(t, snapshot.Options[key], `"future_field":"preserve"`)
+			assert.Contains(t, snapshot.Options[key], `"future_field":"keep"`)
+			again, err := model.BuildRequestPolicy(snapshot.Options)
+			require.NoError(t, err)
+			assert.Equal(t, snapshot.Options[key], again.Options[key])
+			assert.Equal(t, snapshot.Affinity.Rules, again.Affinity.Rules)
+		})
+	}
+}
+
 func TestSessionRulesInheritOrOverrideGlobalDefault(t *testing.T) {
 	setting := operation_setting.GetChannelAffinitySetting()
 	previous := *setting
@@ -439,7 +549,7 @@ func TestSessionRulesInheritOrOverrideGlobalDefault(t *testing.T) {
 				key := t.Name()
 				cacheKey := buildChannelAffinityCacheKeySuffix(rule, "test-model", "default", key)
 				cache := getChannelAffinityCache()
-				require.NoError(t, cache.SetWithTTL(cacheKey, 1, time.Minute))
+				require.NoError(t, cache.SetWithTTL(cacheKey, cachex.VersionedID{ID: 1}, time.Minute))
 				t.Cleanup(func() { _, err := cache.DeleteMany([]string{cacheKey}); assert.NoError(t, err) })
 				ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 				ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
@@ -473,7 +583,7 @@ func TestSessionRulesInheritOrOverrideGlobalDefault(t *testing.T) {
 					cached, found, err := cache.Get(cacheKey)
 					require.NoError(t, err)
 					assert.True(t, found)
-					assert.Equal(t, 1, cached, "off does not refresh session bindings")
+					assert.Equal(t, 1, cached.ID, "off does not refresh session bindings")
 					_, err = cache.DeleteMany([]string{cacheKey})
 					require.NoError(t, err)
 					RecordChannelAffinity(ctx, 9)

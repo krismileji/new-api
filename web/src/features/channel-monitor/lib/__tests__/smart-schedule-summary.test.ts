@@ -38,6 +38,39 @@ import {
   summarizeChannelMonitorSmartSchedulePools,
 } from '../smart-schedule-summary'
 
+test('自动调度试放占比高于任一健康渠道时仍选择健康主渠道，只有试放渠道时可以接管', () => {
+  // 100 healthy routes split 99%, so the 1% trial outweighs each of them.
+  const healthy = Array.from({ length: 100 }, (_, index) =>
+    createRoute(index + 1, 'vip', 'model-a', 10, 990)
+  )
+  healthy[0].weight = 999
+  healthy[1].weight = 981
+  const trial = createRoute(101, 'vip', 'model-a', 0, 10)
+  trial.effective_priority = 10
+  trial.effective_weight = 1000
+  trial.effective_state = { ...trial.state, stability_state: 'probing' }
+  const routes = [...healthy, trial]
+  const placements = placeChannelMonitorSmartScheduleRoutes(routes)
+  expect(
+    placements.get(channelMonitorSmartScheduleRouteKey(trial))
+  ).toMatchObject({
+    estimatedShare: 0.01,
+    isActualTopLayer: true,
+    isActualPrimary: false,
+  })
+  expect(
+    summarizeChannelMonitorSmartSchedulePools(routes)[0].actualPrimaryChannelId
+  ).toBe(1)
+  expect(
+    placeChannelMonitorSmartScheduleRoutes([trial]).get(
+      channelMonitorSmartScheduleRouteKey(trial)
+    )
+  ).toMatchObject({
+    estimatedShare: 1,
+    isActualPrimary: true,
+  })
+})
+
 test('关闭自动回切时预计流量仅分给当前主渠道和同层试放渠道', () => {
   const standby = createRoute(1, 'vip', 'model-a', 15, 100)
   const trial = createRoute(2, 'vip', 'model-a', 10, 1)
@@ -105,6 +138,37 @@ test('数据库已排除但已发布快照仍参与时，预计流量保留该�
       channelMonitorSmartScheduleRouteKey(route)
     )?.estimatedShare
   ).toBe(1)
+})
+
+test('逻辑组仅保留零权重健康成员时，未入选的试放成员不参与均分', () => {
+  const trial = createRoute(1, 'vip', 'model-a', 0, 0)
+  const healthy = createRoute(2, 'vip', 'model-a', 100, 100)
+  trial.state.stability_state = 'probing'
+  const routes = [trial, healthy]
+  for (const route of routes) {
+    route.logical_channel_id = 42
+    route.routing_candidate_channel_id = healthy.channel_id
+    route.logical_member_ids = [healthy.channel_id]
+    route.logical_member_weights = [0]
+  }
+  const placements = placeChannelMonitorSmartScheduleRoutes(routes)
+  expect(
+    placements.get(channelMonitorSmartScheduleRouteKey(healthy))?.estimatedShare
+  ).toBe(1)
+  const trialPlacement = placements.get(
+    channelMonitorSmartScheduleRouteKey(trial)
+  )
+  expect(trialPlacement).toMatchObject({
+    estimatedShare: 0,
+    isActualPrimary: false,
+    isActualTopLayer: false,
+  })
+  expect(
+    getChannelMonitorSmartScheduleRouteDisplayStatus(trial, trialPlacement)
+  ).toBe('probing')
+  expect(summarizeChannelMonitorSmartSchedulePools(routes)[0].activeCount).toBe(
+    1
+  )
 })
 
 test('逻辑组内一个成员冷却时，仅可用成员分配预计流量', () => {

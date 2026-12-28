@@ -55,7 +55,7 @@ func useSmartScheduleRoutingConsistencyFixture(t *testing.T) []ChannelSmartSched
 	return routes
 }
 
-func TestSmartScheduleAffinityRespectsEffectiveLogicalPriority(t *testing.T) {
+func TestSmartScheduleAffinityRetainsHealthyLogicalBackupAfterPriorityChange(t *testing.T) {
 	routes := useSmartScheduleRoutingConsistencyFixture(t)
 	for _, id := range []int{9451, 9452} {
 		logicalChannelRuntimeCache.Channels[id] = LogicalChannelIdentity{ChannelID: id, LogicalChannelID: 9450, Revision: 2}
@@ -77,13 +77,14 @@ func TestSmartScheduleAffinityRespectsEffectiveLogicalPriority(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, selected)
 	assert.Equal(t, 9453, selected.Id)
-	assert.Equal(t, ChannelSmartScheduleAffinityTemporarilyUnavailable,
+	assert.Equal(t, ChannelSmartScheduleAffinityEligible,
 		ChannelSmartScheduleAffinityCandidateEligibilityExcluding("vip", "model-a", 9451, "", nil))
 	assert.Equal(t, ChannelSmartScheduleAffinityEligible,
 		ChannelSmartScheduleAffinityEligibility("vip", "model-a", 9453, ""))
 	selected, err = SelectChannelSmartScheduleAffinityMemberExcluding("vip", "model-a", 9451, "", nil)
-	assert.ErrorIs(t, err, ErrLogicalChannelSelectionNoAvailableMembers)
-	assert.Nil(t, selected)
+	require.NoError(t, err)
+	require.NotNil(t, selected)
+	assert.Equal(t, 9451, selected.Id)
 }
 
 func TestSmartScheduleAffinityDoesNotReviveZeroWeightRoute(t *testing.T) {

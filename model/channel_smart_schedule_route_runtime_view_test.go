@@ -9,6 +9,71 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestSmartScheduleAutomaticRecoveryTraffic(t *testing.T) {
+	rows := useSmartScheduleRoutingConsistencyFixture(t)
+	cache := channelSmartScheduleRouteCache["vip"]["model-a"]
+	cache[0].weight, cache[1].weight = 70, 30
+	cache[2].priority, cache[2].weight = 0, 10
+	cache[2].stabilityState, cache[2].stabilityReleaseMaxPromptTokens = ChannelSmartScheduleStabilityProbing, 100
+	views, err := GetChannelSmartScheduleRouteRuntimeViewsWithContext(t.Context(), rows)
+	require.NoError(t, err)
+	a := views[channelSmartScheduleRouteKey(9451, "vip", "model-a")]
+	b := views[channelSmartScheduleRouteKey(9452, "vip", "model-a")]
+	trial := views[channelSmartScheduleRouteKey(9453, "vip", "model-a")]
+	assert.Equal(t, a.Priority, trial.Priority)
+	assert.Positive(t, trial.Weight)
+	assert.Equal(t, 99*trial.Weight, a.Weight+b.Weight)
+	assert.Equal(t, 3*a.Weight, 7*b.Weight)
+	windows := buildChannelSmartScheduleTrafficWindows(channelSmartScheduleRouteCache, logicalChannelRuntimeCache, nil, nil, time.Now().UnixMilli())
+	assert.Equal(t, trial.TrafficWindow.Distribution, windows["vip"]["model-a"].Distribution)
+	assert.Zero(t, cache[2].priority)
+	assert.Equal(t, uint(10), cache[2].weight)
+	assert.Equal(t, ChannelSmartScheduleAffinityTemporarilyUnavailable, ChannelSmartScheduleAffinityEligibility("vip", "model-a", 9453, ""))
+
+	// Two releases share the same budget. A request over one trial's limit
+	// can still use the other, without changing the published distribution.
+	cache[1] = cache[2]
+	cache[1].channelId, cache[1].stabilityReleaseMaxPromptTokens = 9452, 200
+	policy := currentChannelSmartScheduleTrafficPolicy()
+	for _, tc := range []struct{ tokens, eligible int }{{100, 3}, {101, 2}, {201, 1}} {
+		options := ChannelSelectionOptions{EstimatedPromptTokens: tc.tokens}
+		selected := prepareChannelSmartScheduleCachedRoutes(cache, "vip", "model-a", "model-a", "", options, policy, false, true)
+		require.Len(t, selected, tc.eligible)
+		assert.Equal(t, 9451, selected[0].channelId)
+		if tc.eligible > 1 {
+			assert.Equal(t, 9452, selected[1].channelId)
+			assert.Equal(t, uint(99*(tc.eligible-1))*selected[1].weight, selected[0].weight)
+			for _, probe := range selected[1:] {
+				assert.Equal(t, selected[0].priority, probe.priority)
+				assert.Equal(t, selected[1].weight, probe.weight)
+			}
+		}
+	}
+
+	cache[1] = channelSmartScheduleCachedRoute{channelId: 9452, priority: 100, participates: true}
+	assert.Equal(t, ChannelSmartScheduleAffinityTemporarilyUnavailable, ChannelSmartScheduleAffinityEligibility("vip", "model-a", 9452, ""))
+	cache[0].weight = 0
+	assert.Equal(t, ChannelSmartScheduleAffinityEligible, ChannelSmartScheduleAffinityEligibility("vip", "model-a", 9452, ""))
+	cache[0].weight, cache[1].weight = ^uint(0), 1
+	assert.Equal(t, ChannelSmartScheduleAffinityEligible, ChannelSmartScheduleAffinityEligibility("vip", "model-a", 9452, ""))
+	_, err = GetRandomSatisfiedChannel("vip", "model-a", 0, nil)
+	require.NoError(t, err)
+
+	cache[0].manualPrimaryUntil = common.GetTimestamp() + 60
+	cache[0].weight, cache[1].priority = 100, 50
+	views, err = GetChannelSmartScheduleRouteRuntimeViewsWithContext(t.Context(), rows)
+	require.NoError(t, err)
+	assert.Less(t, views[channelSmartScheduleRouteKey(9453, "vip", "model-a")].Priority,
+		views[channelSmartScheduleRouteKey(9451, "vip", "model-a")].Priority)
+
+	cache[0].manualPrimaryUntil = 0
+	cache[1].priority, cache[1].weight, cache[1].stabilityState = 0, 0, ChannelSmartScheduleStabilityDegraded
+	retried, err := GetRandomSatisfiedChannel("vip", "model-a", 1, nil)
+	require.NoError(t, err)
+	require.NotNil(t, retried)
+	assert.Equal(t, 9453, retried.Id, "the trial still outranks a degraded route in its retry layer")
+}
+
 func TestSmartScheduleMonitorFixedOrderFollowsSelectionAndTrafficWindow(t *testing.T) {
 	routes := useSmartScheduleRoutingConsistencyFixture(t)
 	useChannelSmartScheduleTrafficPolicy(t, true, `[{"group":"vip","models":["model-a"],"fixed_order":{"mode":"manual","channel_ids":[9453,9452],"allow_fallback":false}}]`)

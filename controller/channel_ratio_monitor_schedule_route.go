@@ -511,6 +511,27 @@ func runChannelSmartScheduleByRouteOnce(
 			})
 			continue
 		}
+		// The physical expiry timer cannot see the versioned logical state.
+		// A quiet, degraded group has no recent samples until it is released.
+		if route.LogicalChannelId > 0 && policy.StabilityEnabled && settings.SmartScheduleControlRevision == controlRevision &&
+			route.State.StabilityState == model.ChannelSmartScheduleStabilityDegraded &&
+			route.State.StabilityUntil > 0 && route.State.StabilityUntil <= now {
+			eligible := slices.ContainsFunc(route.LogicalMemberIds, func(id int) bool {
+				member := physicalRouteByKey[channelSmartScheduleRouteKey{channelId: id, group: route.Group, model: route.Model}]
+				return member.ChannelStatus == common.ChannelStatusEnabled && member.Enabled && member.State.Participates() &&
+					!member.TrafficPaused(now) && member.State.RuntimeProtectionUntil <= now
+			})
+			if eligible {
+				statusUpdates = append(statusUpdates, channelSmartScheduleRouteStatusUpdate(
+					key, model.ChannelSmartScheduleStatusSucceeded, "逻辑组稳定性冷却已到期，进入小流量试放",
+					nil, 0, model.ChannelSmartScheduleStabilityReleaseWeight, now,
+					&model.ChannelSmartScheduleStabilityUpdate{
+						State: model.ChannelSmartScheduleStabilityProbing, ReleaseMaxPromptTokens: policy.StabilityReleaseMaxPromptTokens,
+					},
+				))
+				continue
+			}
+		}
 		if route.State.StabilityState != "" && (!policy.StabilityEnabled || !routeStabilityAvailable) {
 			directActions = append(directActions, channelSmartScheduleRouteDirectAction{
 				key: key, currentPriority: currentPriority, currentWeight: currentWeight,

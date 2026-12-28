@@ -75,7 +75,8 @@ func setupImmediateEjectionDatabase(t *testing.T, engine string) *gorm.DB {
 		&model.Option{}, &model.Channel{}, &model.Ability{}, &model.ChannelRatioMonitor{},
 		&model.ChannelSmartScheduleRouteState{}, &model.ChannelSmartScheduleGroupPause{}, &model.ChannelSmartScheduleChannelPrimaryRule{},
 		&model.ChannelSmartScheduleModelSampleState{}, &model.ChannelMonitorRedisEffectState{},
-		&model.ChannelLogicalSmartScheduleRouteState{},
+		&model.ChannelLogicalSmartScheduleRouteState{}, &model.ChannelLogicalSmartScheduleSampleState{},
+		&model.ChannelLogicalGroup{}, &model.ChannelLogicalGroupMember{},
 	}
 	for _, table := range tables {
 		require.False(t, db.Migrator().HasTable(table), "use an empty disposable database")
@@ -237,6 +238,154 @@ func TestChannelSmartScheduleFixedOrderProtectionDatabaseMatrix(t *testing.T) {
 			var resumed model.Ability
 			require.NoError(t, db.Where(&model.Ability{ChannelId: 9201, Group: "vip", Model: "model-a"}).First(&resumed).Error)
 			assert.Equal(t, uint(1000), resumed.Weight, "returning to automatic must reactivate the saved channel rule")
+
+			// Editing an unrelated threshold must leave an automatic trial
+			// and its original request-size limit intact, just like manual mode.
+			protected, err = model.ProtectChannelSmartScheduleRouteOnShortTermFailure(9202, "vip", "model-b", now+120, "失败", "automatic")
+			require.NoError(t, err)
+			require.True(t, protected.Handled)
+			pools := []model.ChannelSmartScheduleStabilityReleasePool{{
+				Group: "vip", Model: "model-b", StabilityReleaseMaxPromptTokens: 2000,
+			}}
+			released, err = model.AdvanceExpiredChannelSmartScheduleDegradedRoutes(now+120, "automatic", pools)
+			require.NoError(t, err)
+			require.Len(t, released.Released, 1)
+			policy.ConsecutiveFailureThreshold = common.GetPointer(4)
+			_, err = model.UpdateChannelMonitorSettingsOptions(map[string]string{
+				channelMonitorSmartScheduleGroupPoliciesOption:   channelSmartScheduleTestGroupPoliciesJSON(t, policy),
+				channelMonitorSmartScheduleControlRevisionOption: "edited",
+			}, true, common.GetPointer("automatic"))
+			require.NoError(t, err)
+			var automatic model.ChannelSmartScheduleRouteState
+			require.NoError(t, db.Where("channel_id = ? AND model_name = ?", 9202, "model-b").First(&automatic).Error)
+			assert.Equal(t, model.ChannelSmartScheduleStabilityProbing, automatic.StabilityState)
+			assert.Equal(t, now+120, automatic.StabilitySince)
+			assert.Equal(t, 2000, automatic.StabilityReleaseMaxPromptTokens)
+			var probing model.Ability
+			require.NoError(t, db.Where(&model.Ability{ChannelId: 9202, Group: "vip", Model: "model-b"}).First(&probing).Error)
+			require.NotNil(t, probing.Priority)
+			assert.Zero(t, *probing.Priority)
+			assert.Equal(t, uint(10), probing.Weight)
+
+			// Reproduce the old settings cleanup, which kept the timer's
+			// successful release record but wrote degraded with no deadline.
+			require.NoError(t, db.Model(&automatic).Updates(map[string]any{
+				"stability_state": model.ChannelSmartScheduleStabilityDegraded, "stability_since": 0,
+				"stability_release_max_prompt_tokens": 0, "last_schedule_status": model.ChannelSmartScheduleStatusFailed,
+			}).Error)
+			require.NoError(t, db.Model(&model.Ability{}).Where(&model.Ability{
+				ChannelId: 9202, Group: "vip", Model: "model-b",
+			}).Update("weight", 0).Error)
+			key := model.ChannelSmartScheduleRouteKey{ChannelId: 9202, Group: "vip", Model: "model-b"}
+			expired, err := model.GetExpiredChannelSmartScheduleDegradedRoutes(now + 121)
+			require.NoError(t, err)
+			assert.NotContains(t, expired, key)
+			released, err = model.AdvanceExpiredChannelSmartScheduleDegradedRoutes(now+121, "edited", pools)
+			require.NoError(t, err)
+			assert.Empty(t, released.Released)
+			require.NoError(t, db.Model(&automatic).Update("last_schedule_status", model.ChannelSmartScheduleStatusSucceeded).Error)
+			expired, err = model.GetExpiredChannelSmartScheduleDegradedRoutes(now + 121)
+			require.NoError(t, err)
+			assert.Contains(t, expired, key)
+			released, err = model.AdvanceExpiredChannelSmartScheduleDegradedRoutes(now+121, "edited", pools)
+			require.NoError(t, err)
+			assert.Equal(t, []model.ChannelSmartScheduleRouteKey{key}, released.Released)
+			require.NoError(t, db.First(&automatic, automatic.Id).Error)
+			assert.Equal(t, model.ChannelSmartScheduleStabilityProbing, automatic.StabilityState)
+			assert.Equal(t, 2000, automatic.StabilityReleaseMaxPromptTokens)
+			assert.Equal(t, now+121, automatic.StabilitySince)
+		})
+	}
+}
+
+func TestChannelSmartScheduleLogicalStabilityReleaseDatabaseMatrix(t *testing.T) {
+	holdChannelSmartScheduleAdaptiveRefreshQueue(t)
+	for _, engine := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(engine, func(t *testing.T) {
+			db := setupImmediateEjectionDatabase(t, engine)
+			t.Setenv(model.ChannelLogicalGroupGlobalEnableEnv, "true")
+			setupChannelSmartScheduleNotificationRedis(t)
+			oldRead := common.RDBMonitorRead
+			common.RDBMonitorRead, common.RedisEnabled = common.RDBMonitorWrite, true
+			t.Cleanup(func() { common.RDBMonitorRead = oldRead })
+			group := model.ChannelLogicalGroup{Name: "trial", Status: model.ChannelLogicalGroupStatusEnabled, Revision: 3}
+			require.NoError(t, db.Create(&group).Error)
+			names := []string{"due", "protected", "pending", "excluded", "no-deadline"}
+			policy := channelSmartScheduleTestGroupPolicy(
+				"vip", channelMonitorSmartScheduleStrategyRatio, true, channelMonitorSmartScheduleApplyPriorityWeight,
+				names, 3, 80, 30,
+			)
+			policy.StabilityReleaseMaxPromptTokens = common.GetPointer(2000)
+			usePersistedChannelMonitorOptions(t, db, map[string]string{
+				channelMonitorSmartScheduleEnabledOption:       "true",
+				channelMonitorSmartScheduleGroupPoliciesOption: channelSmartScheduleTestGroupPoliciesJSON(t, policy),
+			})
+			for _, id := range []int{9301, 9302} {
+				require.NoError(t, db.Create(&model.Channel{
+					Id: id, Name: "trial", Status: common.ChannelStatusEnabled, LogicalChannelID: &group.Id,
+					Group: "vip", Models: strings.Join(names, ","), Type: constant.ChannelTypeOpenAI, Key: "trial-key",
+				}).Error)
+				require.NoError(t, db.Create(&model.ChannelLogicalGroupMember{
+					LogicalGroupID: group.Id, ChannelID: id, Weight: 1, AddressFingerprint: strings.Repeat("a", 64),
+				}).Error)
+				for _, name := range names {
+					require.NoError(t, db.Create(&model.Ability{
+						ChannelId: id, Group: "vip", Model: name, Enabled: true, Priority: common.GetPointer(int64(3)), Weight: 100,
+					}).Error)
+					require.NoError(t, db.Create(&model.ChannelSmartScheduleRouteState{
+						ChannelId: id, GroupName: "vip", ModelName: name, ParticipationSet: true, Excluded: name == "excluded", Revision: 1,
+					}).Error)
+				}
+			}
+			now := common.GetTimestamp()
+			for _, name := range names {
+				state := model.ChannelSmartScheduleRouteState{
+					ParticipationSet: true, StabilityState: model.ChannelSmartScheduleStabilityDegraded,
+					StabilityUntil: now - 1, StabilitySavedPriority: 3, StabilitySavedWeight: 100,
+				}
+				switch name {
+				case "protected":
+					state.RuntimeProtectionUntil = now + 3600
+				case "pending":
+					state.StabilityUntil = now + 3600
+				case "no-deadline":
+					state.StabilityUntil = 0
+				}
+				raw, err := common.Marshal(map[string]any{"state": state, "effective_routing_set": true})
+				require.NoError(t, err)
+				require.NoError(t, db.Create(&model.ChannelLogicalSmartScheduleRouteState{
+					LogicalGroupID: group.Id, LogicalRevision: group.Revision, GroupName: "vip", ModelName: name,
+					StateRevision: 2, StateJSON: model.ChannelSmartScheduleSamplesJSON(raw),
+				}).Error)
+			}
+			stale := getChannelMonitorSettings()
+			stale.SmartScheduleControlRevision = "stale"
+			result, err := runChannelSmartScheduleByRouteOnce(context.Background(), func(int, int) {}, false, stale, channelSmartScheduleTaskResult{})
+			require.NoError(t, err)
+			assert.Zero(t, result.Updated, "a stale settings snapshot cannot release the group")
+			_, err = runChannelSmartScheduleOnce(context.Background(), nil, false)
+			require.NoError(t, err)
+			for _, name := range names {
+				routes, err := model.GetChannelSmartScheduleRoutePool("vip", name)
+				require.NoError(t, err)
+				routes, err = model.CoalesceChannelSmartScheduleSchedulingRoutes(routes, "")
+				require.NoError(t, err)
+				require.Len(t, routes, 1)
+				route := routes[0]
+				if name != "due" {
+					assert.Equal(t, model.ChannelSmartScheduleStabilityDegraded, route.State.StabilityState, name)
+					assert.Zero(t, route.Weight, name)
+					continue
+				}
+				assert.Equal(t, model.ChannelSmartScheduleStabilityProbing, route.State.StabilityState)
+				assert.GreaterOrEqual(t, route.State.StabilitySince, now)
+				assert.Zero(t, route.State.StabilityUntil)
+				assert.Equal(t, 2000, route.State.StabilityReleaseMaxPromptTokens)
+				assert.Equal(t, int64(3), route.State.StabilitySavedPriority)
+				assert.Equal(t, uint(100), route.State.StabilitySavedWeight)
+				assert.Zero(t, route.Priority)
+				assert.Equal(t, uint(10), route.Weight)
+			}
 		})
 	}
 }

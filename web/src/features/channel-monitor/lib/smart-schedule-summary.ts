@@ -285,6 +285,11 @@ export function channelMonitorSmartScheduleRouteIsActive(
   if (route.fixed_order) {
     return route.fixed_order.eligible || route.fixed_order.active
   }
+  // Protected siblings keep the logical group identity for display even
+  // when the published candidate excludes them from member selection.
+  if (route.logical_member_ids?.includes(route.channel_id) === false) {
+    return false
+  }
   return (
     channelMonitorSmartScheduleRouteRuntimeParticipates(route) &&
     channelMonitorSmartScheduleRouteIsAvailable(route) &&
@@ -589,18 +594,26 @@ function getChannelMonitorSmartSchedulePoolRoutingSnapshot(
     recordedTopLayer.every(
       (channelId, index) => channelId === actualTopLayerChannelIds[index]
     )
-  const largestWeight = Math.max(
-    0,
-    ...actualTopLayerCandidates.map((candidate) =>
-      Math.max(0, candidate.weight)
+  // Trial traffic shares the top layer, but a trial is only a possible
+  // primary when the entire layer consists of recovering candidates.
+  const regular = actualTopLayerCandidates.filter((candidate) =>
+    candidate.routes.some(
+      (route) =>
+        channelMonitorSmartScheduleRouteRuntimeState(route).stability_state !==
+        'probing'
     )
   )
-  const largestWeightCount = actualTopLayerCandidates.filter(
+  const primaryCandidates = regular.length ? regular : actualTopLayerCandidates
+  const largestWeight = Math.max(
+    0,
+    ...primaryCandidates.map((candidate) => Math.max(0, candidate.weight))
+  )
+  const largestWeightCount = primaryCandidates.filter(
     (candidate) => Math.max(0, candidate.weight) === largestWeight
   ).length
-  const weightedPrimary = actualTopLayerCandidates.find(
+  const weightedPrimary = primaryCandidates.find(
     (candidate) =>
-      actualTopLayerCandidates.length === 1 ||
+      primaryCandidates.length === 1 ||
       (Math.max(0, candidate.weight) === largestWeight &&
         largestWeightCount === 1)
   )
@@ -611,7 +624,11 @@ function getChannelMonitorSmartSchedulePoolRoutingSnapshot(
         routes,
         decision?.actual_primary_channel_id ?? 0
       )
-    if (actualTopLayerChannelIds.includes(recordedPrimaryChannelId)) {
+    if (
+      primaryCandidates.some(
+        (candidate) => candidate.id === recordedPrimaryChannelId
+      )
+    ) {
       actualPrimaryChannelId = recordedPrimaryChannelId
     }
   }
@@ -725,7 +742,7 @@ export function placeChannelMonitorSmartScheduleRoutes(
         role = 'rate_limited'
         estimatedShare = isActualTopLayer ? (routeShare ?? 0) : 0
       } else if (
-        route.fixed_order &&
+        (route.fixed_order || route.logical_member_ids) &&
         !channelMonitorSmartScheduleRouteIsActive(route)
       ) {
         role = 'unavailable'

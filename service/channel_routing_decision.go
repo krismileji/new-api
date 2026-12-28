@@ -39,8 +39,27 @@ func skipChannelAffinityBinding(c *gin.Context, channelID int, switchOnSuccess b
 			return true
 		}
 	}
+	return ChannelRoutingSkipsAffinityBinding(c, channelID)
+}
+
+// ChannelRoutingSkipsAffinityBinding also applies to later generations on the
+// same connection. Callers retain only the flag, never the request context.
+func ChannelRoutingSkipsAffinityBinding(c *gin.Context, channelID int) bool {
 	selected, _ := common.GetContextKeyType[model.ChannelRoutingDecision](c, channelRoutingDecisionKey)
 	return selected.ChannelID == channelID && selected.SkipAffinityBinding
+}
+
+// A same-channel retry revalidates the route without running the selector.
+// Do not let a trial that began during the retry delay bind the next request.
+func MarkChannelRoutingTemporaryRetry(c *gin.Context, channelID int) {
+	if c == nil {
+		return
+	}
+	decision, _ := common.GetContextKeyType[model.ChannelRoutingDecision](c, channelRoutingDecisionKey)
+	if decision.ChannelID == channelID {
+		decision.SkipAffinityBinding = true
+		c.Set(channelRoutingDecisionKey, decision)
+	}
 }
 
 func MarkChannelRoutingConcurrencyFallback(c *gin.Context) {

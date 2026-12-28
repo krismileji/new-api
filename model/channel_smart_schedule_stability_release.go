@@ -11,7 +11,8 @@ import (
 	"gorm.io/gorm"
 )
 
-const channelSmartScheduleStabilityReleaseWeight uint = 10
+const ChannelSmartScheduleStabilityReleaseWeight uint = 10
+const channelSmartScheduleStabilityReleaseMessage = "稳定性冷却已到期，已立即进入小流量试放"
 
 type ChannelSmartScheduleStabilityReleasePool struct {
 	Group                           string
@@ -25,6 +26,37 @@ type ChannelSmartScheduleStabilityReleaseResult struct {
 	RoutingChanged bool
 }
 
+func (state *ChannelSmartScheduleRouteState) stabilityReleaseDue(now int64) bool {
+	if state.StabilityState != ChannelSmartScheduleStabilityDegraded || state.RuntimeProtectionUntil > now {
+		return false
+	}
+	if state.StabilityUntil != 0 {
+		return state.StabilityUntil > 0 && state.StabilityUntil <= now
+	}
+	// Older settings saves interrupted an already released trial without
+	// recording a new cooldown. Require the exact previous timer result,
+	// never treat an arbitrary missing deadline as permission to release.
+	return state.StabilitySince == 0 && state.RuntimeProtectionUntil == 0 &&
+		state.StabilityReleaseMaxPromptTokens == 0 && state.TemporaryTrafficKind == "" &&
+		state.StabilitySavedPriority > 0 && state.StabilitySavedWeight > 0 &&
+		state.LastScheduleTime > 0 && state.LastScheduleTime <= now &&
+		state.LastSchedulePriority == 0 && state.LastScheduleWeight == ChannelSmartScheduleStabilityReleaseWeight &&
+		state.LastScheduleStatus == ChannelSmartScheduleStatusSucceeded && state.LastScheduleError == channelSmartScheduleStabilityReleaseMessage
+}
+
+func (state *ChannelSmartScheduleRouteState) startStabilityRelease(now int64, maxPromptTokens int) {
+	state.StabilityState = ChannelSmartScheduleStabilityProbing
+	state.StabilityUntil = 0
+	state.StabilitySince = now
+	state.RuntimeProtectionUntil = 0
+	state.TemporaryTrafficKind = ""
+	state.TemporaryTrafficSince = 0
+	state.TemporaryTrafficTargetPercent = 0
+	state.ExplorationMaxPromptTokens = 0
+	state.StabilityReleaseMaxPromptTokens = maxPromptTokens
+	state.SamplingCandidate = false
+}
+
 // GetExpiredChannelSmartScheduleDegradedRoutes returns possible cooldown
 // transitions. AdvanceExpiredChannelSmartScheduleDegradedRoutes rechecks every
 // row under the control-revision and pool locks before applying the change.
@@ -33,12 +65,13 @@ func GetExpiredChannelSmartScheduleDegradedRoutes(now int64) ([]ChannelSmartSche
 		now = common.GetTimestamp()
 	}
 	var states []ChannelSmartScheduleRouteState
-	if err := DB.Select("channel_id", "group_name", "model_name").
+	if err := DB.Select("channel_id", "group_name", "model_name", "stability_state", "stability_until", "stability_since",
+		"runtime_protection_until", "stability_release_max_prompt_tokens", "temporary_traffic_kind",
+		"stability_saved_priority", "stability_saved_weight", "last_schedule_time", "last_schedule_priority",
+		"last_schedule_weight", "last_schedule_status", "last_schedule_error").
 		Where(
-			"stability_state = ? AND stability_until > ? AND stability_until <= ?",
-			ChannelSmartScheduleStabilityDegraded,
-			0,
-			now,
+			"stability_state = ? AND stability_until <= ? AND (stability_until > ? OR last_schedule_weight = ?)",
+			ChannelSmartScheduleStabilityDegraded, now, 0, ChannelSmartScheduleStabilityReleaseWeight,
 		).
 		Order("channel_id ASC, group_name ASC, model_name ASC").
 		Find(&states).Error; err != nil {
@@ -46,6 +79,9 @@ func GetExpiredChannelSmartScheduleDegradedRoutes(now int64) ([]ChannelSmartSche
 	}
 	routes := make([]ChannelSmartScheduleRouteKey, 0, len(states))
 	for _, state := range states {
+		if !state.stabilityReleaseDue(now) {
+			continue
+		}
 		routes = append(routes, channelSmartScheduleRouteKey(
 			state.ChannelId,
 			state.GroupName,
@@ -150,23 +186,23 @@ func AdvanceExpiredChannelSmartScheduleDegradedRoutes(
 		}
 
 		affectedPools := make(map[channelSmartScheduleRoutePool]struct{})
+		due := make(map[ChannelSmartScheduleRouteKey]bool)
 		for index := range states {
 			state := &states[index]
 			pool := channelSmartScheduleRoutePool{group: state.GroupName, model: state.ModelName}
-			if _, configured := specByPool[pool]; !configured ||
-				state.StabilityState != ChannelSmartScheduleStabilityDegraded ||
-				state.StabilityUntil <= 0 || state.StabilityUntil > now ||
+			if _, configured := specByPool[pool]; !configured || !state.stabilityReleaseDue(now) ||
 				!state.Participates() || channelStatusById[state.ChannelId] != common.ChannelStatusEnabled {
 				continue
 			}
-			ability := abilityByKey[channelSmartScheduleRouteKey(
-				state.ChannelId,
-				state.GroupName,
-				state.ModelName,
-			)]
+			key := channelSmartScheduleRouteKey(state.ChannelId, state.GroupName, state.ModelName)
+			ability := abilityByKey[key]
 			if ability == nil || !ability.Enabled {
 				continue
 			}
+			if state.StabilityUntil == 0 && (ability.Priority == nil || *ability.Priority != 0 || ability.Weight != 0) {
+				continue
+			}
+			due[key] = true
 			affectedPools[pool] = struct{}{}
 		}
 		if len(affectedPools) == 0 {
@@ -236,40 +272,26 @@ func AdvanceExpiredChannelSmartScheduleDegradedRoutes(
 		for index := range states {
 			state := &states[index]
 			pool := channelSmartScheduleRoutePool{group: state.GroupName, model: state.ModelName}
-			spec, configured := specByPool[pool]
-			if !configured || state.StabilityState != ChannelSmartScheduleStabilityDegraded ||
-				state.StabilityUntil <= 0 || state.StabilityUntil > now ||
-				!state.Participates() || channelStatusById[state.ChannelId] != common.ChannelStatusEnabled {
-				continue
-			}
 			key := channelSmartScheduleRouteKey(state.ChannelId, state.GroupName, state.ModelName)
-			ability := abilityByKey[key]
-			if ability == nil || !ability.Enabled {
+			if !due[key] {
 				continue
 			}
+			spec := specByPool[pool]
+			ability := abilityByKey[key]
 			if state.Revision == math.MaxInt64 {
 				return errors.New("智能调度路由修订号已达上限")
 			}
-			state.StabilityState = ChannelSmartScheduleStabilityProbing
-			state.StabilityUntil = 0
-			state.StabilitySince = now
-			state.RuntimeProtectionUntil = 0
-			state.TemporaryTrafficKind = ""
-			state.TemporaryTrafficSince = 0
-			state.TemporaryTrafficTargetPercent = 0
-			state.ExplorationMaxPromptTokens = 0
-			state.StabilityReleaseMaxPromptTokens = spec.StabilityReleaseMaxPromptTokens
-			state.SamplingCandidate = false
+			state.startStabilityRelease(now, spec.StabilityReleaseMaxPromptTokens)
 			state.LastScheduleStatus = ChannelSmartScheduleStatusSucceeded
-			state.LastScheduleError = "稳定性冷却已到期，已立即进入小流量试放"
+			state.LastScheduleError = channelSmartScheduleStabilityReleaseMessage
 			state.LastScheduleScoreDetails = ""
 			state.LastSchedulePriority = 0
-			state.LastScheduleWeight = channelSmartScheduleStabilityReleaseWeight
+			state.LastScheduleWeight = ChannelSmartScheduleStabilityReleaseWeight
 			state.LastScheduleTime = now
 			state.Revision++
 
 			priority := int64(0)
-			weight := channelSmartScheduleStabilityReleaseWeight
+			weight := ChannelSmartScheduleStabilityReleaseWeight
 			if ability.Priority == nil || abilityPriority(*ability) != priority || ability.Weight != weight {
 				if err := updateAbilitySmartSchedulePriorityWeightTx(tx, key, &priority, &weight); err != nil {
 					return err

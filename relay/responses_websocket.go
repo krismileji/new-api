@@ -132,6 +132,7 @@ type responsesWSSession struct {
 	lockedKeyIndex  int
 	lockedContext   map[appconstant.ContextKey]any
 	lockedRoute     dto.AdvancedCustomRoute
+	lockedSkipBind  bool
 }
 
 func ResponsesWebSocketHelper(c *gin.Context, client *websocket.Conn, runner ResponsesWSRequestRunner) *types.NewAPIError {
@@ -339,9 +340,19 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 	}
 	service.GetChannelConstraints(c).AddFilter(appdto.ChannelFilter{Kind: appdto.FilterRequestPath, RequestPath: c.Request.URL.Path})
 
-	if s.lockedChannelID != 0 {
+	initialChannelID := s.lockedChannelID
+	reusingConnection := initialChannelID != 0
+	if reusingConnection {
 		if apiErr = s.restoreConnectionContext(c, modelName); apiErr != nil {
 			return apiErr
+		}
+		if _, pinned, _ := service.GetChannelConstraints(c).ResolvedPin(); !pinned && !s.lockedSkipBind {
+			// Each generation has a fresh request context. Snapshot the current
+			// binding for conditional writeback without reselecting the socket.
+			group := common.GetContextKeyString(c, appconstant.ContextKeyUsingGroup)
+			if group == "auto" || group == s.lockedGroup {
+				service.GetPreferredChannelByAffinity(c, modelName, group)
+			}
 		}
 		info = relaycommon.GenRelayInfoResponses(c, &create.Request)
 		info.IsStream = true
@@ -391,6 +402,9 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			if apiErr != nil {
 				return apiErr
 			}
+			if initialChannelID == 0 {
+				initialChannelID = channel.Id
+			}
 			if info == nil {
 				info = relaycommon.GenRelayInfoResponses(c, &create.Request)
 				info.IsStream = true
@@ -437,6 +451,8 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				service.RecordPolicyFailure(c, channel.Id, apiErr, decision)
 				service.ProcessChannelError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, info.ApiKey, channel.GetAutoBan()), apiErr, info)
 				if decision.Action == "retry" {
+					retry.IsRetry = true
+					retry.SelectionOptions.ExcludedChannelIds = append(retry.SelectionOptions.ExcludedChannelIds, channel.Id)
 					attempt.finish()
 					attempt = nil
 					continue
@@ -454,6 +470,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				return types.NewError(err, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
 			}
 			s.lockedModel, s.lockedChannelID, s.lockedGroup = modelName, channel.Id, info.UsingGroup
+			s.lockedSkipBind = service.ChannelRoutingSkipsAffinityBinding(c, channel.Id)
 			s.lockedKey, s.lockedKeyIndex = info.ApiKey, info.ChannelMultiKeyIndex
 			s.lockedRoute, _ = connectionOtherSettings(c, channel).AdvancedCustom.MatchPathForModel(c.Request.URL.Path, modelName)
 			s.lockedContext = make(map[appconstant.ContextKey]any)
@@ -628,10 +645,6 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				}
 				stages.SocketFrame(incoming.body, true)
 				if strings.HasPrefix(event.Type, "response.") {
-					if !accepted {
-						// Like HTTP, bind the session only once upstream accepted the request.
-						service.RecordChannelAffinity(c, s.lockedChannelID)
-					}
 					accepted = true
 					if event.Response != nil && event.Response.ID != "" {
 						responseID = event.Response.ID
@@ -658,6 +671,15 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
 				state.terminal = terminalOf(incoming)
 				ConsumeResponsesQuota(c, info, accumulator.Finish())
+				if stopErr == nil && (event.Type == "response.completed" || event.Type == "response.done") &&
+					info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCompleted) {
+					service.MarkRequestPolicySuccess(c, info.StreamStatus)
+					if reusingConnection {
+						service.RecordLockedChannelAffinity(c, s.lockedChannelID)
+					} else {
+						service.RecordChannelAffinity(c, initialChannelID)
+					}
+				}
 				return nil
 			}
 			if stopErr == nil {
@@ -1230,6 +1252,17 @@ func selectResponsesWSChannel(c *gin.Context, modelName string, retryParam *serv
 		constraints.AddFilter(appdto.ChannelFilter{Kind: appdto.FilterResponsesWebSocket})
 	}
 	channel, _, selectErr := service.SelectChannelForRequest(c, modelName, retryParam)
+	if selectErr != nil && selectErr.NoAvailableChannel && retryParam.IsRetry && retryParam.SelectionOptions.HasExcludedChannels() &&
+		!(retryParam.TokenGroup == "auto" && common.GetContextKeyBool(c, appconstant.ContextKeyTokenCrossGroupRetry)) {
+		// All dials in this round failed. Restart at the best available layer
+		// without resetting the caller's retry budget or reapplying affinity.
+		retryParam.SelectionOptions.ExcludedChannelIds = nil
+		nextRound := *retryParam
+		nextRound.SetRetry(0)
+		if selected, _, err := service.CacheGetRandomSatisfiedChannel(&nextRound); err == nil && selected != nil {
+			channel, selectErr = selected, nil
+		}
+	}
 	if selectErr != nil {
 		message := selectErr.Message
 		if selectErr.MessageID != "" {

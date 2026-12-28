@@ -258,8 +258,8 @@ func TestAdaptiveRefreshTreatsLogicalMembersAsOneSharedSubject(t *testing.T) {
 	assert.Equal(t, physicalStatesBefore, physicalStatesAfter)
 }
 
-func TestFullSchedulePreservesRuntimeOverlayAndQueuesOnePoolReplay(t *testing.T) {
-	db := setupChannelMonitorControllerTestDB(t)
+func holdChannelSmartScheduleAdaptiveRefreshQueue(t *testing.T) {
+	t.Helper()
 	require.Eventually(t, func() bool {
 		channelSmartScheduleAdaptiveRefreshQueue.Lock()
 		defer channelSmartScheduleAdaptiveRefreshQueue.Unlock()
@@ -275,6 +275,11 @@ func TestFullSchedulePreservesRuntimeOverlayAndQueuesOnePoolReplay(t *testing.T)
 		channelSmartScheduleAdaptiveRefreshQueue.pending = make(map[channelSmartScheduleAdaptiveRefreshEvent]struct{})
 		channelSmartScheduleAdaptiveRefreshQueue.Unlock()
 	})
+}
+
+func TestFullSchedulePreservesRuntimeOverlayAndQueuesOnePoolReplay(t *testing.T) {
+	db := setupChannelMonitorControllerTestDB(t)
+	holdChannelSmartScheduleAdaptiveRefreshQueue(t)
 
 	policy := channelSmartScheduleTestGroupPolicy(
 		"vip", channelMonitorSmartScheduleStrategyFirstToken, true,

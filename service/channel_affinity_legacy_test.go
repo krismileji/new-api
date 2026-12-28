@@ -9,8 +9,12 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/cachex"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
+	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -34,7 +38,7 @@ func TestUnavailableAffinityBindingOnlyBlocksExplicitStrictMode(t *testing.T) {
 			setting.Rules = []operation_setting.ChannelAffinityRule{rule}
 			key := buildChannelAffinityCacheKeySuffix(rule, "legacy-affinity-model", "default", t.Name())
 			cache := getChannelAffinityCache()
-			require.NoError(t, cache.SetWithTTL(key, 999999, time.Minute))
+			require.NoError(t, cache.SetWithTTL(key, cachex.VersionedID{ID: 999999}, time.Minute))
 			t.Cleanup(func() { _, err := cache.DeleteMany([]string{key}); assert.NoError(t, err) })
 			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 			ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
@@ -113,7 +117,7 @@ func TestFixedOrderPreservesHealthySessionAffinity(t *testing.T) {
 				setting.Rules = []operation_setting.ChannelAffinityRule{rule}
 				if tc.bound != 0 {
 					key := buildChannelAffinityCacheKeySuffix(rule, "model-a", "vip", t.Name())
-					require.NoError(t, cache.SetWithTTL(key, tc.bound, time.Minute))
+					require.NoError(t, cache.SetWithTTL(key, cachex.VersionedID{ID: tc.bound}, time.Minute))
 					t.Cleanup(func() { _, err := cache.DeleteMany([]string{key}); assert.NoError(t, err) })
 				}
 				ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
@@ -217,6 +221,167 @@ func TestFixedOrderProtectedSelectionsDoNotBindSession(t *testing.T) {
 				require.Nil(t, selectionErr)
 				require.NotNil(t, selected)
 				assert.Equal(t, healthy, selected.Id)
+			})
+		}
+	}
+}
+
+func TestSessionAffinityHandoff(t *testing.T) {
+	const primary, backup = 2292, 2293
+	setting := setupFixedOrderSessionAffinity(t, "")
+	setting.KeepOnChannelDisabled = true
+	original := getChannelAffinityCache()
+	t.Cleanup(func() { channelAffinityCache = original })
+	server := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { require.NoError(t, client.Close()) })
+	shared := cachex.NewVersionedIDCache(cachex.HybridCacheConfig[cachex.VersionedID]{
+		Namespace: cachex.Namespace(channelAffinityCacheNamespace), Redis: client,
+	})
+	t.Run("redis/legacy integer reader and writer", func(t *testing.T) {
+		legacy := cachex.NewHybridCache[int](cachex.HybridCacheConfig[int]{
+			Namespace: cachex.Namespace(channelAffinityCacheNamespace), Redis: client, RedisCodec: cachex.IntCodec{},
+		})
+		key := t.Name()
+		require.NoError(t, legacy.SetWithTTL(key, primary, time.Minute))
+		old, found, err := shared.Get(key)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, primary, old.ID)
+		next := cachex.VersionedID{ID: backup, Version: common.GetUUID()}
+		changed, err := shared.CompareAndSwap(key, old, next, time.Minute)
+		require.NoError(t, err)
+		require.True(t, changed)
+		id, found, err := legacy.Get(key)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, backup, id)
+		require.NoError(t, legacy.SetWithTTL(key, primary, time.Minute))
+		changed, err = shared.CompareAndSwap(key, next, cachex.VersionedID{}, 0)
+		require.NoError(t, err)
+		assert.False(t, changed)
+		updated, found, err := shared.Get(key)
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.Equal(t, old, updated)
+	})
+	for _, store := range []struct {
+		name  string
+		cache *cachex.VersionedIDCache
+	}{{"memory", original}, {"redis", shared}} {
+		channelAffinityCache = store.cache
+		for _, tc := range []struct {
+			name                            string
+			strict, switchOff, failedRelay  bool
+			primaryFirst, roundTrip, cooled bool
+			end                             relaycommon.StreamEndReason
+			noEvent                         bool
+			want                            int
+		}{
+			{name: "older request finishes after handoff", want: backup},
+			{name: "overlapping first requests", strict: true, want: backup},
+			{name: "degraded first request completes first", strict: true, primaryFirst: true, want: backup},
+			{name: "429 starts before completion", strict: true, cooled: true, want: backup},
+			{name: "two handoffs return to primary", roundTrip: true, want: primary},
+			{name: "keep previous binding", switchOff: true, want: primary},
+			{name: "stream timed out after HTTP 200", end: relaycommon.StreamEndReasonTimeout, want: primary},
+			{name: "EOF before required terminal", end: relaycommon.StreamEndReasonEOF, want: primary},
+			{name: "empty stream", end: relaycommon.StreamEndReasonDone, noEvent: true, want: primary},
+			{name: "normal DONE marker", end: relaycommon.StreamEndReasonDone, want: backup},
+			{name: "relay stopped after HTTP 200", failedRelay: true, want: primary},
+		} {
+			t.Run(store.name+"/"+tc.name, func(t *testing.T) {
+				mode := "prefer"
+				if tc.strict {
+					mode = "strict"
+				}
+				setting.SwitchOnSuccess = !tc.switchOff
+				rule := operation_setting.ChannelAffinityRule{
+					Name: t.Name(), ModelRegex: []string{"^model-a$"}, SessionMode: mode, IncludeRuleName: true,
+					KeySources: []operation_setting.ChannelAffinityKeySource{{Type: "request_header", Key: "X-Session"}},
+				}
+				setting.Rules = []operation_setting.ChannelAffinityRule{rule}
+				key := buildChannelAffinityCacheKeySuffix(rule, "model-a", "vip", t.Name())
+				t.Cleanup(func() { _, err := store.cache.DeleteMany([]string{key}); assert.NoError(t, err) })
+				if !tc.strict {
+					require.NoError(t, store.cache.SetWithTTL(key, cachex.VersionedID{ID: primary}, time.Minute))
+				}
+				selectRequest := func(want int) *gin.Context {
+					t.Helper()
+					c, _ := gin.CreateTestContext(httptest.NewRecorder())
+					c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+					c.Request.Header.Set("X-Session", t.Name())
+					ch, group, err := SelectChannelForRequest(c, "model-a", &RetryParam{
+						Ctx: c, TokenGroup: "vip", ModelName: "model-a", RequestPath: c.Request.URL.Path,
+						SelectionOptions: ChannelSelectionOptionsForRequest(c, 0),
+					})
+					require.Nil(t, err)
+					require.NotNil(t, ch)
+					require.Equal(t, want, ch.Id)
+					c.Set("channel_id", ch.Id)
+					RequestPolicy(c).BeginAttempt(ch, group)
+					return c
+				}
+				changeHealth := func(id int, state string) {
+					t.Helper()
+					require.NoError(t, model.DB.Model(&model.ChannelSmartScheduleRouteState{}).
+						Where("channel_id = ?", id).Update("stability_state", state).Error)
+				}
+				changeHealth(primary, "")
+				older := selectRequest(primary)
+				if tc.cooled {
+					StartChannelRateLimitCooldown(primary, "model-a", 120)
+					t.Cleanup(ClearChannelRateLimitCooldowns)
+				} else {
+					changeHealth(primary, model.ChannelSmartScheduleStabilityDegraded)
+				}
+				newer := selectRequest(backup)
+				if tc.primaryFirst || tc.cooled {
+					MarkRequestPolicySuccess(older, nil)
+					RecordChannelAffinity(older, primary)
+					_, found, err := store.cache.Get(key)
+					require.NoError(t, err)
+					require.False(t, found, "a route lost eligibility while the request was in flight")
+				}
+				if tc.roundTrip {
+					// Two requests saw A and took B. One is still in flight
+					// when a third request moves the binding from B back to A.
+					first := selectRequest(backup)
+					MarkRequestPolicySuccess(first, nil)
+					RecordChannelAffinity(first, backup)
+					changeHealth(primary, "")
+					selectRequest(backup)
+					changeHealth(backup, model.ChannelSmartScheduleStabilityDegraded)
+					back := selectRequest(primary)
+					MarkRequestPolicySuccess(back, nil)
+					RecordChannelAffinity(back, primary)
+					changeHealth(backup, "")
+					assert.False(t, ClearCurrentChannelAffinityCache(older))
+				}
+				if tc.end != "" {
+					stream := relaycommon.NewStreamStatus()
+					stream.RequireTerminal()
+					if tc.noEvent {
+						stream.MarkNoEvent("", 0)
+					}
+					stream.SetEndReason(tc.end, nil)
+					MarkRequestPolicySuccess(newer, stream)
+				} else if !tc.failedRelay {
+					MarkRequestPolicySuccess(newer, nil)
+				}
+				RecordChannelAffinity(newer, backup)
+				bound, found, err := store.cache.Get(key)
+				require.NoError(t, err)
+				require.True(t, found)
+				require.Equal(t, tc.want, bound.ID)
+				if tc.want == backup {
+					MarkRequestPolicySuccess(older, nil)
+					RecordChannelAffinity(older, primary)
+					assert.False(t, ClearCurrentChannelAffinityCache(older))
+					selectRequest(backup)
+					changeHealth(primary, "")
+					selectRequest(backup)
+				}
 			})
 		}
 	}

@@ -12,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/cachex"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/gin-gonic/gin"
@@ -175,7 +176,7 @@ func TestStrictLogicalAffinity(t *testing.T) {
 		} {
 			t.Run(fmt.Sprintf("cache=%t/%s", cached, tc.name), func(t *testing.T) {
 				key := buildChannelAffinityCacheKeySuffix(rule, "model-a", "vip", t.Name())
-				require.NoError(t, cache.SetWithTTL(key, 9801, time.Minute))
+				require.NoError(t, cache.SetWithTTL(key, cachex.VersionedID{ID: 9801}, time.Minute))
 				t.Cleanup(func() { _, err := cache.DeleteMany([]string{key}); assert.NoError(t, err) })
 				ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 				ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)

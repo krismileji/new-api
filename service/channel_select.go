@@ -398,7 +398,9 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 	usingGroup := retry.TokenGroup
 	var channel *model.Channel
 	var selectGroup string
-	if retry.GetRetry() == 0 {
+	// A group transition can reset the retry counter. Only the original
+	// selection may read the binding used for conditional writeback.
+	if !retry.IsRetry && retry.GetRetry() == 0 {
 		if preferredChannelID, found := GetPreferredChannelByAffinity(c, modelName, usingGroup); found {
 			var affinityTemporarilyUnavailable bool
 			channel, selectGroup, affinityTemporarilyUnavailable = selectSessionAffinity(c, modelName, usingGroup, preferredChannelID, retry.SelectionOptions)

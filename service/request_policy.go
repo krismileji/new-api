@@ -49,8 +49,12 @@ type RequestPolicyState struct {
 	RuleName          string
 	Successful        bool
 	OutcomeRecorded   bool
-	mu                sync.Mutex
-	events            []PolicyEvent
+
+	// Non-streaming Responses can report an incomplete result with HTTP 200.
+	ResponseIncomplete bool
+
+	mu     sync.Mutex
+	events []PolicyEvent
 }
 
 func RequestPolicy(c *gin.Context) *RequestPolicyState {
@@ -91,6 +95,7 @@ func (s *RequestPolicyState) BeginAttempt(channel *model.Channel, group string) 
 	s.Attempts++
 	s.Successful = false
 	s.OutcomeRecorded = false
+	s.ResponseIncomplete = false
 	s.SelectedGroup = group
 	s.AddEvent(PolicyEvent{ChannelID: channel.Id, Decision: PolicyDecision{Action: "attempt", Reason: "channel_selected", Source: "routing"}})
 }
@@ -153,9 +158,17 @@ func MarkRequestPolicySuccess(c *gin.Context, stream *relaycommon.StreamStatus) 
 		return
 	}
 	state.OutcomeRecorded = true
-	state.Successful = stream == nil || stream.IsNormalEnd() && !stream.HasErrors() && (stream.ResponseOutcome() == "" || stream.ResponseOutcome() == "completed")
+	state.Successful = !state.ResponseIncomplete
+	if stream != nil {
+		outcome := stream.OutcomeSnapshot()
+		completed := outcome.Response == relaycommon.ResponseOutcomeCompleted ||
+			outcome.Response == relaycommon.ResponseOutcomeUnknown && (!outcome.ExpectsTerminal || outcome.EndReason == relaycommon.StreamEndReasonDone)
+		state.Successful = state.Successful && completed && stream.IsNormalEnd() && !outcome.HasErrors && !stream.EndedWithoutEvent()
+	}
 	decision := PolicyDecision{Action: "success", Reason: "request_completed", Source: "upstream"}
-	if !state.Successful {
+	if state.ResponseIncomplete {
+		decision = PolicyDecision{Action: "stop", Reason: "上游响应未完成", Source: "upstream"}
+	} else if !state.Successful {
 		decision = PolicyDecision{Action: "stop", Reason: "stream_not_successful", Source: "system"}
 	}
 	channelID := 0

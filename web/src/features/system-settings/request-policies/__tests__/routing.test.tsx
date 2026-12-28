@@ -231,6 +231,7 @@ it('editing a rule and retries saves one draft without dropping transforms or ex
     session_mode: 'strict',
     skip_retry_on_failure: false,
     include_using_group: false,
+    include_model_name: false,
     param_override_template: { temperature: 0 },
     future_field: { retained: true },
   })
@@ -535,7 +536,7 @@ it('switches a rule between inheritance and override while preserving other rule
   expect(savedRules[1]).toEqual(second)
 })
 
-it('a new blank rule inherits the global default', async () => {
+it('a new blank rule inherits the global default and scopes affinity to the model', async () => {
   show()
   await userEvent.click(await screen.findByRole('button', { name: 'Add Rule' }))
   await userEvent.click(screen.getByRole('menuitem', { name: 'Blank Rule' }))
@@ -544,6 +545,11 @@ it('a new blank rule inherits the global default', async () => {
       name: 'Session behavior',
     })
   ).toHaveValue('inherit')
+  const dialog = within(screen.getByRole('dialog'))
+  await userEvent.click(
+    dialog.getByRole('button', { name: /Advanced Settings/ })
+  )
+  expect(dialog.getByRole('switch', { name: 'Include Model' })).toBeChecked()
 })
 
 it('refreshing settings preserves unsaved rule and retry edits', async () => {
@@ -907,7 +913,7 @@ it('cancelling deletion from the rule menu leaves the rule in the draft', async 
   expect(api.patch).not.toHaveBeenCalled()
 })
 
-it('the empty state can fill templates without saving them to the server', async () => {
+it('filling an empty draft only sends model-scoped templates after saving', async () => {
   currentOptions['channel_affinity_setting.rules'] = '[]'
   show()
   const panel = await screen.findByRole('tabpanel', { name: 'Visual' })
@@ -919,6 +925,51 @@ it('the empty state can fill templates without saving them to the server', async
   expect(screen.getByRole('table')).toHaveTextContent('claude cli trace')
   expect(screen.queryByText('No rules yet')).not.toBeInTheDocument()
   expect(api.patch).not.toHaveBeenCalled()
+  await userEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+  await waitFor(() => expect(api.patch).toHaveBeenCalledTimes(1))
+  const rules = JSON.parse(currentOptions['channel_affinity_setting.rules'])
+  const defaults = {
+    session_mode: 'inherit',
+    skip_retry_on_failure: false,
+    include_using_group: true,
+    include_model_name: true,
+    include_rule_name: true,
+  }
+  expect(rules).toMatchObject([
+    { ...defaults, name: 'codex cli trace' },
+    { ...defaults, name: 'claude cli trace' },
+  ])
+})
+
+it('appended CLI templates follow global mode changes without altering custom session rules', async () => {
+  currentOptions['channel_affinity_setting.session_mode'] = 'strict'
+  show()
+  await userEvent.click(
+    await screen.findByRole('button', { name: 'Fill Templates' })
+  )
+  await userEvent.click(
+    within(screen.getByRole('alertdialog')).getByRole('button', {
+      name: 'Continue',
+    })
+  )
+  for (const name of [/codex cli trace/, /claude cli trace/]) {
+    expect(screen.getByRole('row', { name })).toHaveTextContent(
+      'Require the original channel'
+    )
+  }
+  await userEvent.click(
+    screen.getByRole('radio', { name: 'Do not keep sessions' })
+  )
+  for (const name of [/codex cli trace/, /claude cli trace/]) {
+    expect(screen.getByRole('row', { name })).toHaveTextContent(
+      'Do not keep sessions'
+    )
+  }
+  await userEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+  await waitFor(() => expect(api.patch).toHaveBeenCalledTimes(1))
+  expect(
+    JSON.parse(currentOptions['channel_affinity_setting.rules'])[0]
+  ).toEqual(JSON.parse(options['channel_affinity_setting.rules'])[0])
 })
 
 it('long rule fields stay in a keyboard-scrollable table and reveal the full name on focus', async () => {

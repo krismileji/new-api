@@ -148,9 +148,15 @@ func ObserveResponsesOutcome(info *relaycommon.RelayInfo, event *dto.ResponsesSt
 			reason = event.Response.IncompleteDetails.Reason
 		}
 		info.StreamStatus.MarkIncomplete(reason)
-	case event.Type == "response.cancelled" || event.Type == "response.canceled" || responseStatus == "cancelled":
+	case event.Type == "response.cancelled" || event.Type == "response.canceled" || responseStatus == "cancelled" || responseStatus == "canceled":
 		info.StreamStatus.MarkCancelled()
-	case event.Type == "response.completed" || event.Type == "response.done" || responseStatus == "completed":
+	case event.Type == "response.completed" || event.Type == "response.done":
+		// The terminal event implies success only when the provider omits
+		// status. An explicit unfinished or invalid status takes precedence.
+		if event.Response != nil && len(event.Response.Status) > 0 && responseStatus != "completed" {
+			info.StreamStatus.MarkIncomplete("")
+			return
+		}
 		info.StreamStatus.MarkCompleted()
 	}
 }

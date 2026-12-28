@@ -386,7 +386,7 @@ func TestUpdateChannelMonitorSettingsOptionsCommitsWithTemporaryTrafficCleanup(t
 	assert.Equal(t, uint(10), ability.Weight)
 }
 
-func TestUpdateChannelMonitorSettingsOptionsReturnsStabilityProbeToDegradedState(t *testing.T) {
+func TestUpdateChannelMonitorSettingsOptionsKeepsStabilityProbe(t *testing.T) {
 	db := setupChannelMonitorOptionTestDB(t, `{"vip":1}`, `{}`)
 	require.NoError(t, db.Create(&Option{Key: "test-setting", Value: "old"}).Error)
 	common.OptionMapRWMutex.Lock()
@@ -417,15 +417,15 @@ func TestUpdateChannelMonitorSettingsOptionsReturnsStabilityProbeToDegradedState
 
 	var state ChannelSmartScheduleRouteState
 	require.NoError(t, db.Where("channel_id = ?", 1).First(&state).Error)
-	assert.Equal(t, ChannelSmartScheduleStabilityDegraded, state.StabilityState)
-	assert.Zero(t, state.StabilitySince)
+	assert.Equal(t, ChannelSmartScheduleStabilityProbing, state.StabilityState)
+	assert.Equal(t, int64(100), state.StabilitySince)
 	assert.Equal(t, int64(80), state.StabilitySavedPriority)
 	assert.Equal(t, uint(40), state.StabilitySavedWeight)
-	assert.Zero(t, state.StabilityReleaseMaxPromptTokens)
+	assert.Equal(t, 1234, state.StabilityReleaseMaxPromptTokens)
 	var ability Ability
 	require.NoError(t, db.Where("channel_id = ?", 1).First(&ability).Error)
 	assert.Zero(t, abilityPriority(ability))
-	assert.Zero(t, ability.Weight)
+	assert.Equal(t, uint(10), ability.Weight)
 }
 
 func TestUpdateChannelMonitorSettingsOptionsReappliesActiveManualPrimary(t *testing.T) {

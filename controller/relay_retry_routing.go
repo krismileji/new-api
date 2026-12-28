@@ -212,9 +212,12 @@ func (routing *relayRetryRouting) eligibleSameChannel(retryParam *service.RetryP
 	}
 	options := retryParam.SelectionOptions
 	options.ExcludedChannelIds = append(slices.Clone(options.ExcludedChannelIds), routing.excludedOrder...)
-	eligible, trial := model.ChannelSmartScheduleSameChannelRetryEligibility(group, retryParam.ModelName, channelID, retryParam.RequestPath, options)
-	if !eligible || (trial && service.ChannelRateLimitCooldownUntilMatching(channelID, retryParam.ModelName) > 0) {
+	eligible, temporary := model.ChannelSmartScheduleSameChannelRetryEligibility(group, retryParam.ModelName, channelID, retryParam.RequestPath, options)
+	if !eligible || (temporary && service.ChannelRateLimitCooldownUntilMatching(channelID, retryParam.ModelName) > 0) {
 		return nil
+	}
+	if temporary {
+		service.MarkChannelRoutingTemporaryRetry(retryParam.Ctx, channelID)
 	}
 	return channel
 }

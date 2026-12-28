@@ -3,6 +3,7 @@ package model
 import (
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"sort"
 	"strings"
@@ -31,7 +32,6 @@ type channelSmartScheduleCachedRoute struct {
 	officialWeight                  uint
 	officialInherited               bool
 	participates                    bool
-	skipAffinityBinding             bool // request-local fixed-order projection only
 	trafficPausedUntil              int64
 	temporaryTrafficKind            string
 	temporaryTrafficSince           int64
@@ -514,18 +514,108 @@ func prepareChannelSmartScheduleCachedRoutes(
 			allowDegradedFallback,
 		)
 	}
-	routes = filterChannelSmartScheduleParticipatingCachedRoutes(
-		routes, group, selectionModelName, trafficPolicy,
-	)
-	routes = filterChannelSmartScheduleStableCachedRoutes(
-		routes, group, selectionModelName, trafficPolicy, allowDegradedFallback,
-	)
-	routes = applyChannelSmartScheduleFixedOrder(routes, logicalChannelRuntimeCache, pool, trafficPolicy, nil)
-	routes = filterChannelSmartScheduleRequestLimits(routes, options)
+	routes, _ = projectChannelSmartScheduleTraffic(routes, logicalChannelRuntimeCache, pool, trafficPolicy, options, allowDegradedFallback, nil)
 	if managedPool {
 		routes = bestChannelSmartScheduleDegradedRoute(routes, common.GetTimestamp())
 	}
 	return routes
+}
+
+// Return the request's candidates and the pool distribution before size limits.
+// Manual orders discard stale exploration limits as part of their projection.
+// Automatic trials must share their budget only with other eligible traffic.
+func projectChannelSmartScheduleTraffic(
+	candidates []channelSmartScheduleCachedRoute, runtime *LogicalChannelRuntimeSnapshot,
+	pool channelSmartScheduleRoutePool, policy *channelSmartScheduleTrafficPolicy,
+	options ChannelSelectionOptions, allowDegradedFallback bool, statuses map[int]ChannelSmartScheduleFixedOrderStatus,
+) (routes, distribution []channelSmartScheduleCachedRoute) {
+	candidates = filterChannelSmartScheduleParticipatingCachedRoutes(candidates, pool.group, pool.model, policy)
+	candidates = filterChannelSmartScheduleStableCachedRoutes(candidates, pool.group, pool.model, policy, allowDegradedFallback)
+	if order := policy.fixedOrder(pool); order != nil {
+		distribution = applyChannelSmartScheduleFixedOrder(candidates, runtime, pool, policy, order, statuses)
+		return filterChannelSmartScheduleRequestLimits(distribution, options), distribution
+	}
+	routes = filterChannelSmartScheduleRequestLimits(candidates, options)
+	if len(candidates) < 2 || !policy.managesPool(pool.group, pool.model) {
+		return routes, candidates
+	}
+	for i := range candidates {
+		if candidates[i].stabilityState != ChannelSmartScheduleStabilityProbing {
+			continue
+		}
+		now := common.GetTimestamp()
+		// Priority retries keep the original layers. Moving a P0 trial out
+		// of a retry layer could leave only zero-weight degraded routes.
+		if !allowDegradedFallback {
+			routes = applyChannelSmartScheduleRecoveryTraffic(routes, now)
+			if len(routes) == len(candidates) {
+				return routes, routes
+			}
+		}
+		return routes, applyChannelSmartScheduleRecoveryTraffic(candidates, now)
+	}
+	return routes, candidates
+}
+
+// A released route is stored at P0/W10. Give all recovery trials together
+// one percent of the first healthy layer, even in a priority-based pool.
+// Never change the published routes or the weights inside a logical group.
+func applyChannelSmartScheduleRecoveryTraffic(routes []channelSmartScheduleCachedRoute, now int64) []channelSmartScheduleCachedRoute {
+	var highest int64
+	var total float64
+	healthy, trials := 0, 0
+	for i := range routes {
+		route := &routes[i]
+		switch route.stabilityState {
+		case ChannelSmartScheduleStabilityProbing:
+			trials++
+		case "":
+			if route.manualPrimaryUntil > now {
+				return routes
+			}
+			priority, weight := channelSmartScheduleCachedRouteRouting(*route, true)
+			if healthy == 0 || priority > highest {
+				highest, total, healthy = priority, 0, 0
+			}
+			if priority == highest {
+				total += float64(weight)
+				healthy++
+			}
+		}
+	}
+	if trials == 0 || healthy == 0 {
+		return routes
+	}
+	// Preserve uniform selection for an all-zero layer. Otherwise zero stays
+	// zero. Bound the scaled sum below the picker's integer limit, leaving
+	// room for rounding and a positive slot for even the smallest weight.
+	uniform := total == 0
+	if uniform {
+		total = float64(healthy)
+	}
+	trialWeight := min(total, float64(math.MaxInt/200/trials))
+	scale := 99 * float64(trials) * trialWeight / total
+	projected := slices.Clone(routes)
+	for i := range projected {
+		route := &projected[i]
+		priority, weight := channelSmartScheduleCachedRouteRouting(*route, true)
+		switch {
+		case route.stabilityState == ChannelSmartScheduleStabilityProbing:
+			weight = uint(trialWeight)
+		case route.stabilityState == "" && priority == highest:
+			if uniform {
+				weight = 1
+			}
+			if weight > 0 {
+				weight = max(1, uint(float64(weight)*scale+0.5))
+			}
+		default:
+			continue
+		}
+		route.priority, route.weight = highest, weight
+		route.logicalPriority, route.logicalWeight = highest, weight
+	}
+	return projected
 }
 
 // Published routes are immutable. Reuse an unchanged slice (or a prefix)

@@ -47,6 +47,12 @@ func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	if oaiError := responsesResponse.GetOpenAIError(); oaiError != nil && (oaiError.Type != "" || oaiError.Message != "" || oaiError.Code != nil) {
 		return nil, normalizeModelCapacityError(types.WithOpenAIError(*oaiError, resp.StatusCode))
 	}
+	// A valid HTTP response can describe an unfinished generation. Forward
+	// it unchanged, but do not treat it as a successful channel handoff.
+	if len(responsesResponse.Status) > 0 {
+		var status string
+		service.RequestPolicy(c).ResponseIncomplete = common.Unmarshal(responsesResponse.Status, &status) != nil || status != "completed"
+	}
 
 	info.ObserveResponseModel(responsesResponse.Model)
 	responseBody = rewriteSGLangResponsesCreatedAt(info, responseBody, "created_at", responsesResponse.CreatedAt)

@@ -270,11 +270,12 @@ type ChannelSmartScheduleExplorationClearResult struct {
 }
 
 type ChannelSmartScheduleStabilityUpdate struct {
-	State         string
-	Until         int64
-	Since         int64
-	SavedPriority int64
-	SavedWeight   uint
+	State                  string
+	Until                  int64
+	Since                  int64
+	SavedPriority          int64
+	SavedWeight            uint
+	ReleaseMaxPromptTokens int
 }
 
 type ChannelSmartScheduleRoutingSnapshotUpdate struct {
@@ -1470,7 +1471,7 @@ func clearChannelSmartScheduleRoutePoolTemporaryTrafficTx(
 			(state.TemporaryTrafficKind == "" && state.StabilityReleaseMaxPromptTokens == 0) {
 			continue
 		}
-		if state.StabilityState == ChannelSmartScheduleStabilityProbing && ChannelSmartScheduleFixedOrderForPool(group, modelName) != nil {
+		if state.StabilityState == ChannelSmartScheduleStabilityProbing {
 			continue
 		}
 		if state.Revision == math.MaxInt64 {
@@ -1602,15 +1603,10 @@ func clearChannelSmartScheduleTemporaryTrafficTx(tx *gorm.DB) (routingChanged bo
 
 	for index := range states {
 		state := &states[index]
-		if state.TemporaryTrafficKind == "" && state.StabilityState != ChannelSmartScheduleStabilityProbing &&
-			state.StabilityReleaseMaxPromptTokens == 0 {
-			continue
-		}
-		// Editing the queue must not restart a recovery trial or strand a
-		// previously released channel in degradation with no expiry.
-		pool := channelSmartScheduleRoutePool{group: state.GroupName, model: state.ModelName}
-		if state.StabilityState == ChannelSmartScheduleStabilityProbing &&
-			(previous.fixedOrder(pool) != nil || trafficPolicy.fixedOrder(pool) != nil) {
+		// Recovery trials are independent of exploration. Keep the original
+		// release time and input limit across settings and mode changes.
+		if state.StabilityState == ChannelSmartScheduleStabilityProbing ||
+			(state.TemporaryTrafficKind == "" && state.StabilityReleaseMaxPromptTokens == 0) {
 			continue
 		}
 		if state.Revision == math.MaxInt64 {
@@ -1620,12 +1616,6 @@ func clearChannelSmartScheduleTemporaryTrafficTx(tx *gorm.DB) (routingChanged bo
 		ability := abilityByKey[key]
 		targetPriority := state.BasePriority
 		targetWeight := state.BaseWeight
-		if state.StabilityState == ChannelSmartScheduleStabilityProbing {
-			targetPriority = 0
-			targetWeight = 0
-			state.StabilityState = ChannelSmartScheduleStabilityDegraded
-			state.StabilitySince = 0
-		}
 		if ability != nil && state.ParticipationSet && !state.Participates() {
 			if ability.Priority != nil || ability.Weight != 0 {
 				if err := clearChannelSmartScheduleAbilityRoutingTx(tx, key); err != nil {
@@ -2253,7 +2243,14 @@ func ApplyChannelSmartScheduleRouteResults(results []ChannelSmartScheduleRouteRe
 				state.LastSchedulePriority = result.Priority
 				state.LastScheduleWeight = result.Weight
 				state.LastScheduleTime = updatedTime
-				if result.Stability != nil {
+				if logicalRoute != nil && result.Stability != nil && result.Stability.State == ChannelSmartScheduleStabilityProbing {
+					if !state.Participates() || state.StabilityUntil <= 0 || !state.stabilityReleaseDue(updatedTime) {
+						return &channelSmartScheduleRouteConflict{channelID: result.ChannelId, reason: "逻辑组未处于可试放的降级状态"}
+					}
+					state.startStabilityRelease(updatedTime, result.Stability.ReleaseMaxPromptTokens)
+					// Compare against shared routing, not the representative member's overlay.
+					applyPriorityWeight = true
+				} else if result.Stability != nil {
 					state.StabilityState = result.Stability.State
 					state.StabilityUntil = result.Stability.Until
 					state.StabilitySince = result.Stability.Since

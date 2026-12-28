@@ -1183,11 +1183,20 @@ func getRandomSatisfiedChannelWithRateLimitFallback(
 			break
 		}
 	}
-	options.RateLimitFallback = hasFallbackCandidate
-	optionsWithoutRateLimitCooldown.RateLimitFallback = hasFallbackCandidate
 	channel, err := model.GetRandomSatisfiedChannel(group, modelName, retry, filters, options)
 	if err != nil || channel != nil || !hasFallbackCandidate {
 		return channel, err
+	}
+	// Only the relaxed pass may use a cooled member. A successful fallback
+	// must not create a binding that the next request cannot reuse.
+	if observe := optionsWithoutRateLimitCooldown.ObserveRouting; observe != nil {
+		optionsWithoutRateLimitCooldown.ObserveRouting = func(decision model.ChannelRoutingDecision) {
+			if _, cooled := slices.BinarySearch(options.CooldownChannelIDs, decision.ChannelID); cooled {
+				decision.RateLimitFallback = true
+				decision.SkipAffinityBinding = true
+			}
+			observe(decision)
+		}
 	}
 	return model.GetRandomSatisfiedChannel(
 		group,

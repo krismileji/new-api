@@ -45,7 +45,9 @@ func recordChannelRoutingDecision(options ChannelSelectionOptions, route channel
 		Source:       source, Group: group, Model: modelName, ChannelID: channelID,
 		CandidateChannelID: route.channelId, LogicalChannelID: route.logicalChannelID,
 		LogicalRevision: route.logicalRevision, RateLimitFallback: options.RateLimitFallback,
-		SkipAffinityBinding: route.skipAffinityBinding,
+		// Temporary traffic and last-resort fallback are not healthy session
+		// targets. Use the selection snapshot even if protection changes later.
+		SkipAffinityBinding: source == "smart_schedule" && (route.stabilityState != "" || route.temporaryTrafficKind != ""),
 	}
 	if cached && channelSmartScheduleLocalSnapshotMetadataCache != nil {
 		metadata := channelSmartScheduleLocalSnapshotMetadataCache

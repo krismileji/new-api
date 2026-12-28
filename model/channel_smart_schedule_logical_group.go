@@ -16,6 +16,22 @@ type channelSmartScheduleLogicalMember struct {
 	weight    uint
 }
 
+// Until this revision has a shared overlay, each member still carries its
+// previous protection. Only members with the best available health may share
+// a routing slot. A physical trial must never inherit a healthy sibling's traffic.
+func (route *channelSmartScheduleCachedRoute) logicalMemberHealthTier(manual bool) int {
+	switch {
+	case route.stabilityState == ChannelSmartScheduleStabilityDegraded:
+		return 3
+	case route.stabilityState == ChannelSmartScheduleStabilityProbing:
+		return 2
+	case !manual && route.temporaryTrafficKind != "":
+		return 1
+	default:
+		return 0
+	}
+}
+
 // coalesceChannelSmartScheduleLogicalRoutes collapses physical route entries
 // belonging to one enabled logical group into one scheduling candidate. The
 // persisted ChannelSmartScheduleRouteState rows remain physical-channel
@@ -89,53 +105,31 @@ func coalesceChannelSmartScheduleLogicalRoutesWithRouting(
 		if !exists {
 			index = len(result)
 			groupIndex[identity.LogicalChannelID] = index
-			logicalRoute := route
+			result = append(result, channelSmartScheduleCachedRoute{})
+		}
+		logicalRoute := &result[index]
+		replace := !exists
+		if exists && !sharedState {
+			tier := route.logicalMemberHealthTier(fixedOrder != nil)
+			currentTier := logicalRoute.logicalMemberHealthTier(fixedOrder != nil)
+			if tier > currentTier {
+				continue
+			}
+			replace = tier < currentTier
+		}
+		if !replace && logicalRoute.manualPrimaryUntil > now {
+			continue
+		}
+		if replace || route.manualPrimaryUntil > now {
+			// Replace the entire slot, including weights, limits and membership,
+			// so its behavior cannot depend on database/cache iteration order.
+			*logicalRoute = route
 			logicalRoute.logicalChannelID = identity.LogicalChannelID
 			logicalRoute.logicalRevision = identity.Revision
 			logicalRoute.logicalPriority = route.priority
 			logicalRoute.logicalWeight = route.weight
 			logicalRoute.logicalOfficialPriority = route.officialPriority
 			logicalRoute.logicalOfficialWeight = route.officialWeight
-			logicalRoute.logicalMembers = []channelSmartScheduleLogicalMember{{
-				channelID: route.channelId,
-				weight:    logicalGroupMemberWeight(group, route.channelId),
-			}}
-			result = append(result, logicalRoute)
-			continue
-		}
-
-		logicalRoute := &result[index]
-		if route.manualPrimaryUntil > now {
-			if logicalRoute.manualPrimaryUntil <= now {
-				logicalRoute.channelId = route.channelId
-				logicalRoute.priority = route.priority
-				logicalRoute.weight = route.weight
-				logicalRoute.officialPriority = route.officialPriority
-				logicalRoute.officialWeight = route.officialWeight
-				logicalRoute.officialInherited = route.officialInherited
-				logicalRoute.participates = route.participates
-				logicalRoute.trafficPausedUntil = route.trafficPausedUntil
-				logicalRoute.temporaryTrafficKind = route.temporaryTrafficKind
-				logicalRoute.temporaryTrafficSince = route.temporaryTrafficSince
-				logicalRoute.stabilityState = route.stabilityState
-				logicalRoute.stabilitySince = route.stabilitySince
-				logicalRoute.degradedRank = route.degradedRank
-				logicalRoute.explorationMaxPromptTokens = route.explorationMaxPromptTokens
-				logicalRoute.stabilityReleaseMaxPromptTokens = route.stabilityReleaseMaxPromptTokens
-				logicalRoute.manualPrimaryUntil = route.manualPrimaryUntil
-				logicalRoute.logicalPriority = route.priority
-				logicalRoute.logicalWeight = route.weight
-				logicalRoute.logicalOfficialPriority = route.officialPriority
-				logicalRoute.logicalOfficialWeight = route.officialWeight
-				logicalRoute.logicalMembers = []channelSmartScheduleLogicalMember{{
-					channelID: route.channelId,
-					weight:    logicalGroupMemberWeight(group, route.channelId),
-				}}
-			}
-			continue
-		}
-		if logicalRoute.manualPrimaryUntil > now {
-			continue
 		}
 		logicalRoute.logicalMembers = append(logicalRoute.logicalMembers, channelSmartScheduleLogicalMember{
 			channelID: route.channelId,

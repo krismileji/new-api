@@ -22,6 +22,7 @@ import (
 
 const (
 	ginKeyChannelAffinityCacheKey    = "channel_affinity_cache_key"
+	ginKeyChannelAffinityBinding     = "channel_affinity_binding"
 	ginKeyChannelAffinityTTLSeconds  = "channel_affinity_ttl_seconds"
 	ginKeyChannelAffinityMeta        = "channel_affinity_meta"
 	ginKeyChannelAffinityLogInfo     = "channel_affinity_log_info"
@@ -34,7 +35,7 @@ const (
 
 var (
 	channelAffinityCacheOnce sync.Once
-	channelAffinityCache     *cachex.HybridCache[int]
+	channelAffinityCache     *cachex.VersionedIDCache
 
 	channelAffinityUsageCacheStatsOnce  sync.Once
 	channelAffinityUsageCacheStatsCache *cachex.HybridCache[ChannelAffinityUsageCacheCounters]
@@ -80,7 +81,7 @@ type ChannelAffinityCacheStats struct {
 	CacheAlgo     string         `json:"cache_algo"`
 }
 
-func getChannelAffinityCache() *cachex.HybridCache[int] {
+func getChannelAffinityCache() *cachex.VersionedIDCache {
 	channelAffinityCacheOnce.Do(func() {
 		setting := operation_setting.GetChannelAffinitySetting()
 		capacity := setting.MaxEntries
@@ -92,15 +93,14 @@ func getChannelAffinityCache() *cachex.HybridCache[int] {
 			defaultTTLSeconds = 3600
 		}
 
-		channelAffinityCache = cachex.NewHybridCache[int](cachex.HybridCacheConfig[int]{
+		channelAffinityCache = cachex.NewVersionedIDCache(cachex.HybridCacheConfig[cachex.VersionedID]{
 			Namespace: cachex.Namespace(channelAffinityCacheNamespace),
 			Redis:     common.RDB,
 			RedisEnabled: func() bool {
 				return common.RedisEnabled && common.RDB != nil
 			},
-			RedisCodec: cachex.IntCodec{},
-			Memory: func() *hot.HotCache[string, int] {
-				return hot.NewHotCache[string, int](hot.LRU, capacity).
+			Memory: func() *hot.HotCache[string, cachex.VersionedID] {
+				return hot.NewHotCache[string, cachex.VersionedID](hot.LRU, capacity).
 					WithTTL(time.Duration(defaultTTLSeconds) * time.Second).
 					WithJanitor().
 					Build()
@@ -618,15 +618,15 @@ func GetPreferredChannelByAffinity(c *gin.Context, modelName string, usingGroup 
 			return 0, false
 		}
 		cache := getChannelAffinityCache()
-		channelID, found, err := cache.Get(cacheKeySuffix)
+		binding, found, err := cache.Get(cacheKeySuffix)
 		if err != nil {
 			common.SysError(common.LogText("channel affinity cache get failed: key=%s, err=%v", cacheKeyFull, err))
 			return 0, false
 		}
-		if found {
-			return channelID, true
-		}
-		return 0, false
+		// A miss is also a snapshot. Two concurrent first requests must
+		// not replace the binding already established by the other.
+		c.Set(ginKeyChannelAffinityBinding, binding)
+		return binding.ID, found
 	}
 	return 0, false
 }
@@ -659,18 +659,26 @@ func ClearCurrentChannelAffinityCache(c *gin.Context) bool {
 	}
 
 	cache := getChannelAffinityCache()
-	deleted, err := cache.DeleteMany([]string{cacheKey})
+	previous, observed := common.GetContextKeyType[cachex.VersionedID](c, ginKeyChannelAffinityBinding)
+	if !observed {
+		// Explicit eviction can be requested with only the affinity metadata.
+		var err error
+		previous, _, err = cache.Get(cacheKey)
+		if err != nil {
+			common.SysError(common.LogText("channel affinity cache get failed: key=%s, err=%v", cacheKey, err))
+			return false
+		}
+	}
+	deleted, err := cache.CompareAndSwap(cacheKey, previous, cachex.VersionedID{}, 0)
 	if err != nil {
 		common.SysError(common.LogText("channel affinity cache delete current failed: err=%v", err))
 		return false
 	}
-	c.Set(ginKeyChannelAffinitySkipRetry, false)
-	for _, ok := range deleted {
-		if ok {
-			return true
-		}
+	if deleted {
+		c.Set(ginKeyChannelAffinityBinding, cachex.VersionedID{})
+		c.Set(ginKeyChannelAffinitySkipRetry, false)
 	}
-	return false
+	return deleted
 }
 
 func ShouldKeepChannelAffinityOnChannelDisabled() bool {
@@ -731,23 +739,36 @@ func AppendChannelAffinityAdminInfo(c *gin.Context, other *model.LogOther) {
 }
 
 func RecordChannelAffinity(c *gin.Context, channelID int) {
-	if channelID <= 0 {
+	if c == nil || channelID <= 0 || c.GetBool(ChannelLocalResponseContextKey) {
+		return
+	}
+	// Streaming failures can follow a committed HTTP 200. Routes without
+	// attempt tracking still use the distributor's HTTP success check.
+	state := RequestPolicy(c)
+	if state.SessionMode == "off" || state.FinalLogged || (state.Attempts > 0 || state.OutcomeRecorded) && !state.Successful {
 		return
 	}
 	setting := operation_setting.GetChannelAffinitySetting()
-	if RequestPolicy(c).SessionMode == "off" {
+	previous, observed := common.GetContextKeyType[cachex.VersionedID](c, ginKeyChannelAffinityBinding)
+	if setting == nil || !setting.Enabled || !observed {
 		return
 	}
-	if setting == nil || !setting.Enabled {
-		return
-	}
-	if setting.SwitchOnSuccess && c != nil {
-		if successChannelID := c.GetInt("channel_id"); successChannelID > 0 {
-			channelID = successChannelID
+	if successChannelID := c.GetInt("channel_id"); successChannelID > 0 {
+		if !setting.SwitchOnSuccess && successChannelID != channelID {
+			return
 		}
+		channelID = successChannelID
+	}
+	if !setting.SwitchOnSuccess && previous.ID != 0 && previous.ID != channelID {
+		return
 	}
 	cacheKey, ttlSeconds, ok := getChannelAffinityContext(c)
 	if !ok || skipChannelAffinityBinding(c, channelID, setting.SwitchOnSuccess) {
+		return
+	}
+	// The selected channel may have entered cooldown or lost its eligibility
+	// during generation. Check the actual member in the group that served it.
+	if !channelAffinityEligibleAtCompletion(c, channelID) {
 		return
 	}
 	if ttlSeconds <= 0 {
@@ -757,8 +778,16 @@ func RecordChannelAffinity(c *gin.Context, channelID int) {
 		ttlSeconds = 3600
 	}
 	cache := getChannelAffinityCache()
-	if err := cache.SetWithTTL(cacheKey, channelID, time.Duration(ttlSeconds)*time.Second); err != nil {
+	next := previous
+	if previous.ID != channelID {
+		next = cachex.VersionedID{ID: channelID, Version: common.GetUUID()}
+	}
+	changed, err := cache.CompareAndSwap(cacheKey, previous, next, time.Duration(ttlSeconds)*time.Second)
+	if err != nil {
 		common.SysError(common.LogText("channel affinity cache set failed: key=%s, err=%v", cacheKey, err))
+	}
+	if changed {
+		c.Set(ginKeyChannelAffinityBinding, next)
 	}
 }
 

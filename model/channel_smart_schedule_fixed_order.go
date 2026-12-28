@@ -228,10 +228,9 @@ func observeChannelSmartScheduleFixedOrder(candidates []channelSmartScheduleCach
 func applyChannelSmartScheduleFixedOrder(
 	candidates []channelSmartScheduleCachedRoute, runtime *LogicalChannelRuntimeSnapshot,
 	pool channelSmartScheduleRoutePool, policy *channelSmartScheduleTrafficPolicy,
-	statuses map[int]ChannelSmartScheduleFixedOrderStatus,
+	order *ChannelSmartScheduleFixedOrder, statuses map[int]ChannelSmartScheduleFixedOrderStatus,
 ) []channelSmartScheduleCachedRoute {
-	order := policy.fixedOrder(pool)
-	if order == nil || len(candidates) == 0 {
+	if len(candidates) == 0 {
 		return candidates
 	}
 	incumbent := 0
@@ -256,9 +255,6 @@ func applyChannelSmartScheduleFixedOrder(
 			}
 			rank = outside
 		}
-		// A successful trial or last-resort degraded request must not pin a
-		// session to a candidate that cannot serve its next affinity lookup.
-		route.skipAffinityBinding = route.stabilityState != ""
 		routes = append(routes, route)
 		ranks = append(ranks, rank)
 		switch route.stabilityState {
@@ -302,7 +298,7 @@ func applyChannelSmartScheduleFixedOrder(
 				rank = 0
 			}
 			route.priority, route.logicalPriority = 0, 0
-			route.weight, route.logicalWeight = channelSmartScheduleStabilityReleaseWeight, channelSmartScheduleStabilityReleaseWeight
+			route.weight, route.logicalWeight = ChannelSmartScheduleStabilityReleaseWeight, ChannelSmartScheduleStabilityReleaseWeight
 			route.setFixedOrderStatus(statuses, ChannelSmartScheduleFixedOrderStatus{Rank: rank, Eligible: true, Active: true, Reason: "恢复试放"})
 			trials = append(trials, route)
 		}

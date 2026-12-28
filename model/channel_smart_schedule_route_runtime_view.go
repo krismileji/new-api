@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"time"
 
@@ -165,6 +166,28 @@ func applyChannelSmartScheduleCachedRuntimeViews(
 			for _, member := range candidate.logicalMembers {
 				candidates[channelSmartScheduleRouteKey(member.channelID, pool.group, pool.model)] = candidate
 			}
+			// A protected member omitted before this revision has shared state
+			// still belongs to the same logical candidate on the dashboard.
+			if runtime == nil || len(runtime.Groups[candidate.logicalChannelID].Members) == len(candidate.logicalMembers) {
+				continue
+			}
+			if _, shared := routings[channelLogicalSmartScheduleRouteKey{
+				logicalID: candidate.logicalChannelID, revision: candidate.logicalRevision,
+				group: pool.group, model: channelSmartScheduleModelName(pool.model),
+			}]; shared {
+				continue
+			}
+			for _, member := range runtime.Groups[candidate.logicalChannelID].Members {
+				key := channelSmartScheduleRouteKey(member.ChannelID, pool.group, pool.model)
+				route, ok := physical[key]
+				if !ok || !route.participates || route.trafficPausedUntil > now ||
+					(route.stabilityState == "" && route.temporaryTrafficKind == "") {
+					continue
+				}
+				if _, represented := candidates[key]; !represented {
+					candidates[key] = candidate
+				}
+			}
 		}
 		var statuses map[int]ChannelSmartScheduleFixedOrderStatus
 		if managed && policy.fixedOrder(pool) != nil {
@@ -258,6 +281,8 @@ func applyChannelSmartScheduleCachedRuntimeViews(
 			}]
 			if sharedState || candidate.logicalChannelID == 0 {
 				cached = candidate
+			} else if !slices.Contains(view.LogicalMemberIds, row.ChannelId) {
+				view.Priority, view.Weight = 0, 0
 			}
 		}
 		// Historical scores and administrator configuration retain their database
@@ -336,10 +361,8 @@ func channelSmartScheduleMonitorEligibleCandidates(
 	}
 	for _, fallback := range []bool{false, true} {
 		candidates := coalesceChannelSmartScheduleLogicalRoutesWithRouting(physical, runtime, pool.group, pool.model, routings, fallback)
-		candidates = filterChannelSmartScheduleParticipatingCachedRoutes(candidates, pool.group, pool.model, policy)
-		candidates = filterChannelSmartScheduleStableCachedRoutes(candidates, pool.group, pool.model, policy, fallback)
 		clear(statuses)
-		candidates = applyChannelSmartScheduleFixedOrder(candidates, runtime, pool, policy, statuses)
+		candidates, _ = projectChannelSmartScheduleTraffic(candidates, runtime, pool, policy, ChannelSelectionOptions{}, fallback, statuses)
 		if len(candidates) > 0 {
 			return candidates
 		}

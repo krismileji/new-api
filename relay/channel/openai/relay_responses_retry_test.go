@@ -161,6 +161,59 @@ func TestOaiResponsesHandlerNormalizesCapacityErrorStatus(t *testing.T) {
 	assert.Empty(t, w.Body.String())
 }
 
+func TestResponsesAffinityRequiresCompletedGeneration(t *testing.T) {
+	for _, status := range []string{"completed", "incomplete", "failed", "cancelled", "in_progress"} {
+		t.Run(status, func(t *testing.T) {
+			c, w := newResponsesTestContext()
+			policy := service.RequestPolicy(c)
+			policy.BeginAttempt(&model.Channel{Id: 11}, "default")
+			body := `{"status":"` + status + `","output":[]}`
+			resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}
+			_, apiErr := OaiResponsesHandler(c, &relaycommon.RelayInfo{}, resp)
+			require.Nil(t, apiErr)
+			assert.JSONEq(t, body, w.Body.String())
+			service.MarkRequestPolicySuccess(c, nil)
+			assert.Equal(t, status == "completed", policy.Successful)
+			policy.BeginAttempt(&model.Channel{Id: 12}, "default")
+			service.MarkRequestPolicySuccess(c, nil)
+			assert.True(t, policy.Successful)
+		})
+	}
+}
+
+func TestResponsesDoneAffinityRequiresCompletedStatus(t *testing.T) {
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+	for _, tc := range []struct {
+		name, status string
+		want         relaycommon.ResponseOutcome
+	}{
+		{"completed", `"status":"completed",`, relaycommon.ResponseOutcomeCompleted},
+		{"implicit completion", "", relaycommon.ResponseOutcomeCompleted},
+		{"cancelled", `"status":"canceled",`, relaycommon.ResponseOutcomeCancelled},
+		{"in progress", `"status":"in_progress",`, relaycommon.ResponseOutcomeIncomplete},
+		{"invalid status", `"status":42,`, relaycommon.ResponseOutcomeIncomplete},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, w := newResponsesTestContext()
+			info := &relaycommon.RelayInfo{DisablePing: true}
+			body := `data: {"type":"response.done","response":{` + tc.status + `"usage":{"input_tokens":20,"output_tokens":5}}}` + "\n\ndata: [DONE]\n\n"
+			usage, err := OaiResponsesStreamHandler(c, info, &http.Response{
+				StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(body)),
+			})
+			require.Nil(t, err)
+			require.NotNil(t, usage)
+			assert.Equal(t, 20, usage.PromptTokens)
+			assert.Equal(t, 5, usage.CompletionTokens)
+			assert.Contains(t, w.Body.String(), "response.done")
+			assert.Equal(t, tc.want, info.StreamStatus.OutcomeSnapshot().Response)
+			service.MarkRequestPolicySuccess(c, info.StreamStatus)
+			assert.Equal(t, tc.want == relaycommon.ResponseOutcomeCompleted, service.RequestPolicy(c).Successful)
+		})
+	}
+}
+
 func TestOaiResponsesStreamHandlerSuppressesCapacityFailure(t *testing.T) {
 	c, w := newResponsesTestContext()
 	info := &relaycommon.RelayInfo{DisablePing: true}

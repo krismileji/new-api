@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -15,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -167,6 +169,78 @@ func TestRelayRetryRoutingDefersNonparticipatingSameChannelFallbackToOrdinaryRet
 	options, hasExcludedChannels := routing.selectionOptions()
 	require.True(t, hasExcludedChannels)
 	assert.Equal(t, []int{261}, options.ExcludedChannelIds)
+}
+
+func TestRelayRetryRoutingSkipsProtectedAffinityBinding(t *testing.T) {
+	db := setupChannelMonitorControllerTestDB(t)
+	common.RedisEnabled = false
+	service.ClearChannelRateLimitCooldowns()
+	t.Cleanup(service.ClearChannelRateLimitCooldowns)
+	affinity := operation_setting.GetChannelAffinitySetting()
+	previous := *affinity
+	t.Cleanup(func() { *affinity = previous })
+	affinity.Enabled, affinity.SwitchOnSuccess = true, true
+	affinity.Rules = []operation_setting.ChannelAffinityRule{{
+		Name: t.Name(), ModelRegex: []string{"^model-a$"}, SessionMode: "prefer", IncludeRuleName: true,
+		KeySources: []operation_setting.ChannelAffinityKeySource{{Type: "request_header", Key: "X-Session"}},
+	}}
+	policy := channelSmartScheduleTestGroupPolicy("vip", channelMonitorSmartScheduleStrategyRatio, true,
+		channelMonitorSmartScheduleApplyPriorityWeight, []string{"model-a"}, 3, 80, 30)
+	policy.FixedOrder = &model.ChannelSmartScheduleFixedOrder{Mode: "manual", ChannelIDs: []int{265, 266}}
+	useChannelMonitorOptionMap(t, map[string]string{
+		channelMonitorSmartScheduleEnabledOption:       "true",
+		channelMonitorSmartScheduleGroupPoliciesOption: channelSmartScheduleTestGroupPoliciesJSON(t, policy),
+	})
+	for _, id := range policy.FixedOrder.ChannelIDs {
+		require.NoError(t, db.Create(&model.Channel{Id: id, Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeOpenAI, Key: "test", Models: "model-a", Group: "vip"}).Error)
+		require.NoError(t, db.Create(&model.Ability{ChannelId: id, Enabled: true, Group: "vip", Model: "model-a", Weight: 100}).Error)
+		require.NoError(t, db.Create(&model.ChannelSmartScheduleRouteState{ChannelId: id, GroupName: "vip", ModelName: "model-a", ParticipationSet: true}).Error)
+	}
+	for _, tc := range []struct {
+		name          string
+		cooling       []int
+		trialRetry    bool
+		want, binding int
+	}{
+		{name: "healthy backup", cooling: []int{265}, want: 266, binding: 266},
+		{name: "only cooling candidates", cooling: []int{265, 266}, want: 265},
+		{name: "same channel becomes a trial", trialRetry: true, want: 265},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service.ClearChannelRateLimitCooldowns()
+			for _, id := range tc.cooling {
+				service.StartChannelRateLimitCooldown(id, "model-a", 120)
+			}
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			ctx.Request.Header.Set("X-Session", t.Name())
+			t.Cleanup(func() { service.ClearCurrentChannelAffinityCache(ctx) })
+			retry := &service.RetryParam{Ctx: ctx, TokenGroup: "vip", ModelName: "model-a", RequestPath: ctx.Request.URL.Path,
+				SelectionOptions: service.ChannelSelectionOptionsForRequest(ctx, 0)}
+			first, _, selectionErr := service.SelectChannelForRequest(ctx, "model-a", retry)
+			require.Nil(t, selectionErr)
+			require.NotNil(t, first)
+			require.Equal(t, tc.want, first.Id)
+			ctx.Set("channel_id", first.Id)
+			service.BeginChannelMonitorPerformanceAttempt(ctx, time.Now())
+			if tc.trialRetry {
+				require.NoError(t, db.Model(&model.ChannelSmartScheduleRouteState{}).Where("channel_id = ?", first.Id).Update("stability_state", model.ChannelSmartScheduleStabilityProbing).Error)
+				routing := newRelayRetryRouting()
+				routing.retrySameChannel(first, "vip")
+				retry.IsRetry = true
+				next, _, err := routing.selectChannel(retry)
+				require.NoError(t, err)
+				require.NotNil(t, next)
+				require.Equal(t, first.Id, next.Id)
+				service.BeginChannelMonitorPerformanceAttempt(ctx, time.Now())
+			}
+			service.MarkRequestPolicySuccess(ctx, nil)
+			service.RecordChannelAffinity(ctx, first.Id)
+			bound, found := service.GetPreferredChannelByAffinity(ctx, "model-a", "vip")
+			assert.Equal(t, tc.binding != 0, found)
+			assert.Equal(t, tc.binding, bound)
+		})
+	}
 }
 
 func TestRelayRetryRoutingKeepsPinnedLowerPriorityAfterHigherPriorityFailure(t *testing.T) {
@@ -410,6 +484,66 @@ func TestRelayRetryRoutingConsumesOrdinaryRetryWhenPinnedChannelIsDisabled(t *te
 	require.NotNil(t, selected)
 	assert.Equal(t, 56, selected.Id)
 	assert.Equal(t, "vip", group)
+}
+
+func TestCrossGroupDialRetryKeepsOriginalAffinitySnapshot(t *testing.T) {
+	db := setupChannelMonitorControllerTestDB(t)
+	configureRelayRetryAutoGroupsTest(t)
+	common.RetryTimes = 1
+	common.RedisEnabled = false
+	affinity := operation_setting.GetChannelAffinitySetting()
+	previous := *affinity
+	t.Cleanup(func() { *affinity = previous })
+	affinity.Enabled, affinity.SwitchOnSuccess = true, true
+	affinity.Rules = []operation_setting.ChannelAffinityRule{{
+		Name: t.Name(), ModelRegex: []string{"^model-a$"}, SessionMode: "prefer", IncludeRuleName: true,
+		KeySources: []operation_setting.ChannelAffinityKeySource{{Type: "request_header", Key: "X-Session"}},
+	}}
+	for index, group := range []string{"vip", "vip", "vip", "default"} {
+		channel := model.Channel{
+			Id: 270 + index, Name: fmt.Sprintf("test-%d", index), Key: "test", Type: constant.ChannelTypeOpenAI,
+			Status: common.ChannelStatusEnabled, Group: group, Models: "model-a",
+			Priority: common.GetPointer(int64(4 - index)), Weight: common.GetPointer(uint(100)),
+		}
+		require.NoError(t, db.Create(&channel).Error)
+		require.NoError(t, channel.AddAbilities(db))
+	}
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	ctx.Request.Header.Set("X-Session", t.Name())
+	common.SetContextKey(ctx, constant.ContextKeyUserGroup, "default")
+	common.SetContextKey(ctx, constant.ContextKeyTokenAutoGroups, []string{"vip", "default"})
+	common.SetContextKey(ctx, constant.ContextKeyTokenCrossGroupRetry, true)
+	retry := &service.RetryParam{Ctx: ctx, TokenGroup: "auto", ModelName: "model-a", RequestPath: ctx.Request.URL.Path,
+		SelectionOptions: service.ChannelSelectionOptionsForRequest(ctx, 0)}
+	// A WebSocket handshake retry goes through SelectChannelForRequest again.
+	for _, want := range []int{270, 271} {
+		channel, _, err := service.SelectChannelForRequest(ctx, "model-a", retry)
+		require.Nil(t, err)
+		require.NotNil(t, channel)
+		require.Equal(t, want, channel.Id)
+		retry.IsRetry = true
+		retry.SelectionOptions.ExcludedChannelIds = append(retry.SelectionOptions.ExcludedChannelIds, channel.Id)
+		retry.IncreaseRetry()
+	}
+	// Another request establishes a binding in the exhausted group.
+	parallel, _ := gin.CreateTestContext(httptest.NewRecorder())
+	parallel.Request = ctx.Request
+	_, found := service.GetPreferredChannelByAffinity(parallel, "model-a", "auto")
+	require.False(t, found)
+	service.RecordChannelAffinity(parallel, 272)
+	t.Cleanup(func() { service.ClearCurrentChannelAffinityCache(parallel) })
+	channel, group, err := service.SelectChannelForRequest(ctx, "model-a", retry)
+	require.Nil(t, err)
+	require.NotNil(t, channel)
+	require.Equal(t, 273, channel.Id)
+	assert.Equal(t, "default", group)
+	ctx.Set("channel_id", channel.Id)
+	service.MarkRequestPolicySuccess(ctx, nil)
+	service.RecordChannelAffinity(ctx, 270)
+	bound, found := service.GetPreferredChannelByAffinity(parallel, "model-a", "auto")
+	require.True(t, found)
+	assert.Equal(t, 272, bound)
 }
 
 func TestRelayRetryRoutingStopsAfterAllAutoGroupsAreExhausted(t *testing.T) {

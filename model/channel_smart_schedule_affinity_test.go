@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/dto"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -45,8 +47,9 @@ func TestSmartScheduleAffinityPinsLogicalGroupButReselectsPhysicalMember(t *test
 	assert.Equal(t, 1702, selected.Id, "亲和只固定逻辑候选，实际 Key 仍按成员 weight 选择")
 }
 
-func TestIsChannelSmartScheduleAffinityEligibleRequiresHighestPriority(t *testing.T) {
+func TestSmartScheduleAffinityKeepsHealthyBackupUnlessPrimaryIsPinned(t *testing.T) {
 	db := setupChannelSmartScheduleRouteTestDB(t)
+	useDatabaseChannelSelection(t)
 	useChannelSmartScheduleTrafficPolicy(t, true, `[{"group":"vip","models":["model-a"]}]`)
 	highPriority := int64(100)
 	lowPriority := int64(80)
@@ -64,7 +67,15 @@ func TestIsChannelSmartScheduleAffinityEligibleRequiresHighestPriority(t *testin
 	}).Error)
 
 	assert.Equal(t, ChannelSmartScheduleAffinityEligible, ChannelSmartScheduleAffinityEligibility("vip", "model-a", 1711, "/v1/chat/completions"))
-	assert.Equal(t, ChannelSmartScheduleAffinityTemporarilyUnavailable, ChannelSmartScheduleAffinityEligibility("vip", "model-a", 1712, "/v1/chat/completions"))
+	assert.Equal(t, ChannelSmartScheduleAffinityEligible, ChannelSmartScheduleAffinityEligibility("vip", "model-a", 1712, "/v1/chat/completions"))
+
+	_, err := SaveChannelSmartScheduleRoutePrimary(1711, "vip", "model-a", ChannelSmartScheduleRoutePrimaryOptions{DurationMinutes: -1})
+	require.NoError(t, err)
+	assert.Equal(t, ChannelSmartScheduleAffinityTemporarilyUnavailable, ChannelSmartScheduleAffinityEligibility("vip", "model-a", 1712, ""))
+	assert.Equal(t, ChannelSmartScheduleAffinityEligible, ChannelSmartScheduleAffinityEligibility("vip", "model-a", 1712, "",
+		ChannelSelectionOptions{ExcludedChannelIds: []int{1711}}))
+	_, err = SaveChannelSmartScheduleRoutePrimary(1711, "vip", "model-a", ChannelSmartScheduleRoutePrimaryOptions{})
+	require.NoError(t, err)
 
 	require.NoError(t, db.Model(&Ability{}).
 		Where(&Ability{ChannelId: 1711, Group: "vip", Model: "model-a"}).
@@ -73,19 +84,43 @@ func TestIsChannelSmartScheduleAffinityEligibleRequiresHighestPriority(t *testin
 	assert.Equal(t, ChannelSmartScheduleAffinityEligible, ChannelSmartScheduleAffinityEligibility("vip", "model-a", 1712, "/v1/chat/completions"))
 }
 
-func TestChannelSmartScheduleAffinityEligibilityKeepsUnmanagedPoolWhenEnabled(t *testing.T) {
+func TestChannelSmartScheduleAffinityPreservesHTTPBindingWhenWebSocketIsUnsupported(t *testing.T) {
+	t.Cleanup(initCol)
 	db := setupChannelSmartScheduleRouteTestDB(t)
+	initCol()
 	useChannelSmartScheduleTrafficPolicy(t, true, `[{"group":"vip","models":["model-a"]}]`)
-	priority := int64(80)
-	require.NoError(t, db.Create(&Channel{
-		Id: 1721, Name: "unmanaged", Status: common.ChannelStatusEnabled,
-	}).Error)
-	require.NoError(t, db.Create(&Ability{
-		ChannelId: 1721, Group: "unconfigured", Model: "model-a", Enabled: true,
-		Priority: &priority, Weight: 100,
-	}).Error)
-
-	assert.Equal(t, ChannelSmartScheduleAffinityEligible, ChannelSmartScheduleAffinityEligibility("unconfigured", "model-a", 1721, "/v1/chat/completions"))
+	t.Setenv(ChannelLogicalGroupGlobalEnableEnv, "false")
+	ch := &Channel{Id: 1721, Type: constant.ChannelTypeOpenAI, Name: "http-only", Status: common.ChannelStatusEnabled}
+	require.NoError(t, db.Create(ch).Error)
+	abilities := []*Ability{
+		{ChannelId: ch.Id, Group: "unconfigured", Model: "model-a", Enabled: true, Weight: 100},
+		{ChannelId: ch.Id, Group: "vip", Model: "model-a", Enabled: true, Weight: 100},
+	}
+	require.NoError(t, db.Create(&abilities).Error)
+	states := []ChannelSmartScheduleRouteState{{ChannelId: ch.Id, GroupName: "vip", ModelName: "model-a", ParticipationSet: true}}
+	require.NoError(t, db.Create(&states).Error)
+	originalCache, originalChannels, originalRoutes := common.MemoryCacheEnabled, channelsIDM, channelSmartScheduleRouteCache
+	t.Cleanup(func() {
+		common.MemoryCacheEnabled, channelsIDM, channelSmartScheduleRouteCache = originalCache, originalChannels, originalRoutes
+	})
+	channelsIDM = map[int]*Channel{ch.Id: ch}
+	channelSmartScheduleRouteCache = buildChannelSmartScheduleRouteCacheFromStates(abilities, channelsIDM, states)
+	ws := ChannelSelectionOptions{Filters: []dto.ChannelFilter{{Kind: dto.FilterResponsesWebSocket}}}
+	for _, cached := range []bool{false, true} {
+		common.MemoryCacheEnabled = cached
+		for _, group := range []string{"unconfigured", "vip"} {
+			_, status, err := SelectChannelSmartScheduleAffinity(group, "model-a", ch.Id, "/v1/responses", nil, ws)
+			require.ErrorIs(t, err, ErrLogicalChannelSelectionNoAvailableMembers)
+			assert.Equal(t, ChannelSmartScheduleAffinityTemporarilyUnavailable, status, "cache=%t group=%s", cached, group)
+			selected, status, err := SelectChannelSmartScheduleAffinity(group, "model-a", ch.Id, "/v1/responses", nil, ChannelSelectionOptions{})
+			require.NoError(t, err)
+			require.NotNil(t, selected)
+			assert.Equal(t, ch.Id, selected.Id)
+			assert.Equal(t, ChannelSmartScheduleAffinityEligible, status)
+		}
+		assert.Equal(t, ChannelSmartScheduleAffinityInvalid,
+			ChannelSmartScheduleAffinityEligibility("unconfigured", "missing", ch.Id, "/v1/responses", ws))
+	}
 }
 
 func TestChannelSmartScheduleAffinityEligibilityIgnoresExcludedOnlyPool(t *testing.T) {
@@ -159,13 +194,14 @@ func TestChannelSmartScheduleAffinityEligibilityUsesActivePoolCacheWithoutDataba
 
 	assert.Equal(t, ChannelSmartScheduleAffinityEligible,
 		ChannelSmartScheduleAffinityEligibility("vip", "model-a", 1724, "/v1/chat/completions"))
-	assert.Equal(t, ChannelSmartScheduleAffinityTemporarilyUnavailable,
+	assert.Equal(t, ChannelSmartScheduleAffinityEligible,
 		ChannelSmartScheduleAffinityEligibility("vip", "model-a", 1725, "/v1/chat/completions"))
 	assert.Zero(t, queryCount)
 }
 
 func TestRefreshChannelSmartScheduleRoutePoolCachePublishesOnlyChangedPool(t *testing.T) {
 	db := setupChannelSmartScheduleRouteTestDB(t)
+	useChannelSmartScheduleTrafficPolicy(t, true, `[{"group":"vip","models":["model-a"]}]`)
 	originalMemoryCacheEnabled := common.MemoryCacheEnabled
 	common.MemoryCacheEnabled = true
 	channelSyncLock.Lock()
@@ -201,6 +237,8 @@ func TestRefreshChannelSmartScheduleRoutePoolCachePublishesOnlyChangedPool(t *te
 		{ChannelId: 1734, GroupName: "vip", ModelName: "model-a", ParticipationSet: true},
 	}).Error)
 	InitChannelCache()
+	assert.Equal(t, ChannelSmartScheduleAffinityEligible,
+		ChannelSmartScheduleAffinityEligibility("vip", "model-a", 1734, "/v1/chat/completions"))
 	channelSyncLock.RLock()
 	unrelatedBefore := append([]channelSmartScheduleCachedRoute(nil), channelSmartScheduleRouteCache["other"]["model-b"]...)
 	channelSyncLock.RUnlock()
@@ -216,11 +254,45 @@ func TestRefreshChannelSmartScheduleRoutePoolCachePublishesOnlyChangedPool(t *te
 		}).Error)
 	require.NoError(t, RefreshChannelSmartScheduleRoutePoolCache("vip", "model-a"))
 
-	assert.Equal(t, ChannelSmartScheduleAffinityEligible,
+	assert.Equal(t, ChannelSmartScheduleAffinityTemporarilyUnavailable,
 		ChannelSmartScheduleAffinityEligibility("vip", "model-a", 1734, "/v1/chat/completions"))
 	channelSyncLock.RLock()
 	assert.Equal(t, unrelatedBefore, channelSmartScheduleRouteCache["other"]["model-b"])
 	channelSyncLock.RUnlock()
+}
+
+func TestSmartScheduleAffinityNeverBindsTemporaryTraffic(t *testing.T) {
+	useSmartScheduleRoutingConsistencyFixture(t)
+	for _, tc := range []struct {
+		name, stability, traffic string
+		retry                    bool
+	}{
+		{name: "exploration", traffic: ChannelSmartScheduleTemporaryTrafficExploration, retry: true},
+		{name: "adaptive", traffic: ChannelSmartScheduleTemporaryTrafficAdaptive, retry: true},
+		{name: "trial", stability: ChannelSmartScheduleStabilityProbing, retry: true},
+		{name: "all degraded", stability: ChannelSmartScheduleStabilityDegraded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			channelSmartScheduleRouteCache["vip"]["model-a"] = []channelSmartScheduleCachedRoute{{
+				channelId: 9451, participates: true, weight: 100, stabilityState: tc.stability, temporaryTrafficKind: tc.traffic,
+				stabilityReleaseMaxPromptTokens: 100, explorationMaxPromptTokens: 100,
+			}}
+			var decision ChannelRoutingDecision
+			options := ChannelSelectionOptions{ObserveRouting: func(d ChannelRoutingDecision) { decision = d }}
+			selected, err := GetRandomSatisfiedChannel("vip", "model-a", 0, nil, options)
+			require.NoError(t, err)
+			require.NotNil(t, selected)
+			assert.Equal(t, 9451, selected.Id)
+			assert.True(t, decision.SkipAffinityBinding)
+			assert.Equal(t, ChannelSmartScheduleAffinityTemporarilyUnavailable, ChannelSmartScheduleAffinityEligibility("vip", "model-a", 9451, ""))
+			eligible, temporary := ChannelSmartScheduleSameChannelRetryEligibility("vip", "model-a", 9451, "", options)
+			assert.Equal(t, tc.retry, eligible)
+			assert.Equal(t, tc.retry, temporary)
+			options.EstimatedPromptTokens = 101
+			eligible, _ = ChannelSmartScheduleSameChannelRetryEligibility("vip", "model-a", 9451, "", options)
+			assert.False(t, eligible)
+		})
+	}
 }
 
 func TestChannelSmartScheduleAffinityEligibilityKeepsStableAffinityForLargeRequest(t *testing.T) {

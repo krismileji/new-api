@@ -4,6 +4,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/cachex"
 	"github.com/gin-gonic/gin"
 )
 
@@ -58,6 +59,38 @@ func reselectStrictAffinityMember(param *RetryParam, binding model.ChannelRoutin
 	observeChannelRouting(param.Ctx, param.IsRetry)(decision)
 	MarkChannelAffinityUsed(param.Ctx, binding.Group, channel.Id)
 	return channel, binding.Group, nil
+}
+
+// RecordLockedChannelAffinity never hands an existing binding back to an older
+// connection. The attempt records its actual group even for auto-group callers.
+func RecordLockedChannelAffinity(c *gin.Context, channelID int) {
+	bound, observed := common.GetContextKeyType[cachex.VersionedID](c, ginKeyChannelAffinityBinding)
+	if !observed || (bound.ID != 0 && bound.ID != channelID) {
+		return
+	}
+	RecordChannelAffinity(c, channelID)
+}
+
+func channelAffinityEligibleAtCompletion(c *gin.Context, channelID int) bool {
+	meta, ok := getChannelAffinityMeta(c)
+	if !ok {
+		return false
+	}
+	group := RequestPolicy(c).SelectedGroup
+	decision, _ := common.GetContextKeyType[model.ChannelRoutingDecision](c, channelRoutingDecisionKey)
+	if decision.ChannelID == channelID && decision.Group != "" && decision.Group != "auto" {
+		group = decision.Group
+	}
+	if group == "auto" {
+		group = common.GetContextKeyString(c, constant.ContextKeyAutoGroup)
+	}
+	// Explicit cache operations without a dispatched request have no route.
+	if group == "" {
+		return RequestPolicy(c).Attempts == 0 && decision.ChannelID == 0
+	}
+	options := applyChannelRateLimitCooldowns(meta.ModelName, ChannelSelectionOptionsForRequest(c, 0))
+	return model.ChannelSmartScheduleAffinityEligibility(group, meta.ModelName, channelID,
+		common.NormalizeRelayPath(meta.RequestPath), options) == model.ChannelSmartScheduleAffinityEligible
 }
 
 func PreferredChannelAffinityStatus(

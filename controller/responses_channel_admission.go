@@ -40,7 +40,9 @@ func admitResponsesWSChannel(c *gin.Context, info *relaycommon.RelayInfo, retry 
 	if retry == nil {
 		retry = &service.RetryParam{Ctx: c, TokenGroup: info.TokenGroup, ModelName: info.OriginModelName, RequestPath: c.Request.URL.Path, Retry: common.GetPointer(0)}
 	}
+	excluded := retry.SelectionOptions.ExcludedChannelIds
 	retry.SelectionOptions = service.ChannelSelectionOptionsForRequest(c, info.GetEstimatePromptTokens())
+	retry.SelectionOptions.ExcludedChannelIds = excluded
 	allowAlternative = allowAlternative && !service.GetChannelConstraints(c).SuppressesRetry()
 	selected, lease, apiErr := acquireRelayChannelConcurrency(c, info, retry, newRelayRetryRouting(), channel, allowAlternative)
 	if apiErr != nil || !c.GetBool(service.ChannelLocalResponseContextKey) {

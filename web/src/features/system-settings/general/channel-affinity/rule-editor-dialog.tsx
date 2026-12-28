@@ -135,7 +135,7 @@ export function RuleEditorDialog(props: Props) {
       ttl_seconds: 0,
       skip_retry_on_failure: false,
       include_using_group: true,
-      include_model_name: false,
+      include_model_name: true,
       include_rule_name: true,
       param_override_template_json: '',
     },
@@ -188,7 +188,7 @@ export function RuleEditorDialog(props: Props) {
         ttl_seconds: 0,
         skip_retry_on_failure: false,
         include_using_group: true,
-        include_model_name: false,
+        include_model_name: true,
         include_rule_name: true,
         param_override_template_json: '',
       })
@@ -514,6 +514,7 @@ export function RuleEditorDialog(props: Props) {
                 className='py-0'
               />
               <SettingsSwitchField
+                controlId='affinity-rule-include-model'
                 checked={form.watch('include_model_name')}
                 onCheckedChange={(v) => form.setValue('include_model_name', v)}
                 label={t('Include Model')}
