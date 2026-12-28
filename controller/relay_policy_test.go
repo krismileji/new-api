@@ -274,13 +274,17 @@ data: {"type":"response.completed","response":{"id":"recovered","status":"comple
 				}
 				if tc.recoveredBody == "" {
 					assert.Equal(t, http.StatusOK, recorder.Code)
-					assert.Equal(t, "success", events[len(events)-1].Decision.Action)
 					if !responses {
+						// A bare [DONE] is forwarded when retries are disabled,
+						// but it cannot establish a successful affinity target.
+						assert.Equal(t, service.PolicyDecision{Action: "stop", Reason: "stream_not_successful", Source: "system"}, events[len(events)-1].Decision)
+						assert.False(t, service.RequestPolicy(c).Successful)
 						require.Len(t, logs, 1)
 						assert.Equal(t, model.LogTypeConsume, logs[0].Type)
 						assert.Contains(t, recorder.Body.String(), "[DONE]")
 						return
 					}
+					assert.Equal(t, "success", events[len(events)-1].Decision.Action)
 					require.Len(t, logs, 2)
 					assert.Equal(t, model.LogTypeError, logs[0].Type)
 					assert.True(t, logs[0].IsRetryAttempt)

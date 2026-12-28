@@ -148,6 +148,18 @@ export function channelMonitorSmartScheduleGroupPoliciesToForm(
     fastFailureSameChannelRetryDelayMs:
       policy.fast_failure_same_channel_retry_delay_ms ??
       DEFAULT_CHANNEL_MONITOR_SMART_SCHEDULE_POLICY_CONTROLS.fastFailureSameChannelRetryDelayMs,
+    slowFailureSameChannelRetryCount:
+      policy.slow_failure_same_channel_retry_count ??
+      DEFAULT_CHANNEL_MONITOR_SMART_SCHEDULE_POLICY_CONTROLS.slowFailureSameChannelRetryCount,
+    slowFailureSameChannelRetryDelayMs:
+      policy.slow_failure_same_channel_retry_delay_ms ??
+      DEFAULT_CHANNEL_MONITOR_SMART_SCHEDULE_POLICY_CONTROLS.slowFailureSameChannelRetryDelayMs,
+    slowFailureRetryStatusCodes:
+      policy.slow_failure_retry_status_codes?.join(',') ??
+      DEFAULT_CHANNEL_MONITOR_SMART_SCHEDULE_POLICY_CONTROLS.slowFailureRetryStatusCodes,
+    slowFailureRetryMaxSeconds:
+      policy.slow_failure_retry_max_seconds ??
+      DEFAULT_CHANNEL_MONITOR_SMART_SCHEDULE_POLICY_CONTROLS.slowFailureRetryMaxSeconds,
     slowFailureSeconds: policy.slow_failure_seconds,
     burstFailureWindowMinutes:
       policy.burst_failure_window_minutes ??
@@ -219,6 +231,13 @@ export function channelMonitorSmartScheduleGroupPoliciesToForm(
   }))
 }
 
+// Unlike global HTTP status rules, these are individual codes. Preserve
+// duplicates and empty tokens for validation instead of merging ranges.
+export function slowFailureRetryStatusTokens(value: string): string[] {
+  if (!value.trim()) return []
+  return value.split(/[,，]/).map((code) => code.trim())
+}
+
 export function channelMonitorSmartScheduleGroupPoliciesToApi(
   policies: ChannelMonitorSmartScheduleGroupPolicyFormValues[]
 ): ChannelMonitorSmartScheduleGroupPolicy[] {
@@ -259,6 +278,14 @@ export function channelMonitorSmartScheduleGroupPoliciesToApi(
       policy.fastFailureSameChannelRetryCount,
     fast_failure_same_channel_retry_delay_ms:
       policy.fastFailureSameChannelRetryDelayMs,
+    slow_failure_same_channel_retry_count:
+      policy.slowFailureSameChannelRetryCount,
+    slow_failure_same_channel_retry_delay_ms:
+      policy.slowFailureSameChannelRetryDelayMs,
+    slow_failure_retry_status_codes: slowFailureRetryStatusTokens(
+      policy.slowFailureRetryStatusCodes
+    ).map(Number),
+    slow_failure_retry_max_seconds: policy.slowFailureRetryMaxSeconds,
     slow_failure_seconds: policy.slowFailureSeconds,
     burst_failure_window_minutes: policy.burstFailureWindowMinutes,
     burst_failure_window_requests: policy.burstFailureWindowRequests,
@@ -332,6 +359,11 @@ export function createChannelMonitorSmartScheduleGroupPolicy(
     fastFailureSameChannelRetryCount: policy.fastFailureSameChannelRetryCount,
     fastFailureSameChannelRetryDelayMs:
       policy.fastFailureSameChannelRetryDelayMs,
+    slowFailureSameChannelRetryCount: policy.slowFailureSameChannelRetryCount,
+    slowFailureSameChannelRetryDelayMs:
+      policy.slowFailureSameChannelRetryDelayMs,
+    slowFailureRetryStatusCodes: policy.slowFailureRetryStatusCodes,
+    slowFailureRetryMaxSeconds: policy.slowFailureRetryMaxSeconds,
     slowFailureSeconds: policy.slowFailureSeconds,
     burstFailureWindowMinutes: policy.burstFailureWindowMinutes,
     burstFailureWindowRequests: policy.burstFailureWindowRequests,

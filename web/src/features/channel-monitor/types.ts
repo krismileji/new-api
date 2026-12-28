@@ -760,6 +760,10 @@ export type ChannelMonitorSmartScheduleGroupPolicy = {
   fast_failure_seconds: number
   fast_failure_same_channel_retry_count?: number
   fast_failure_same_channel_retry_delay_ms?: number
+  slow_failure_same_channel_retry_count?: number
+  slow_failure_same_channel_retry_delay_ms?: number
+  slow_failure_retry_status_codes?: number[]
+  slow_failure_retry_max_seconds?: number
   slow_failure_seconds: number
   burst_failure_window_minutes?: number
   burst_failure_window_requests?: number

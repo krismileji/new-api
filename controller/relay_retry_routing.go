@@ -2,6 +2,7 @@ package controller
 
 import (
 	"slices"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -46,6 +47,19 @@ type relayRetryRouting struct {
 	sameChannelRetryUnavailable bool
 	sameCredential              *relayRetryCredential
 	selectedCredential          *relayRetryCredential
+	slowRetryDeadline           time.Time
+}
+
+// A pinned attempt may switch channels only by spending an ordinary retry.
+func (routing *relayRetryRouting) pinnedRetry() bool {
+	return routing.selectedCredential != nil || !routing.slowRetryDeadline.IsZero()
+}
+
+// Recheck at the actual start of the attempt. Admission and preparation
+// can finish after the window even if the selection was still in time.
+func (routing *relayRetryRouting) slowRetryExpired(c *gin.Context) bool {
+	return !routing.slowRetryDeadline.IsZero() &&
+		(!time.Now().Before(routing.slowRetryDeadline) || c == nil || c.Request == nil || c.Request.Context().Err() != nil)
 }
 
 func newRelayRetryRouting() *relayRetryRouting {
@@ -101,6 +115,7 @@ func (routing *relayRetryRouting) retrySameChannel(channel *model.Channel, group
 	routing.sameGroup = group
 	routing.sameChannelRetryUnavailable = false
 	routing.sameCredential = nil
+	routing.slowRetryDeadline = time.Time{}
 	routing.exhausted = false
 }
 
@@ -139,6 +154,7 @@ func (routing *relayRetryRouting) takeSameChannelRetryUnavailable() bool {
 	routing.sameChannelRetryUnavailable = false
 	routing.sameCredential = nil
 	routing.selectedCredential = nil
+	routing.slowRetryDeadline = time.Time{}
 	return true
 }
 
@@ -163,6 +179,7 @@ func (routing *relayRetryRouting) restartRound(retryParam *service.RetryParam) {
 	routing.sameChannelRetryUnavailable = false
 	routing.sameCredential = nil
 	routing.selectedCredential = nil
+	routing.slowRetryDeadline = time.Time{}
 	if retryParam.TokenGroup == "auto" && retryParam.Ctx != nil {
 		common.SetContextKey(retryParam.Ctx, constant.ContextKeyAutoGroupIndex, 0)
 		common.SetContextKey(retryParam.Ctx, constant.ContextKeyAutoGroupRetryIndex, 0)
@@ -192,10 +209,15 @@ func (routing *relayRetryRouting) selectChannel(retryParam *service.RetryParam) 
 		routing.sameChannelRetryUnavailable = true
 		return nil, group, nil
 	}
+	routing.slowRetryDeadline = time.Time{}
 	return routing.selectChannelCandidates(retryParam, true)
 }
 
 func (routing *relayRetryRouting) eligibleSameChannel(retryParam *service.RetryParam, channelID int, group string, credential *relayRetryCredential) *model.Channel {
+	slow := !routing.slowRetryDeadline.IsZero()
+	if routing.slowRetryExpired(retryParam.Ctx) {
+		return nil
+	}
 	channel, err := model.CacheGetChannel(channelID)
 	if err != nil || channel == nil || channel.Status != common.ChannelStatusEnabled || !credential.available(channel) ||
 		group == "" || !middleware.ChannelSupportsRequestPath(channel, retryParam.RequestPath, retryParam.ModelName) {
@@ -211,9 +233,12 @@ func (routing *relayRetryRouting) eligibleSameChannel(retryParam *service.RetryP
 		}
 	}
 	options := retryParam.SelectionOptions
+	if slow {
+		options.AffinityLogicalChannelID = service.ChannelRoutingLogicalID(retryParam.Ctx, channelID)
+	}
 	options.ExcludedChannelIds = append(slices.Clone(options.ExcludedChannelIds), routing.excludedOrder...)
 	eligible, temporary := model.ChannelSmartScheduleSameChannelRetryEligibility(group, retryParam.ModelName, channelID, retryParam.RequestPath, options)
-	if !eligible || (temporary && service.ChannelRateLimitCooldownUntilMatching(channelID, retryParam.ModelName) > 0) {
+	if !eligible || ((temporary || slow) && service.ChannelRateLimitCooldownUntilMatching(channelID, retryParam.ModelName) > 0) {
 		return nil
 	}
 	if temporary {

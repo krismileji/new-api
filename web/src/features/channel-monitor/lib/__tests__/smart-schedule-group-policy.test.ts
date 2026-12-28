@@ -85,6 +85,10 @@ const defaultPolicy: ChannelMonitorSmartSchedulePolicyFormValues = {
   fastFailureSeconds: 1,
   fastFailureSameChannelRetryCount: 2,
   fastFailureSameChannelRetryDelayMs: 750,
+  slowFailureSameChannelRetryCount: 0,
+  slowFailureSameChannelRetryDelayMs: 1_000,
+  slowFailureRetryStatusCodes: '502,503',
+  slowFailureRetryMaxSeconds: 120,
   slowFailureSeconds: 10,
   burstFailureWindowMinutes: 1,
   burstFailureWindowRequests: 100,
@@ -357,6 +361,12 @@ describe('smart schedule group policy', () => {
     assert.equal(apiPolicies[0]?.fast_failure_penalty_percent, 40)
     assert.equal(apiPolicies[0]?.fast_failure_seconds, 1)
     assert.equal(apiPolicies[0]?.fast_failure_same_channel_retry_count, 2)
+    expect(formPolicies[0]).toMatchObject({
+      slowFailureSameChannelRetryCount: 0,
+      slowFailureSameChannelRetryDelayMs: 1_000,
+      slowFailureRetryStatusCodes: '502,503',
+      slowFailureRetryMaxSeconds: 120,
+    })
     assert.equal(formPolicies[0]?.fastFailureSameChannelRetryDelayMs, 1_000)
     assert.equal(
       apiPolicies[0]?.fast_failure_same_channel_retry_delay_ms,

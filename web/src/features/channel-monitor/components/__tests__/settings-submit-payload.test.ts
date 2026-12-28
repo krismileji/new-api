@@ -159,6 +159,10 @@ const formValues = {
       fastFailureSeconds: 1,
       fastFailureSameChannelRetryCount: 2,
       fastFailureSameChannelRetryDelayMs: 750,
+      slowFailureSameChannelRetryCount: 1,
+      slowFailureSameChannelRetryDelayMs: 0,
+      slowFailureRetryStatusCodes: '503,507',
+      slowFailureRetryMaxSeconds: 90,
       slowFailureSeconds: 10,
       burstFailureWindowMinutes: 2,
       burstFailureWindowRequests: 80,
@@ -278,6 +282,12 @@ describe('channel monitor settings submit payload', () => {
     assert.equal(payload.smart_schedule_control_revision, 'revision-a')
     assert.equal(payload.smart_schedule_rate_limit_same_channel_retry_count, 2)
     assert.equal(payload.smart_schedule_rate_limit_retry_delay_ms, 750)
+    expect(payload.smart_schedule_group_policies?.[0]).toMatchObject({
+      slow_failure_same_channel_retry_count: 1,
+      slow_failure_same_channel_retry_delay_ms: 0,
+      slow_failure_retry_status_codes: [503, 507],
+      slow_failure_retry_max_seconds: 90,
+    })
     assert.equal(
       'rate_limit_same_channel_retry_count' in
         (payload.smart_schedule_group_policies?.[0] ?? {}),

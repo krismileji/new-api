@@ -270,7 +270,7 @@ const CHANNEL_MONITOR_SMART_SCHEDULE_SETTING_HELP = {
   }),
   fastFailureThreshold: smartScheduleSettingHelp({
     meaning:
-      '定义可触发同渠道快速重试的失败耗时上界；开启稳定性保护时也用于快速失败惩罚。',
+      '单次失败耗时不超过此值时按快速重试规则处理，超过时按慢重试规则处理。开启稳定性保护后也用于快速失败惩罚。',
     unit: '秒',
     range: '>0 且 <60',
     defaultValue: String(defaults.fastFailureSeconds),
@@ -294,8 +294,44 @@ const CHANNEL_MONITOR_SMART_SCHEDULE_SETTING_HELP = {
     scheduleRelation: NEXT_REQUEST,
     constraints: '仅额外快速重试生效；0 表示不等待，请求取消会立即中断',
   }),
+  slowFailureSameChannelRetry: smartScheduleSettingHelp({
+    meaning:
+      '单次失败耗时超过快速失败界限且命中指定状态码时，在原渠道额外重试。',
+    unit: '次',
+    range: '0–10 的整数',
+    defaultValue: String(defaults.slowFailureSameChannelRetryCount),
+    scheduleRelation: NEXT_REQUEST,
+    constraints: '0 表示关闭。快慢重试合计次数不超过两者中较大的上限',
+  }),
+  slowFailureSameChannelRetryDelay: smartScheduleSettingHelp({
+    meaning: '设定每次同渠道慢重试前的等待时间。',
+    unit: '毫秒',
+    range: '0–60000 的整数',
+    defaultValue: String(defaults.slowFailureSameChannelRetryDelayMs),
+    scheduleRelation: NEXT_REQUEST,
+    constraints: '0 表示立即重试，等待时间计入慢失败重试总时限',
+  }),
+  slowFailureRetryStatusCodes: smartScheduleSettingHelp({
+    meaning: '限定哪些上游 HTTP 错误可触发慢重试。',
+    unit: 'HTTP 状态码',
+    range: '500–599 的整数，排除 504',
+    defaultValue: defaults.slowFailureRetryStatusCodes,
+    scheduleRelation: NEXT_REQUEST,
+    constraints:
+      '开启时至少填写一个状态码。用逗号分隔，不能重复，仍需符合系统重试条件',
+  }),
+  slowFailureRetryMaxSeconds: smartScheduleSettingHelp({
+    meaning: '从本次请求首次尝试上游开始，累计计算各次尝试耗时和等待时间。',
+    unit: '秒',
+    range: '1–600 的整数',
+    defaultValue: String(defaults.slowFailureRetryMaxSeconds),
+    scheduleRelation: NEXT_REQUEST,
+    constraints:
+      '须大于快速失败界限与慢重试间隔之和。到期后不再发起慢重试，已开始的请求继续执行',
+  }),
   slowFailureThreshold: smartScheduleSettingHelp({
-    meaning: '定义按一次完整失败计算的耗时下界。',
+    meaning:
+      '仅用于稳定性评分，定义按一次完整失败计算的耗时下界。慢重试按快速失败界限判定。',
     unit: '秒',
     range: '>0–60',
     defaultValue: String(defaults.slowFailureSeconds),

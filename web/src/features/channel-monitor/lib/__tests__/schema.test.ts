@@ -1275,6 +1275,22 @@ describe('channel monitor settings schema', () => {
       }).success,
       false
     )
+    const invalidSlowRetry = schema.safeParse({
+      ...baseSettings,
+      smartScheduleGroupPolicies: [
+        {
+          ...groupPolicy,
+          fastFailureSameChannelRetryCount: 0,
+          slowFailureSameChannelRetryCount: 1,
+          slowFailureRetryStatusCodes: '504',
+        },
+      ],
+    })
+    assert.deepEqual(invalidSlowRetry.error?.issues[0].path, [
+      'smartScheduleGroupPolicies',
+      0,
+      'slowFailureRetryStatusCodes',
+    ])
     for (const fastFailureSameChannelRetryCount of [0, 10]) {
       assert.equal(
         schema.safeParse({

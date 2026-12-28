@@ -395,6 +395,119 @@ func TestNormalizeChannelSmartScheduleGroupPolicyDefaultsAndValidatesFastFailure
 	}
 }
 
+func TestChannelSmartScheduleSlowFailureRetryPolicyRoundTrip(t *testing.T) {
+	db := setupChannelMonitorControllerTestDB(t)
+	group := channelSmartScheduleTestGroupPolicy(
+		"vip", channelMonitorSmartScheduleStrategySmart, true,
+		channelMonitorSmartScheduleApplyPriorityWeight, nil, 5, 80, 30,
+	)
+	group.FixedOrder = &model.ChannelSmartScheduleFixedOrder{Mode: "manual", ChannelIDs: []int{93, 15}}
+	group.FastFailureSeconds = common.GetPointer(1.5)
+	group.FastFailureSameChannelRetryCount = common.GetPointer(2)
+	group.FastFailureRetryDelayMs = common.GetPointer(750)
+	usePersistedChannelMonitorOptions(t, db, map[string]string{
+		channelMonitorSmartScheduleEnabledOption:             "true",
+		channelMonitorSmartScheduleGroupPoliciesOption:       channelSmartScheduleTestGroupPoliciesJSON(t, group),
+		channelMonitorSmartScheduleControlRevisionOption:     "before-slow-retry",
+		channelMonitorSmartScheduleRateLimitRetryCountOption: "4",
+		channelMonitorSmartScheduleRateLimitRetryDelayOption: "250",
+	})
+	previous := getChannelMonitorRuntimeSettings()
+	require.Len(t, previous.SmartScheduleGroupPolicies, 1)
+	data, err := common.Marshal(previous.SmartScheduleGroupPolicies[0])
+	require.NoError(t, err)
+	var update map[string]any
+	require.NoError(t, common.Unmarshal(data, &update))
+	assert.Equal(t, 0.0, update["slow_failure_same_channel_retry_count"])
+	assert.Equal(t, 1000.0, update["slow_failure_same_channel_retry_delay_ms"])
+	assert.Equal(t, []any{502.0, 503.0}, update["slow_failure_retry_status_codes"])
+	assert.Equal(t, 120.0, update["slow_failure_retry_max_seconds"])
+
+	update["slow_failure_same_channel_retry_count"] = 10
+	update["slow_failure_same_channel_retry_delay_ms"] = 0
+	update["slow_failure_retry_status_codes"] = []int{500, 599}
+	update["slow_failure_retry_max_seconds"] = 600
+	ctx, recorder := newChannelMonitorControllerContext(t, http.MethodPut, "/api/channel_monitor/settings", map[string]any{
+		"smart_schedule_control_revision": previous.SmartScheduleControlRevision,
+		"smart_schedule_group_policies":   []map[string]any{update},
+	})
+	UpdateChannelMonitorSettings(ctx)
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	var saved channelMonitorSettingsAPIResponse
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &saved))
+	require.True(t, saved.Success)
+	current := getChannelMonitorSettings()
+	assert.NotEqual(t, previous.SmartScheduleControlRevision, current.SmartScheduleControlRevision)
+	assert.Equal(t, current.SmartScheduleControlRevision, saved.Data.SmartScheduleControlRevision)
+	require.Len(t, current.SmartScheduleGroupPolicies, 1)
+	want := previous.SmartScheduleGroupPolicies[0].policy()
+	want.SlowFailureSameChannelRetryCount = 10
+	want.SlowFailureRetryDelayMs = 0
+	want.SlowFailureRetryStatusCodes = []int{500, 599}
+	want.SlowFailureRetryMaxSeconds = 600
+	assert.Equal(t, want, current.SmartScheduleGroupPolicies[0].policy())
+	assert.Equal(t, 4, current.SmartScheduleRateLimitRetryCount)
+	assert.Equal(t, 250, current.SmartScheduleRateLimitRetryDelayMs)
+}
+
+func TestChannelSmartScheduleSlowFailureRetryValidation(t *testing.T) {
+	group := channelSmartScheduleTestGroupPolicy(
+		"vip", channelMonitorSmartScheduleStrategySmart, true,
+		channelMonitorSmartScheduleApplyPriorityWeight, nil, 5, 80, 30,
+	)
+	group.FastFailureSeconds = common.GetPointer(1.5)
+	base, err := common.Marshal(group)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name                string
+		count, delay, limit int
+		codes               any
+		valid               bool
+	}{
+		{"disabled", 0, 60000, 1, []int{}, true},
+		{"one millisecond left", 1, 499, 2, []int{503}, true},
+		{"no time left", 1, 500, 2, []int{503}, false},
+		{"negative count", -1, 0, 120, []int{503}, false},
+		{"excessive count", 11, 0, 120, []int{503}, false},
+		{"negative delay", 1, -1, 120, []int{503}, false},
+		{"excessive delay", 1, 60001, 120, []int{503}, false},
+		{"zero limit", 0, 0, 0, []int{503}, false},
+		{"excessive limit", 1, 0, 601, []int{503}, false},
+		{"missing codes", 1, 0, 120, []int{}, false},
+		{"null codes", 1, 0, 120, nil, false},
+		{"duplicate", 1, 0, 120, []int{502, 503, 502}, false},
+		{"rate limit", 1, 0, 120, []int{429}, false},
+		{"timeout", 1, 0, 120, []int{504}, false},
+		{"out of range", 1, 0, 120, []int{600}, false},
+		{"fractional", 1, 0, 120, []float64{502.5}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var fields map[string]any
+			require.NoError(t, common.Unmarshal(base, &fields))
+			fields["slow_failure_same_channel_retry_count"] = tc.count
+			fields["slow_failure_same_channel_retry_delay_ms"] = tc.delay
+			fields["slow_failure_retry_max_seconds"] = tc.limit
+			fields["slow_failure_retry_status_codes"] = tc.codes
+			raw, err := common.Marshal([]map[string]any{fields})
+			require.NoError(t, err)
+			policies, err := parseChannelSmartScheduleGroupPoliciesWithError(string(raw))
+			if !tc.valid {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, policies, 1)
+			roundTrip, err := parseChannelSmartScheduleGroupPoliciesWithError(channelSmartScheduleTestGroupPoliciesJSON(t, policies...))
+			require.NoError(t, err)
+			require.Len(t, roundTrip, 1)
+			policy := roundTrip[0].policy()
+			assert.Equal(t, tc.codes, policy.SlowFailureRetryStatusCodes)
+			assert.Equal(t, tc.delay, policy.SlowFailureRetryDelayMs)
+			assert.Equal(t, tc.limit, policy.SlowFailureRetryMaxSeconds)
+		})
+	}
+}
+
 func TestNormalizeChannelSmartScheduleGroupPolicyRequiresAdaptivePercentages(t *testing.T) {
 	tests := []struct {
 		name    string

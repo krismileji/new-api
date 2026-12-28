@@ -36,6 +36,7 @@ import type {
 } from '../types'
 import { CHANNEL_MONITOR_SUBSCRIPTION_DAYS } from './cost-conversion'
 import { CHANNEL_MONITOR_EMAIL_NOTIFICATION_TYPES } from './email-notification'
+import { slowFailureRetryStatusTokens } from './smart-schedule-group-policy'
 
 export const MAX_MONITOR_RATIO = 1_000_000
 export const MAX_BALANCE_THRESHOLD = 1_000_000_000_000
@@ -153,8 +154,10 @@ export const MIN_SMART_SCHEDULE_PRIMARY_TRAFFIC_PERCENT = 51
 export const MAX_SMART_SCHEDULE_PRIMARY_TRAFFIC_PERCENT = 99
 export const MAX_SMART_SCHEDULE_PRIMARY_SWITCH_THRESHOLD_PERCENT = 100
 export const MAX_SMART_SCHEDULE_JITTER_SLOW_THRESHOLD_SECONDS = 60
-export const MAX_SMART_SCHEDULE_FAST_FAILURE_SAME_CHANNEL_RETRY_COUNT = 10
-export const MAX_SMART_SCHEDULE_FAST_FAILURE_SAME_CHANNEL_RETRY_DELAY_MS = 60_000
+export const MAX_SMART_SCHEDULE_SAME_CHANNEL_RETRY_COUNT = 10
+export const MAX_SMART_SCHEDULE_SAME_CHANNEL_RETRY_DELAY_MS = 60_000
+export const DEFAULT_SMART_SCHEDULE_SLOW_FAILURE_ENABLED_RETRY_COUNT = 1
+export const MAX_SMART_SCHEDULE_SLOW_FAILURE_RETRY_SECONDS = 600
 export const DEFAULT_SMART_SCHEDULE_RATE_LIMIT_RETRY_COUNT = 3
 export const DEFAULT_SMART_SCHEDULE_RATE_LIMIT_RETRY_DELAY_MS = 1000
 export const MAX_SMART_SCHEDULE_RATE_LIMIT_RETRY_COUNT = 10
@@ -376,29 +379,39 @@ const smartScheduleFastFailureSecondsSchema = z.coerce
   .gt(0, '快速失败界限必须大于 0 秒')
   .lt(60, '快速失败界限必须小于 60 秒')
 
-const smartScheduleFastFailureSameChannelRetryCountSchema = z.preprocess(
-  (value) => (value === '' ? Number.NaN : value),
-  z.coerce
-    .number()
-    .int('快速失败同渠道重试次数必须是整数')
-    .min(0, '快速失败同渠道重试次数不能小于 0 次')
-    .max(
-      MAX_SMART_SCHEDULE_FAST_FAILURE_SAME_CHANNEL_RETRY_COUNT,
-      '快速失败同渠道重试次数不能超过 10 次'
-    )
-)
+function smartScheduleRetryInteger(
+  label: string,
+  unit: string,
+  min: number,
+  max: number
+) {
+  return z.preprocess(
+    (value) =>
+      typeof value === 'string' && value.trim() ? Number(value) : value,
+    z
+      .number({ error: `${label}必须是有效数字` })
+      .int(`${label}必须是整数`)
+      .min(min, `${label}不能小于 ${min} ${unit}`)
+      .max(max, `${label}不能超过 ${max} ${unit}`)
+  )
+}
 
-const smartScheduleFastFailureSameChannelRetryDelaySchema = z.preprocess(
-  (value) => (value === '' ? Number.NaN : value),
-  z.coerce
-    .number()
-    .int('快速失败同渠道重试延迟必须是整数')
-    .min(0, '快速失败同渠道重试延迟不能小于 0 毫秒')
-    .max(
-      MAX_SMART_SCHEDULE_FAST_FAILURE_SAME_CHANNEL_RETRY_DELAY_MS,
-      '快速失败同渠道重试延迟不能超过 60000 毫秒'
-    )
-)
+const slowRetryCodesSchema = z
+  .string()
+  .trim()
+  .superRefine((value, context) => {
+    const codes = slowFailureRetryStatusTokens(value)
+    if (codes.some((code) => !/^5[0-9]{2}$/.test(code))) {
+      context.addIssue({
+        code: 'custom',
+        message: '请输入 500–599 的三位整数，用逗号分隔',
+      })
+    } else if (codes.includes('504')) {
+      context.addIssue({ code: 'custom', message: '慢失败重试不支持 504' })
+    } else if (new Set(codes).size !== codes.length) {
+      context.addIssue({ code: 'custom', message: '慢失败重试状态码不能重复' })
+    }
+  })
 
 const smartScheduleRuntimeFailureThresholdSchema = z.coerce
   .number()
@@ -676,14 +689,49 @@ const smartSchedulePolicyShape = {
   recoveryStabilityScore: smartScheduleStabilityScoreSchema,
   fastFailurePenaltyPercent: smartScheduleFastFailurePenaltySchema,
   fastFailureSeconds: smartScheduleFastFailureSecondsSchema,
-  fastFailureSameChannelRetryCount:
-    smartScheduleFastFailureSameChannelRetryCountSchema.default(
-      DEFAULT_CHANNEL_MONITOR_SMART_SCHEDULE_POLICY_CONTROLS.fastFailureSameChannelRetryCount
-    ),
-  fastFailureSameChannelRetryDelayMs:
-    smartScheduleFastFailureSameChannelRetryDelaySchema.default(
-      DEFAULT_CHANNEL_MONITOR_SMART_SCHEDULE_POLICY_CONTROLS.fastFailureSameChannelRetryDelayMs
-    ),
+  fastFailureSameChannelRetryCount: smartScheduleRetryInteger(
+    '快速失败同渠道重试次数',
+    '次',
+    0,
+    MAX_SMART_SCHEDULE_SAME_CHANNEL_RETRY_COUNT
+  ).default(
+    DEFAULT_CHANNEL_MONITOR_SMART_SCHEDULE_POLICY_CONTROLS.fastFailureSameChannelRetryCount
+  ),
+  fastFailureSameChannelRetryDelayMs: smartScheduleRetryInteger(
+    '快速失败同渠道重试延迟',
+    '毫秒',
+    0,
+    MAX_SMART_SCHEDULE_SAME_CHANNEL_RETRY_DELAY_MS
+  ).default(
+    DEFAULT_CHANNEL_MONITOR_SMART_SCHEDULE_POLICY_CONTROLS.fastFailureSameChannelRetryDelayMs
+  ),
+  slowFailureSameChannelRetryCount: smartScheduleRetryInteger(
+    '慢失败同渠道重试次数',
+    '次',
+    0,
+    MAX_SMART_SCHEDULE_SAME_CHANNEL_RETRY_COUNT
+  ).default(
+    DEFAULT_CHANNEL_MONITOR_SMART_SCHEDULE_POLICY_CONTROLS.slowFailureSameChannelRetryCount
+  ),
+  slowFailureSameChannelRetryDelayMs: smartScheduleRetryInteger(
+    '慢失败同渠道重试延迟',
+    '毫秒',
+    0,
+    MAX_SMART_SCHEDULE_SAME_CHANNEL_RETRY_DELAY_MS
+  ).default(
+    DEFAULT_CHANNEL_MONITOR_SMART_SCHEDULE_POLICY_CONTROLS.slowFailureSameChannelRetryDelayMs
+  ),
+  slowFailureRetryMaxSeconds: smartScheduleRetryInteger(
+    '慢失败重试总时限',
+    '秒',
+    1,
+    MAX_SMART_SCHEDULE_SLOW_FAILURE_RETRY_SECONDS
+  ).default(
+    DEFAULT_CHANNEL_MONITOR_SMART_SCHEDULE_POLICY_CONTROLS.slowFailureRetryMaxSeconds
+  ),
+  slowFailureRetryStatusCodes: slowRetryCodesSchema.default(
+    DEFAULT_CHANNEL_MONITOR_SMART_SCHEDULE_POLICY_CONTROLS.slowFailureRetryStatusCodes
+  ),
   slowFailureSeconds: smartScheduleFailureSecondsSchema,
   burstFailureWindowMinutes:
     smartScheduleBurstFailureWindowMinutesSchema.default(
@@ -766,6 +814,31 @@ function normalizeInactiveSmartSchedulePolicy(value: unknown): unknown {
   const policy = value as Record<string, unknown>
   const normalized: Record<string, unknown> = { ...policy }
   const defaults = DEFAULT_CHANNEL_MONITOR_SMART_SCHEDULE_POLICY_CONTROLS
+
+  const retryFields = [
+    [
+      'fastFailureSameChannelRetryCount',
+      ['fastFailureSameChannelRetryDelayMs'],
+    ],
+    [
+      'slowFailureSameChannelRetryCount',
+      [
+        'slowFailureSameChannelRetryDelayMs',
+        'slowFailureRetryMaxSeconds',
+        'slowFailureRetryStatusCodes',
+      ],
+    ],
+  ] as const
+  for (const [count, fields] of retryFields) {
+    if (smartSchedulePolicyShape[count].safeParse(policy[count]).data !== 0) {
+      continue
+    }
+    for (const name of fields) {
+      if (!smartSchedulePolicyShape[name].safeParse(policy[name]).success) {
+        normalized[name] = defaults[name]
+      }
+    }
+  }
 
   if (policy.immediateEjectionEnabled === false) {
     const inactiveThresholds = [
@@ -851,6 +924,10 @@ function validateSmartSchedulePolicy(
     applyMode: ChannelMonitorSmartScheduleApplyMode
     sampleMode: ChannelMonitorSmartScheduleSampleMode
     fastFailureSeconds: number
+    slowFailureSameChannelRetryCount: number
+    slowFailureSameChannelRetryDelayMs: number
+    slowFailureRetryMaxSeconds: number
+    slowFailureRetryStatusCodes: string
     slowFailureSeconds: number
     adaptiveSamplingEnabled: boolean
     adaptiveSamplingBasePercent: number
@@ -897,6 +974,26 @@ function validateSmartSchedulePolicy(
       path: ['slowFailureSeconds'],
       message: '慢失败界限必须大于快速失败界限',
     })
+  }
+  if (values.slowFailureSameChannelRetryCount > 0) {
+    if (!values.slowFailureRetryStatusCodes) {
+      context.addIssue({
+        code: 'custom',
+        path: ['slowFailureRetryStatusCodes'],
+        message: '启用慢失败重试时至少需要一个状态码',
+      })
+    }
+    if (
+      values.slowFailureRetryMaxSeconds <=
+      values.fastFailureSeconds +
+        values.slowFailureSameChannelRetryDelayMs / 1000
+    ) {
+      context.addIssue({
+        code: 'custom',
+        path: ['slowFailureRetryMaxSeconds'],
+        message: '慢失败重试总时限必须大于快速失败界限与慢重试间隔之和',
+      })
+    }
   }
   if (values.adaptiveSamplingEnabled === true) {
     if (values.applyMode !== 'priority_weight') {

@@ -541,8 +541,9 @@ const policyInputGroupsUseInsetRing =
     inputGroup.classList.contains('ring-inset')
   )
 const policyDialogCentered =
-  policyDialog.className.includes('top-[var(--dialog-viewport-center,50dvh)]') &&
-  policyDialog.className.includes('left-1/2')
+  policyDialog.className.includes(
+    'top-[var(--dialog-viewport-center,50dvh)]'
+  ) && policyDialog.className.includes('left-1/2')
 const policyDialogUsesInsetRing = policyDialog.classList.contains('ring-inset')
 const policyDialogUsesContentSizedViewport =
   policyDialog.classList.contains(
@@ -573,6 +574,12 @@ const policyDialogHasCompletePolicyControls = [
   '快速失败界限',
   '同渠道快速重试',
   '快速重试间隔',
+  '原渠道重试',
+  '慢失败重试',
+  '同渠道慢重试',
+  '慢重试间隔',
+  '慢失败重试状态码',
+  '慢失败重试总时限',
   '慢失败界限',
   '降级时长',
   '保护失败窗口分钟数',
@@ -596,6 +603,12 @@ const policyDialogStabilityInputsAligned = [
     'fastFailureSeconds',
     'fastFailureSameChannelRetryCount',
     'fastFailureSameChannelRetryDelayMs',
+  ],
+  [
+    'slowFailureSameChannelRetryCount',
+    'slowFailureSameChannelRetryDelayMs',
+    'slowFailureRetryStatusCodes',
+    'slowFailureRetryMaxSeconds',
   ],
   ['fastFailurePenaltyPercent', 'slowFailureSeconds', 'cooldownMinutes'],
 ].every((names) => {
@@ -671,7 +684,12 @@ conflictSurface.queryClient.setQueryData(
 )
 
 const originalAdapter = api.defaults.adapter
+let legacyPolicy:
+  | ChannelMonitorSettings['smart_schedule_group_policies'][number]
+  | undefined
 const conflictAdapter: AxiosAdapter = async (config) => {
+  const submitted = JSON.parse(config.data) as ChannelMonitorSettings
+  legacyPolicy = submitted.smart_schedule_group_policies[0]
   throw Object.assign(new Error('智能调度配置已被其他管理员更新'), {
     config,
     isAxiosError: true,
@@ -722,6 +740,7 @@ process.stdout.write(
     conflictFormClosed,
     conflictHistoryQueryInvalidated,
     conflictMonitorQueryInvalidated,
+    legacyPolicy,
     errorSettingsUseDedicatedTab,
     retryExcludeKeywordsLoadedAndSaved,
     retryExcludeKeywordsDisabledWhileSaving,

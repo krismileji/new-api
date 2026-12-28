@@ -25,6 +25,9 @@ const (
 	maxChannelMonitorSmartScheduleRuntimeFailureThreshold              = 100
 	maxChannelMonitorSmartScheduleFastFailureSameChannelRetryCount     = 10
 	maxChannelMonitorSmartScheduleFastRetryDelayMs                     = 60_000
+	maxChannelMonitorSmartScheduleSlowFailureSameChannelRetryCount     = 10
+	maxChannelMonitorSmartScheduleSlowRetryDelayMs                     = 60_000
+	maxChannelMonitorSmartScheduleSlowRetrySeconds                     = 600
 	defaultChannelMonitorSmartScheduleBurstFailureWindowMinutes        = 1
 	defaultChannelMonitorSmartScheduleBurstFailureWindowRequests       = 100
 	defaultChannelMonitorSmartScheduleBurstFailureThresholdPercent     = 10.0
@@ -34,6 +37,8 @@ const (
 	defaultChannelMonitorSmartScheduleRecoverySuccessThreshold         = 2
 	defaultChannelMonitorSmartScheduleFastFailureSameChannelRetryCount = 3
 	defaultChannelMonitorSmartScheduleFastRetryDelayMs                 = 1_000
+	defaultChannelMonitorSmartScheduleSlowRetryDelayMs                 = 1_000
+	defaultChannelMonitorSmartScheduleSlowRetryMaxSeconds              = 120
 	minChannelMonitorSmartScheduleAdaptiveSamplingWindowMinutes        = 1
 	maxChannelMonitorSmartScheduleAdaptiveSamplingWindowMinutes        = 60
 	maxChannelMonitorSmartScheduleAdaptiveSamplingWindowRequests       = 1000
@@ -65,6 +70,10 @@ type channelSmartScheduleGroupPolicy struct {
 	FastFailureSameChannelRetryCount                *int                         `json:"fast_failure_same_channel_retry_count,omitempty"`
 	FastFailureRetryDelayMs                         *int                         `json:"fast_failure_same_channel_retry_delay_ms,omitempty"`
 	SlowFailureSeconds                              *float64                     `json:"slow_failure_seconds,omitempty"`
+	SlowFailureSameChannelRetryCount                *int                         `json:"slow_failure_same_channel_retry_count,omitempty"`
+	SlowFailureRetryDelayMs                         *int                         `json:"slow_failure_same_channel_retry_delay_ms,omitempty"`
+	SlowFailureRetryStatusCodes                     *[]int                       `json:"slow_failure_retry_status_codes,omitempty"`
+	SlowFailureRetryMaxSeconds                      *int                         `json:"slow_failure_retry_max_seconds,omitempty"`
 	BurstFailureWindowMinutes                       *int                         `json:"burst_failure_window_minutes,omitempty"`
 	BurstFailureWindowRequests                      *int                         `json:"burst_failure_window_requests,omitempty"`
 	BurstFailureThresholdPercent                    *float64                     `json:"burst_failure_threshold_percent,omitempty"`
@@ -122,6 +131,11 @@ func (policy *channelSmartScheduleGroupPolicy) UnmarshalJSON(data []byte) error 
 			return errors.New("分组调度策略包含已删除的轮转、轮次或探索租约字段")
 		case "adaptive_sampling_enter_request_percent":
 			return errors.New("分组调度策略包含已删除的自适应采样统一进入请求比例字段")
+		case "slow_failure_same_channel_retry_count", "slow_failure_same_channel_retry_delay_ms",
+			"slow_failure_retry_status_codes", "slow_failure_retry_max_seconds":
+			if fields[field] == nil {
+				return errors.New("分组调度慢失败同渠道重试参数不能为 null")
+			}
 		}
 	}
 	var decoded policyAlias
@@ -220,6 +234,10 @@ type channelSmartSchedulePolicy struct {
 	FastFailureSameChannelRetryCount                int
 	FastFailureRetryDelayMs                         int
 	SlowFailureSeconds                              float64
+	SlowFailureSameChannelRetryCount                int
+	SlowFailureRetryDelayMs                         int
+	SlowFailureRetryStatusCodes                     []int
+	SlowFailureRetryMaxSeconds                      int
 	BurstFailureWindowMinutes                       int
 	BurstFailureWindowRequests                      int
 	BurstFailureThresholdPercent                    float64
@@ -335,6 +353,7 @@ func normalizeChannelSmartScheduleGroupPolicies(policies []channelSmartScheduleG
 			value := defaultChannelMonitorSmartScheduleFastRetryDelayMs
 			policy.FastFailureRetryDelayMs = &value
 		}
+		policy.applySlowFailureRetryDefaults()
 		if policy.ConsecutiveFailureThreshold == nil {
 			value := defaultChannelMonitorSmartScheduleConsecutiveFailureThreshold
 			policy.ConsecutiveFailureThreshold = &value
@@ -467,6 +486,9 @@ func normalizeChannelSmartScheduleGroupPolicies(policies []channelSmartScheduleG
 			*policy.SlowFailureSeconds <= *policy.FastFailureSeconds ||
 			*policy.SlowFailureSeconds > maxChannelMonitorSmartScheduleFailureSeconds {
 			return nil, errors.New("分组调度慢失败界限必须大于快速失败界限且不超过 60 秒")
+		}
+		if err := policy.validateSlowFailureRetry(); err != nil {
+			return nil, fmt.Errorf("分组 %s：%w", policy.Group, err)
 		}
 		if *policy.BurstFailureWindowMinutes < 1 ||
 			*policy.BurstFailureWindowMinutes > maxChannelMonitorSmartScheduleBurstFailureWindowMinutes {
@@ -624,6 +646,54 @@ func normalizeChannelSmartScheduleGroupPolicies(policies []channelSmartScheduleG
 	return normalized, nil
 }
 
+func (policy *channelSmartScheduleGroupPolicy) applySlowFailureRetryDefaults() {
+	if policy.SlowFailureSameChannelRetryCount == nil {
+		policy.SlowFailureSameChannelRetryCount = common.GetPointer(0)
+	}
+	if policy.SlowFailureRetryDelayMs == nil {
+		policy.SlowFailureRetryDelayMs = common.GetPointer(defaultChannelMonitorSmartScheduleSlowRetryDelayMs)
+	}
+	if policy.SlowFailureRetryStatusCodes == nil {
+		policy.SlowFailureRetryStatusCodes = &[]int{502, 503}
+	}
+	if policy.SlowFailureRetryMaxSeconds == nil {
+		policy.SlowFailureRetryMaxSeconds = common.GetPointer(defaultChannelMonitorSmartScheduleSlowRetryMaxSeconds)
+	}
+}
+
+func (policy channelSmartScheduleGroupPolicy) validateSlowFailureRetry() error {
+	count := *policy.SlowFailureSameChannelRetryCount
+	delay := *policy.SlowFailureRetryDelayMs
+	limit := *policy.SlowFailureRetryMaxSeconds
+	codes := *policy.SlowFailureRetryStatusCodes
+	if count < 0 || count > maxChannelMonitorSmartScheduleSlowFailureSameChannelRetryCount {
+		return errors.New("慢失败同渠道重试次数必须在 0 到 10 次之间")
+	}
+	if delay < 0 || delay > maxChannelMonitorSmartScheduleSlowRetryDelayMs {
+		return errors.New("慢失败同渠道重试延迟必须在 0 到 60000 毫秒之间")
+	}
+	if limit < 1 || limit > maxChannelMonitorSmartScheduleSlowRetrySeconds {
+		return errors.New("慢失败同渠道重试时限必须在 1 到 600 秒之间")
+	}
+	if count > 0 && float64(limit) <= *policy.FastFailureSeconds+float64(delay)/1000 {
+		return errors.New("慢失败同渠道重试时限必须大于快速失败界限与重试延迟之和")
+	}
+	if count > 0 && len(codes) == 0 {
+		return errors.New("开启慢失败同渠道重试时至少选择一个状态码")
+	}
+	var seen [100]bool
+	for _, code := range codes {
+		if code < 500 || code > 599 || code == 504 {
+			return errors.New("慢失败同渠道重试状态码必须在 500 到 599 之间，且不能包含 504")
+		}
+		if seen[code-500] {
+			return fmt.Errorf("慢失败同渠道重试状态码 %d 重复", code)
+		}
+		seen[code-500] = true
+	}
+	return nil
+}
+
 func (policy channelSmartScheduleGroupPolicy) validateFixedOrder(order model.ChannelSmartScheduleFixedOrder) error {
 	switch order.Mode {
 	case "manual":
@@ -656,6 +726,7 @@ func (policy channelSmartSchedulePolicy) fixedOrder(modelName string) *model.Cha
 }
 
 func (configured channelSmartScheduleGroupPolicy) policy() channelSmartSchedulePolicy {
+	configured.applySlowFailureRetryDefaults()
 	immediateEjectionEnabled := true
 	if configured.ImmediateEjectionEnabled != nil {
 		immediateEjectionEnabled = *configured.ImmediateEjectionEnabled
@@ -746,6 +817,10 @@ func (configured channelSmartScheduleGroupPolicy) policy() channelSmartScheduleP
 		FastFailureSameChannelRetryCount:                fastFailureSameChannelRetryCount,
 		FastFailureRetryDelayMs:                         fastFailureRetryDelayMs,
 		SlowFailureSeconds:                              *configured.SlowFailureSeconds,
+		SlowFailureSameChannelRetryCount:                *configured.SlowFailureSameChannelRetryCount,
+		SlowFailureRetryDelayMs:                         *configured.SlowFailureRetryDelayMs,
+		SlowFailureRetryStatusCodes:                     *configured.SlowFailureRetryStatusCodes,
+		SlowFailureRetryMaxSeconds:                      *configured.SlowFailureRetryMaxSeconds,
 		BurstFailureWindowMinutes:                       burstFailureWindowMinutes,
 		BurstFailureWindowRequests:                      burstFailureWindowRequests,
 		BurstFailureThresholdPercent:                    burstFailureThresholdPercent,

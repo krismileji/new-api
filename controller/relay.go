@@ -234,7 +234,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	relayInfo.RetryIndex = 0
 	relayInfo.LastError = nil
 	retryRouting := newRelayRetryRouting()
-	fastFailureRetryBudget := &relayFastFailureRetryBudget{}
+	fastFailureRetryBudget := &relayFastFailureRetryBudget{ctx: c}
 	relayInfo.RetryEmptyResponse = model.CurrentRequestPolicy().RetryZeroOutputEnabled &&
 		(relayFormat == types.RelayFormatOpenAI || relayFormat == types.RelayFormatOpenAIResponses)
 	var emptyResponse *relayEmptyResponse
@@ -313,7 +313,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			}
 			break
 		}
-		allowAlternative := retryRouting.selectedCredential == nil || ordinaryRetryable
+		allowAlternative := !retryRouting.pinnedRetry() || ordinaryRetryable
 		channel, concurrencyLease, concurrencyErr := acquireRelayChannelConcurrency(c, relayInfo, retryParam, retryRouting, channel, allowAlternative)
 		if c.GetBool(service.ChannelLocalResponseContextKey) {
 			emptyResponse.finalize()
@@ -322,7 +322,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			return
 		}
 		if concurrencyErr != nil {
-			if retryRouting.selectedCredential != nil && concurrencyErr.StatusCode == http.StatusTooManyRequests {
+			if retryRouting.pinnedRetry() && concurrencyErr.StatusCode == http.StatusTooManyRequests {
 				newAPIError = relayInfo.LastError
 				break
 			}
@@ -334,14 +334,24 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			}
 			break
 		}
-		addUsedChannel(c, channel.Id)
 		if billingErr := prepareRelayBillingForSelectedGroup(c, relayInfo, tokens, meta); billingErr != nil {
+			addUsedChannel(c, channel.Id)
 			concurrencyLease.Release()
 			finalRetryLogPending = false
 			finalRetryChannelError = nil
 			newAPIError = billingErr
 			break
 		}
+		if retryRouting.slowRetryExpired(c) {
+			concurrencyLease.Release()
+			if !fastFailureRetryBudget.useOrdinaryRetry(retryParam, ordinaryRetryable && c.Request.Context().Err() == nil) {
+				newAPIError = relayInfo.LastError
+				break
+			}
+			retryRouting.exclude(channel.Id)
+			continue
+		}
+		addUsedChannel(c, channel.Id)
 		c.Request.Body = io.NopCloser(bodyStorage)
 		emptyResponse.finalize()
 		emptyResponse = nil
@@ -349,12 +359,12 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		// The request plugins' reply checks read the answer this attempt
 		// writes; without a reply instance nothing changes.
 		service.BeginChannelDailyCostAttempt(c, channel.Id)
-		attemptStartedAt := time.Now()
+		attemptStartedAt := fastFailureRetryBudget.beginAttempt()
 		service.BeginChannelMonitorPerformanceAttempt(c, attemptStartedAt)
 		service.SetTokenProtectionChannel(c.Request.Context(), channel.Id)
 		stages.BeginAttempt(attemptStartedAt)
 		newAPIError = relayWithChannelConcurrency(c, relayInfo, relayFormat, concurrencyLease)
-		attemptDuration := time.Since(attemptStartedAt)
+		attemptDuration := relayAttemptElapsed(attemptStartedAt)
 		deferredEmpty := relayInfo.CompleteEmptyResponse != nil
 		if !deferredEmpty {
 			service.FinalizeChannelDailyCostAttempt(c, channel.Id, false)
@@ -377,14 +387,14 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		relayInfo.LastError = newAPIError
 
 		responseStarted := relayAttemptResponseStarted(c, relayInfo, relayFormat)
-		retryDecision, fastFailureRetryDelay := fastFailureRetryBudget.decide(
+		retryDecision, retryDelay := fastFailureRetryBudget.decide(
 			relayRetryGroup(c, retryParam.TokenGroup),
 			retryParam.ModelName,
 			channel.Id,
 			attemptDuration,
 			!responseStarted && isFastFailureSameChannelRetryable(c, newAPIError),
 			!responseStarted && shouldRetry(c, newAPIError, common.RetryTimes-retryParam.GetRetry()),
-			newAPIError.StatusCode,
+			sameChannelRetryStatus(c, newAPIError.StatusCode, !deferredEmpty && relayFormat != types.RelayFormatOpenAIRealtime),
 		)
 		if deferredEmpty && retryDecision == relayRetryNone {
 			newAPIError = completeRelayEmptyResponse(c, relayInfo, relayFormat, channel.Id)
@@ -399,8 +409,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			retryParam.IsRetry = true
 		}
 		switch retryDecision {
-		case relayRetryFastFailureSameChannel:
+		case relayRetryFastFailureSameChannel, relayRetrySlowFailureSameChannel:
 			retryRouting.retrySameChannel(channel, relayRetryGroup(c, retryParam.TokenGroup))
+			retryRouting.slowRetryDeadline = fastFailureRetryBudget.slowRetryDeadline
 			if newAPIError.StatusCode == http.StatusTooManyRequests {
 				retryRouting.keepRateLimitedCredential(c)
 			}
@@ -410,7 +421,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 		if shouldRetry {
 			decision.Action = "retry"
-			if types.IsModelCapacityError(newAPIError) {
+			if retryDecision == relayRetrySlowFailureSameChannel {
+				decision.Reason, decision.Source = "慢失败原渠道重试", "system"
+			} else if types.IsModelCapacityError(newAPIError) {
 				decision.Reason, decision.Source = "模型容量不足", "system"
 			} else if retryDecision == relayRetryFastFailureSameChannel {
 				decision.Reason, decision.Source = "retry_status_matched", "system"
@@ -443,8 +456,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		if !shouldRetry {
 			break
 		}
-		if retryDecision == relayRetryFastFailureSameChannel &&
-			!waitForRelayFastFailureRetry(c.Request.Context(), fastFailureRetryDelay) {
+		if retryDecision != relayRetryOrdinary && !fastFailureRetryBudget.waitForSameChannelRetry(c.Request.Context(), retryDelay) {
 			break
 		}
 		attemptIndex++
@@ -616,6 +628,10 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 		setupFailedChannels[channel.Id] = struct{}{}
 		lastSetupError = setupErr
 		retryRouting.exclude(channel.Id)
+		if retryRouting.pinnedRetry() {
+			retryRouting.sameChannelRetryUnavailable = true
+			return nil, setupErr
+		}
 	}
 }
 
@@ -1137,7 +1153,7 @@ func executeTaskSubmissionWith(
 		SelectionOptions: service.ChannelSelectionOptionsForRequest(c, 0),
 	}
 	retryRouting := newRelayRetryRouting()
-	fastFailureRetryBudget := &relayFastFailureRetryBudget{}
+	fastFailureRetryBudget := &relayFastFailureRetryBudget{ctx: c}
 	attemptIndex := 0
 	successfulChannelID := 0
 	attemptState, err := relaycommon.NewRelayAttemptState(c, relayInfo)
@@ -1209,7 +1225,7 @@ func executeTaskSubmissionWith(
 				taskErr = service.TaskErrorWrapperLocal(channelErr.Err, "get_channel_failed", channelErr.StatusCode)
 				break
 			}
-			allowAdmissionFallback = retryRouting.selectedCredential == nil || ordinaryRetryable
+			allowAdmissionFallback = !retryRouting.pinnedRetry() || ordinaryRetryable
 		}
 		diagnostics.attempt(attemptIndex+1, channel, relayInfo.LockedChannel != nil)
 
@@ -1227,7 +1243,7 @@ func executeTaskSubmissionWith(
 		}
 		channel, concurrencyLease, concurrencyErr := acquireRelayChannelConcurrency(c, relayInfo, retryParam, retryRouting, channel, allowAdmissionFallback)
 		if concurrencyErr != nil {
-			if retryRouting.selectedCredential != nil && concurrencyErr.StatusCode == http.StatusTooManyRequests {
+			if retryRouting.pinnedRetry() && concurrencyErr.StatusCode == http.StatusTooManyRequests {
 				break
 			}
 			finalRetryLogPending = false
@@ -1235,16 +1251,24 @@ func executeTaskSubmissionWith(
 			taskErr = service.TaskErrorWrapperLocal(concurrencyErr.Err, "channel_concurrency_limit", concurrencyErr.StatusCode)
 			break
 		}
+		if retryRouting.slowRetryExpired(c) {
+			concurrencyLease.Release()
+			if !fastFailureRetryBudget.useOrdinaryRetry(retryParam, allowAdmissionFallback && c.Request.Context().Err() == nil) {
+				break
+			}
+			retryRouting.exclude(channel.Id)
+			continue
+		}
 		addUsedChannel(c, channel.Id)
 		c.Request.Body = io.NopCloser(bodyStorage)
 
 		service.BeginChannelDailyCostAttempt(c, channel.Id)
-		attemptStartedAt := time.Now()
+		attemptStartedAt := fastFailureRetryBudget.beginAttempt()
 		service.BeginChannelMonitorPerformanceAttempt(c, attemptStartedAt)
 		stage = "submit"
 		service.SetTokenProtectionChannel(c.Request.Context(), channel.Id)
 		result, taskErr = relayTaskWithChannelConcurrency(c, relayInfo, concurrencyLease, submit)
-		attemptDuration := time.Since(attemptStartedAt)
+		attemptDuration := relayAttemptElapsed(attemptStartedAt)
 		if retryParam.ModelName == "" && relayInfo.OriginModelName != "" {
 			retryParam.ModelName = relayInfo.OriginModelName
 		}
@@ -1263,23 +1287,24 @@ func executeTaskSubmissionWith(
 		if retryModelName == "" {
 			retryModelName = relayInfo.OriginModelName
 		}
-		retryDecision, fastFailureRetryDelay := fastFailureRetryBudget.decide(
+		retryDecision, retryDelay := fastFailureRetryBudget.decide(
 			relayRetryGroup(c, retryParam.TokenGroup),
 			retryModelName,
 			channel.Id,
 			attemptDuration,
 			!responseStarted && !service.ShouldIncludeErrorInRetry(taskErrorForChannelLog(taskErr).ErrorWithStatusCode()) && shouldRetryTaskRelay(c, channel.Id, taskErr, 1),
 			!responseStarted && shouldRetryTaskRelay(c, channel.Id, taskErr, common.RetryTimes-retryParam.GetRetry()),
-			taskErr.StatusCode,
+			sameChannelRetryStatus(c, taskErr.StatusCode, allowAlternative),
 		)
 		shouldRetry := retryDecision != relayRetryNone
 		if shouldRetry {
 			retryParam.IsRetry = true
 		}
 		switch retryDecision {
-		case relayRetryFastFailureSameChannel:
+		case relayRetryFastFailureSameChannel, relayRetrySlowFailureSameChannel:
 			if allowAlternative {
 				retryRouting.retrySameChannel(channel, relayRetryGroup(c, retryParam.TokenGroup))
+				retryRouting.slowRetryDeadline = fastFailureRetryBudget.slowRetryDeadline
 				if taskErr.StatusCode == http.StatusTooManyRequests {
 					retryRouting.keepRateLimitedCredential(c)
 				}
@@ -1296,7 +1321,9 @@ func executeTaskSubmissionWith(
 		decision := decideTaskRetry(c, taskErr, common.RetryTimes-retryParam.GetRetry())
 		if shouldRetry {
 			decision.Action = "retry"
-			if decision.Reason != service.RetryIncludeKeywordsReason {
+			if retryDecision == relayRetrySlowFailureSameChannel {
+				decision.Reason, decision.Source = "慢失败原渠道重试", "system"
+			} else if decision.Reason != service.RetryIncludeKeywordsReason {
 				decision.Reason = "retry_status_matched"
 				if allowAlternative && retryDecision == relayRetryFastFailureSameChannel && taskErr.StatusCode == http.StatusTooManyRequests {
 					decision.Reason = "429 原渠道原 Key 重试"
@@ -1332,8 +1359,7 @@ func executeTaskSubmissionWith(
 		if !shouldRetry {
 			break
 		}
-		if retryDecision == relayRetryFastFailureSameChannel &&
-			!waitForRelayFastFailureRetry(c.Request.Context(), fastFailureRetryDelay) {
+		if retryDecision != relayRetryOrdinary && !fastFailureRetryBudget.waitForSameChannelRetry(c.Request.Context(), retryDelay) {
 			break
 		}
 		attemptIndex++

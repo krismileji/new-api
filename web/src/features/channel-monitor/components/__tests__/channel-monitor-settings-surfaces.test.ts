@@ -22,12 +22,15 @@ import { expect, test } from 'vitest'
 
 import { runBunFixture } from '@/test-utils/run-bun-fixture'
 
+import type { ChannelMonitorSmartScheduleGroupPolicy } from '../../types'
+
 type SettingsSurfaceResult = {
   allNotificationTypesSelected: boolean
   conflictExecutionsQueryInvalidated: boolean
   conflictFormClosed: boolean
   conflictHistoryQueryInvalidated: boolean
   conflictMonitorQueryInvalidated: boolean
+  legacyPolicy: ChannelMonitorSmartScheduleGroupPolicy
   errorSettingsUseDedicatedTab: boolean
   retryExcludeKeywordsLoadedAndSaved: boolean
   retryExcludeKeywordsDisabledWhileSaving: boolean
@@ -138,6 +141,20 @@ test(
   { timeout: 15_000 },
   () => {
     expect(runSettingsSurfaceFixture().staleDraftBlocked).toBe(true)
+  }
+)
+
+test(
+  '提交旧分组配置时保留原快速重试次数且慢失败重试默认关闭',
+  { timeout: 15_000 },
+  () => {
+    expect(runSettingsSurfaceFixture().legacyPolicy).toMatchObject({
+      fast_failure_same_channel_retry_count: 2,
+      slow_failure_same_channel_retry_count: 0,
+      slow_failure_same_channel_retry_delay_ms: 1000,
+      slow_failure_retry_max_seconds: 120,
+      slow_failure_retry_status_codes: [502, 503],
+    })
   }
 )
 

@@ -148,10 +148,14 @@ func acquireRelayChannelConcurrency(
 	var saturatedChannels []int
 	waitDuration := channelConcurrencyWaitDuration()
 	waitDeadline := time.Now().Add(waitDuration)
+	ordinaryDeadline := waitDeadline
+	if deadline := retryRouting.slowRetryDeadline; !deadline.IsZero() && deadline.Before(waitDeadline) {
+		waitDeadline = deadline
+	}
 	admissionCtx, admission := service.NewChannelAdmission(c.Request.Context(), waitDeadline)
 	defer admission.Close()
 	_, specificChannel := c.Get("specific_channel_id")
-	pinnedRetry := retryRouting.selectedCredential != nil
+	pinnedRetry := retryRouting.pinnedRetry()
 	for {
 		if channel != nil {
 			if handled, localErr := tryChannelSmallInputResponse(c, info, channel.Id); handled || localErr != nil {
@@ -191,12 +195,14 @@ func acquireRelayChannelConcurrency(
 				return nil, nil, lastSaturatedError
 			}
 			if pinnedRetry {
-				// The 429 retry kept the original Key for the whole wait.
 				// Only a budgeted ordinary retry can now try a different channel.
 				retryParam.IncreaseRetry()
 				pinnedRetry = false
+				retryRouting.slowRetryDeadline = time.Time{}
 				admission.Close()
 				admission.Waiting = false
+				waitDeadline = ordinaryDeadline
+				admission.Deadline = ordinaryDeadline
 			}
 
 			_, alreadyExcluded := retryRouting.excluded[channel.Id]

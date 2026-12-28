@@ -15,21 +15,52 @@ import (
 
 type relayRetryDecision uint8
 
+// Keep attempt measurement separate from the request-wide retry deadline.
+var relayAttemptElapsed = time.Since
+
 const (
 	relayRetryNone relayRetryDecision = iota
 	relayRetryFastFailureSameChannel
+	relayRetrySlowFailureSameChannel
 	relayRetryOrdinary
 )
 
 type relayFastFailureRetryBudget struct {
+	ctx                   *gin.Context
 	loaded                bool
 	enabled               bool
 	policies              smartScheduleGroupPolicies
 	channelID             int
 	used                  int
+	slowUsed              int
+	firstAttemptAt        time.Time
+	slowRetryDeadline     time.Time
 	rateLimitUsed         int
 	rateLimitRetryCount   int
 	rateLimitRetryDelayMs int
+}
+
+// Time spent on earlier channels, admission and retry delays counts against
+// the slow retry window. Only a new request gets a fresh clock.
+func (budget *relayFastFailureRetryBudget) beginAttempt() time.Time {
+	now := time.Now()
+	if budget.firstAttemptAt.IsZero() {
+		budget.firstAttemptAt = now
+	}
+	return now
+}
+
+// Preserve the existing fast and 429 paths. A synthetic gateway error (for
+// example an empty 200 response) must never opt a request into slow replay.
+func sameChannelRetryStatus(c *gin.Context, status int, allowSlow bool) int {
+	if status == http.StatusTooManyRequests {
+		return status
+	}
+	if !allowSlow || status < 500 || status != common.GetContextKeyInt(c, service.UpstreamResponseStatusContextKey) ||
+		!service.WasChannelDailyCostRequestDispatched(c) {
+		return 0
+	}
+	return status
 }
 
 func (budget *relayFastFailureRetryBudget) decide(
@@ -37,13 +68,14 @@ func (budget *relayFastFailureRetryBudget) decide(
 	modelName string,
 	channelID int,
 	attemptDuration time.Duration,
-	fastFailureRetryable bool,
+	sameChannelRetryable bool,
 	ordinaryRetryable bool,
 	statusCode int,
 ) (relayRetryDecision, time.Duration) {
-	if fastFailureRetryable {
-		if retryDelay, ok := budget.take(group, modelName, channelID, attemptDuration, statusCode); ok {
-			return relayRetryFastFailureSameChannel, retryDelay
+	budget.slowRetryDeadline = time.Time{}
+	if sameChannelRetryable {
+		if decision, delay := budget.take(group, modelName, channelID, attemptDuration, statusCode); decision != relayRetryNone {
+			return decision, delay
 		}
 	}
 	if ordinaryRetryable {
@@ -59,14 +91,13 @@ func (budget *relayFastFailureRetryBudget) take(
 	channelID int,
 	attemptDuration time.Duration,
 	statusCode int,
-) (time.Duration, bool) {
+) (relayRetryDecision, time.Duration) {
 	if channelID <= 0 || attemptDuration < 0 {
-		return 0, false
+		return relayRetryNone, 0
 	}
 	if budget.channelID != channelID {
+		budget.resetChannelVisit()
 		budget.channelID = channelID
-		budget.used = 0
-		budget.rateLimitUsed = 0
 	}
 	if !budget.loaded {
 		settings := getChannelMonitorSettings()
@@ -77,7 +108,7 @@ func (budget *relayFastFailureRetryBudget) take(
 		budget.rateLimitRetryDelayMs = settings.SmartScheduleRateLimitRetryDelayMs
 	}
 	if !budget.enabled {
-		return 0, false
+		return relayRetryNone, 0
 	}
 
 	for _, configured := range budget.policies {
@@ -85,29 +116,57 @@ func (budget *relayFastFailureRetryBudget) take(
 			continue
 		}
 		policy := configured.policy()
-		if len(policy.Models) > 0 && !slices.Contains(policy.Models, modelName) {
-			return 0, false
-		}
-		count, delayMs, used := policy.FastFailureSameChannelRetryCount, policy.FastFailureRetryDelayMs, &budget.used
-		if statusCode == http.StatusTooManyRequests {
-			count, delayMs, used = budget.rateLimitRetryCount, budget.rateLimitRetryDelayMs, &budget.rateLimitUsed
-		}
-		if count <= 0 || *used >= count {
-			return 0, false
-		}
 		fastFailureThreshold := time.Duration(policy.FastFailureSeconds * float64(time.Second))
-		if statusCode != http.StatusTooManyRequests && attemptDuration > fastFailureThreshold {
-			return 0, false
+		if budget.ctx != nil && statusCode >= 500 && attemptDuration > fastFailureThreshold &&
+			policy.SlowFailureSameChannelRetryCount > 0 && len(policy.Models) > 0 {
+			if matched := service.ChannelRoutingPoolModel(budget.ctx, group, channelID); matched != "" {
+				modelName = matched
+			}
 		}
-		*used++
-		return time.Duration(delayMs) * time.Millisecond, true
+		if len(policy.Models) > 0 && !slices.Contains(policy.Models, modelName) {
+			return relayRetryNone, 0
+		}
+		if statusCode == http.StatusTooManyRequests {
+			if budget.rateLimitUsed >= budget.rateLimitRetryCount {
+				return relayRetryNone, 0
+			}
+			budget.rateLimitUsed++
+			return relayRetryFastFailureSameChannel, time.Duration(budget.rateLimitRetryDelayMs) * time.Millisecond
+		}
+		// Alternating fast and slow failures cannot stack both allowances.
+		fast, slow := policy.FastFailureSameChannelRetryCount, policy.SlowFailureSameChannelRetryCount
+		if budget.used+budget.slowUsed >= max(fast, slow) {
+			return relayRetryNone, 0
+		}
+		if attemptDuration <= fastFailureThreshold {
+			if budget.used >= fast {
+				return relayRetryNone, 0
+			}
+			budget.used++
+			return relayRetryFastFailureSameChannel, time.Duration(policy.FastFailureRetryDelayMs) * time.Millisecond
+		}
+		if budget.slowUsed >= slow || !slices.Contains(policy.SlowFailureRetryStatusCodes, statusCode) {
+			return relayRetryNone, 0
+		}
+		delay := time.Duration(policy.SlowFailureRetryDelayMs) * time.Millisecond
+		window := time.Duration(policy.SlowFailureRetryMaxSeconds) * time.Second
+		deadline := budget.firstAttemptAt.Add(window)
+		if !time.Now().Add(delay).Before(deadline) {
+			return relayRetryNone, 0
+		}
+		budget.slowRetryDeadline = deadline
+		budget.slowUsed++
+		return relayRetrySlowFailureSameChannel, delay
 	}
-	return 0, false
+	return relayRetryNone, 0
 }
 
-func waitForRelayFastFailureRetry(ctx context.Context, delay time.Duration) bool {
+func (budget *relayFastFailureRetryBudget) waitForSameChannelRetry(ctx context.Context, delay time.Duration) bool {
 	if ctx.Err() != nil {
 		return false
+	}
+	if !budget.slowRetryDeadline.IsZero() {
+		delay = min(delay, time.Until(budget.slowRetryDeadline))
 	}
 	if delay <= 0 {
 		return true
@@ -116,7 +175,7 @@ func waitForRelayFastFailureRetry(ctx context.Context, delay time.Duration) bool
 	defer timer.Stop()
 	select {
 	case <-timer.C:
-		return true
+		return ctx.Err() == nil
 	case <-ctx.Done():
 		return false
 	}
@@ -125,6 +184,8 @@ func waitForRelayFastFailureRetry(ctx context.Context, delay time.Duration) bool
 func (budget *relayFastFailureRetryBudget) resetChannelVisit() {
 	budget.channelID = 0
 	budget.used = 0
+	budget.slowUsed = 0
+	budget.slowRetryDeadline = time.Time{}
 	budget.rateLimitUsed = 0
 }
 
@@ -137,14 +198,18 @@ func resolveUnavailableSameChannelRetry(
 	if routing == nil || !routing.takeSameChannelRetryUnavailable() {
 		return false, false
 	}
-	if retryParam == nil || !ordinaryRetryable {
-		return true, false
+	return true, budget.useOrdinaryRetry(retryParam, ordinaryRetryable)
+}
+
+func (budget *relayFastFailureRetryBudget) useOrdinaryRetry(retryParam *service.RetryParam, allowed bool) bool {
+	if retryParam == nil || !allowed {
+		return false
 	}
 	retryParam.IncreaseRetry()
 	if budget != nil {
 		budget.resetChannelVisit()
 	}
-	return true, true
+	return true
 }
 
 func relayRetryGroup(c *gin.Context, tokenGroup string) string {

@@ -223,6 +223,7 @@ function SmartScheduleGroupPoliciesFixture(props: {
               },
               applyMode: 'priority_weight',
               models: [],
+              modelOrder: [],
               minSamples: 5,
               recoveryStabilityScore: 95,
               fastFailurePenaltyPercent: 40,
@@ -319,6 +320,74 @@ function SmartScheduleGroupPolicyFieldsFixture(props: {
 }
 
 describe('channel monitor settings dialog', () => {
+  test('分组默认关闭慢失败重试，快速重试与稳定性均关闭时也能独立配置并重新打开', async () => {
+    const user = userEvent.setup()
+    render(<SmartScheduleGroupPoliciesFixture configured />)
+    const edit = screen.getByRole('button', { name: '编辑分组策略 vip' })
+    await user.click(edit)
+    const slow = within(
+      await screen.findByRole('group', { name: '慢失败重试' })
+    )
+    const toggle = slow.getByRole('switch', { name: '启用慢失败重试' })
+    const count = slow.getByRole('spinbutton', { name: '同渠道慢重试' })
+    const delay = slow.getByRole('spinbutton', { name: '慢重试间隔' })
+    const limit = slow.getByRole('spinbutton', { name: '慢失败重试总时限' })
+    const codes = slow.getByRole('textbox', { name: '慢失败重试状态码' })
+    expect(toggle).not.toBeChecked()
+    expect(count).toHaveValue(0)
+    expect(delay).toHaveValue(1000)
+    expect(limit).toHaveValue(120)
+    expect(codes).toHaveValue('502,503')
+    for (const input of [count, delay, limit, codes]) {
+      expect(input).toBeDisabled()
+    }
+    await user.click(toggle)
+    expect(count).toHaveValue(1)
+    expect(screen.getByRole('switch', { name: '稳定性保护' })).not.toBeChecked()
+    expect(
+      screen.getByRole('switch', { name: '启用快速失败重试' })
+    ).not.toBeChecked()
+    expect(
+      screen.getByRole('spinbutton', { name: '快速失败界限' })
+    ).toBeEnabled()
+    await user.clear(count)
+    await user.type(count, '3')
+    await user.clear(delay)
+    await user.type(delay, '0')
+    await user.clear(limit)
+    await user.type(limit, '85')
+    await user.clear(codes)
+    await user.type(codes, '502,524')
+    await user.click(screen.getByRole('button', { name: '应用到当前设置' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    await user.click(edit)
+    const reopened = within(
+      await screen.findByRole('group', { name: '慢失败重试' })
+    )
+    expect(reopened.getByRole('switch')).toBeChecked()
+    expect(
+      reopened.getByRole('spinbutton', { name: '同渠道慢重试' })
+    ).toHaveValue(3)
+    expect(
+      reopened.getByRole('spinbutton', { name: '慢重试间隔' })
+    ).toHaveValue(0)
+    expect(
+      reopened.getByRole('spinbutton', { name: '慢失败重试总时限' })
+    ).toHaveValue(85)
+    expect(reopened.getByRole('textbox')).toHaveValue('502,524')
+    const reopenedCount = reopened.getByRole('spinbutton', {
+      name: '同渠道慢重试',
+    })
+    await user.clear(reopenedCount)
+    expect(reopenedCount).toBeEnabled()
+    await user.type(reopenedCount, '0')
+    expect(reopened.getByRole('switch')).not.toBeChecked()
+    expect(reopened.getByRole('textbox')).toBeDisabled()
+    await user.click(reopened.getByRole('switch'))
+    expect(reopenedCount).toHaveValue(3)
+    expect(reopened.getByRole('textbox')).toHaveValue('502,524')
+  })
+
   test('edits one global 429 policy and submits zero when retries are disabled', async () => {
     const user = userEvent.setup()
     let submitted: ChannelMonitorSettingsFormValues | undefined
@@ -696,6 +765,10 @@ describe('channel monitor settings dialog', () => {
       '快速失败界限',
       '同渠道快速重试',
       '快速重试间隔',
+      '同渠道慢重试',
+      '慢重试间隔',
+      '慢失败重试状态码',
+      '慢失败重试总时限',
       '慢失败界限',
       '降级时长',
       '保护失败窗口分钟数',

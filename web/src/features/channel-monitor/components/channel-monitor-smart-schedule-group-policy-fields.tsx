@@ -24,9 +24,11 @@ import { useWatch, type UseFormReturn } from 'react-hook-form'
 import { MultiSelect } from '@/components/multi-select'
 import { Button } from '@/components/ui/button'
 import {
+  Field,
   FieldDescription,
   FieldGroup,
   FieldLegend,
+  FieldSeparator,
   FieldSet,
 } from '@/components/ui/field'
 import {
@@ -36,6 +38,7 @@ import {
   FormItem,
   FormMessage,
 } from '@/components/ui/form'
+import { Input } from '@/components/ui/input'
 import {
   InputGroup,
   InputGroupAddon,
@@ -54,6 +57,8 @@ import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 
 import { DEFAULT_CHANNEL_MONITOR_SMART_SCHEDULE_POLICY_CONTROLS } from '../constants'
 import {
+  DEFAULT_SMART_SCHEDULE_SLOW_FAILURE_ENABLED_RETRY_COUNT,
+  MAX_SMART_SCHEDULE_SLOW_FAILURE_RETRY_SECONDS,
   MAX_SMART_SCHEDULE_COOLDOWN_MINUTES,
   MAX_SMART_SCHEDULE_ADAPTIVE_MIN_COMPARABLE_CHANNELS,
   MAX_SMART_SCHEDULE_ADAPTIVE_SAMPLING_BASE_PERCENT,
@@ -64,8 +69,8 @@ import {
   MAX_SMART_SCHEDULE_BURST_FAILURE_WINDOW_REQUESTS,
   MAX_SMART_SCHEDULE_EXPLORATION_PROMPT_K_TOKENS,
   MAX_SMART_SCHEDULE_EXPLORATION_TRAFFIC_PERCENT,
-  MAX_SMART_SCHEDULE_FAST_FAILURE_SAME_CHANNEL_RETRY_COUNT,
-  MAX_SMART_SCHEDULE_FAST_FAILURE_SAME_CHANNEL_RETRY_DELAY_MS,
+  MAX_SMART_SCHEDULE_SAME_CHANNEL_RETRY_COUNT,
+  MAX_SMART_SCHEDULE_SAME_CHANNEL_RETRY_DELAY_MS,
   MAX_SMART_SCHEDULE_JITTER_SLOW_THRESHOLD_SECONDS,
   MAX_SMART_SCHEDULE_JITTER_TOLERANCE_PERCENT,
   MAX_SMART_SCHEDULE_MIN_SAMPLES,
@@ -199,7 +204,7 @@ function GroupPolicyMetricFields(props: {
   )
 }
 
-type AdaptiveSamplingFieldName =
+type GroupPolicyNumberFieldName =
   | 'firstTokenContext.baseTokens'
   | 'firstTokenContext.secondsPer10KTokens'
   | 'firstTokenContext.maxExtraSeconds'
@@ -215,73 +220,234 @@ type AdaptiveSamplingFieldName =
   | 'adaptiveSamplingRecoverRequestPercent'
   | 'adaptiveSamplingSwitchConfirmRequestPercent'
   | 'adaptiveSamplingMinComparableChannels'
+  | 'fastFailureSeconds'
+  | 'fastFailureSameChannelRetryCount'
+  | 'fastFailureSameChannelRetryDelayMs'
+  | 'slowFailureSameChannelRetryCount'
+  | 'slowFailureSameChannelRetryDelayMs'
+  | 'slowFailureRetryMaxSeconds'
 
-type AdaptiveSamplingHelpKey =
-  | 'firstTokenContextBaseTokens'
-  | 'firstTokenContextSecondsPer10KTokens'
-  | 'firstTokenContextMaxExtraSeconds'
-  | 'adaptiveSamplingBasePercent'
-  | 'adaptiveSamplingMaxPercent'
-  | 'adaptiveSamplingErrorWarningPercent'
-  | 'adaptiveSamplingErrorCriticalPercent'
-  | 'adaptiveSamplingFirstTokenWarningSeconds'
-  | 'adaptiveSamplingFirstTokenCriticalSeconds'
-  | 'adaptiveSamplingWindowMinutes'
-  | 'adaptiveSamplingWindowRequests'
-  | 'adaptiveSamplingFirstTokenWarningRequestPercent'
-  | 'adaptiveSamplingRecoverRequestPercent'
-  | 'adaptiveSamplingSwitchConfirmRequestPercent'
-  | 'adaptiveSamplingMinComparableChannels'
-
-function AdaptiveSamplingNumberField(props: {
+function GroupPolicyNumberField(props: {
   form: UseFormReturn<ChannelMonitorSmartSchedulePolicyFormValues>
-  name: AdaptiveSamplingFieldName
+  name: GroupPolicyNumberFieldName
   label: string
   min: number
   max: number
   step: number
   unit: string
-  helpKey: AdaptiveSamplingHelpKey
+  helpKey: ChannelMonitorSettingHelpKey
   description?: string
+  disabled?: boolean
+  onValueChange?: (value: string) => void
 }) {
-  const inputId = `channel-monitor-group-policy-${props.name}`
   return (
     <FormField
       control={props.form.control}
       name={props.name}
-      render={({ field }) => (
-        <FormItem>
+      render={({ field, fieldState }) => (
+        <FormItem
+          className='min-w-0'
+          data-disabled={props.disabled}
+          data-invalid={fieldState.invalid}
+        >
           <ChannelMonitorSettingLabel
             label={props.label}
             helpKey={props.helpKey}
-            htmlFor={inputId}
           />
-          <FormControl>
-            <InputGroup className='ring-inset'>
+          <InputGroup className='ring-inset'>
+            <FormControl>
               <InputGroupInput
-                id={inputId}
                 type='number'
                 min={props.min}
                 max={props.max}
                 step={props.step}
                 inputMode={props.step < 1 ? 'decimal' : 'numeric'}
+                {...field}
                 value={field.value ?? ''}
-                onBlur={field.onBlur}
-                onChange={field.onChange}
-                name={field.name}
-                ref={field.ref}
-                aria-invalid={props.form.getFieldState(props.name).invalid}
+                disabled={props.disabled}
+                onChange={(event) => {
+                  field.onChange(event)
+                  props.onValueChange?.(event.target.value)
+                }}
               />
-              <InputGroupAddon align='inline-end'>{props.unit}</InputGroupAddon>
-            </InputGroup>
-          </FormControl>
-          {props.description ? (
+            </FormControl>
+            <InputGroupAddon align='inline-end'>{props.unit}</InputGroupAddon>
+          </InputGroup>
+          {props.description && (
             <FormDescription>{props.description}</FormDescription>
-          ) : null}
+          )}
           <FormMessage />
         </FormItem>
       )}
     />
+  )
+}
+
+function GroupPolicyRetryFields(props: {
+  form: UseFormReturn<ChannelMonitorSmartSchedulePolicyFormValues>
+  kind: 'fast' | 'slow'
+}) {
+  const slow = props.kind === 'slow'
+  const name = slow
+    ? 'slowFailureSameChannelRetryCount'
+    : 'fastFailureSameChannelRetryCount'
+  const delay = slow
+    ? 'slowFailureSameChannelRetryDelayMs'
+    : 'fastFailureSameChannelRetryDelayMs'
+  const count = useWatch({ control: props.form.control, name })
+  // The count doubles as the switch. Keep an emptied input editable.
+  const enabled = count != null && (String(count) === '' || Number(count) !== 0)
+  const initialCount = slow
+    ? DEFAULT_SMART_SCHEDULE_SLOW_FAILURE_ENABLED_RETRY_COUNT
+    : DEFAULT_CHANNEL_MONITOR_SMART_SCHEDULE_POLICY_CONTROLS.fastFailureSameChannelRetryCount
+  const lastCount = useRef(count > 0 ? count : initialCount)
+  const title = slow ? '慢失败重试' : '快速失败重试'
+  const clearInactiveErrors = () => {
+    if (slow) {
+      props.form.clearErrors([
+        delay,
+        'slowFailureRetryMaxSeconds',
+        'slowFailureRetryStatusCodes',
+      ])
+    } else {
+      props.form.clearErrors(delay)
+    }
+  }
+
+  return (
+    <FieldSet className='min-w-0 gap-3'>
+      <FieldLegend variant='label'>{title}</FieldLegend>
+      <Field orientation='horizontal' className='justify-between gap-4'>
+        <FieldDescription>
+          {slow
+            ? '单次失败耗时超过快速失败界限，且状态码在下方列表中时，才在原渠道重试。上游可能已处理请求，重试有重复计费风险。'
+            : '单次失败耗时不超过快速失败界限时，在原渠道重试。'}
+        </FieldDescription>
+        <Switch
+          checked={enabled}
+          aria-label={`启用${title}`}
+          onCheckedChange={(checked) => {
+            if (!checked) clearInactiveErrors()
+            props.form.setValue(name, checked ? lastCount.current : 0, {
+              shouldDirty: true,
+              shouldValidate: true,
+            })
+          }}
+        />
+      </Field>
+      <FieldGroup
+        className={
+          slow
+            ? 'grid items-start gap-4 sm:grid-cols-2 lg:grid-cols-4'
+            : 'grid items-start gap-4 sm:grid-cols-3'
+        }
+      >
+        {!slow && (
+          <GroupPolicyNumberField
+            form={props.form}
+            name='fastFailureSeconds'
+            label='快速失败界限'
+            helpKey='fastFailureThreshold'
+            min={0.1}
+            max={59.9}
+            step={0.1}
+            unit='秒'
+            description='区分快慢重试，也用于稳定性评分'
+          />
+        )}
+        <GroupPolicyNumberField
+          form={props.form}
+          name={name}
+          label={slow ? '同渠道慢重试' : '同渠道快速重试'}
+          helpKey={
+            slow ? 'slowFailureSameChannelRetry' : 'fastFailureSameChannelRetry'
+          }
+          min={0}
+          max={MAX_SMART_SCHEDULE_SAME_CHANNEL_RETRY_COUNT}
+          step={1}
+          unit='次'
+          disabled={!enabled}
+          onValueChange={(value) => {
+            if (value === '') return
+            const next = Number(value)
+            if (next === 0) clearInactiveErrors()
+            if (
+              Number.isInteger(next) &&
+              next > 0 &&
+              next <= MAX_SMART_SCHEDULE_SAME_CHANNEL_RETRY_COUNT
+            ) {
+              lastCount.current = next
+            }
+          }}
+          description='额外重试次数，0 表示关闭'
+        />
+        <GroupPolicyNumberField
+          form={props.form}
+          name={delay}
+          label={slow ? '慢重试间隔' : '快速重试间隔'}
+          helpKey={
+            slow
+              ? 'slowFailureSameChannelRetryDelay'
+              : 'fastFailureSameChannelRetryDelay'
+          }
+          min={0}
+          max={MAX_SMART_SCHEDULE_SAME_CHANNEL_RETRY_DELAY_MS}
+          step={1}
+          unit='毫秒'
+          disabled={!enabled}
+          description='每次重试前等待，0 表示立即重试'
+        />
+        {slow && (
+          <>
+            <FormField
+              control={props.form.control}
+              name='slowFailureRetryStatusCodes'
+              render={({ field, fieldState }) => (
+                <FormItem
+                  className='min-w-0'
+                  data-disabled={!enabled}
+                  data-invalid={fieldState.invalid}
+                >
+                  <ChannelMonitorSettingLabel
+                    label='慢失败重试状态码'
+                    helpKey='slowFailureRetryStatusCodes'
+                  />
+                  <FormControl>
+                    <Input
+                      {...field}
+                      className='ring-inset'
+                      placeholder='502,503'
+                      disabled={!enabled}
+                    />
+                  </FormControl>
+                  <FormDescription>
+                    用逗号分隔，限 500–599，排除 504
+                  </FormDescription>
+                  <FormMessage />
+                </FormItem>
+              )}
+            />
+            <GroupPolicyNumberField
+              form={props.form}
+              name='slowFailureRetryMaxSeconds'
+              label='慢失败重试总时限'
+              helpKey='slowFailureRetryMaxSeconds'
+              min={1}
+              max={MAX_SMART_SCHEDULE_SLOW_FAILURE_RETRY_SECONDS}
+              step={1}
+              unit='秒'
+              disabled={!enabled}
+              description='从首次上游尝试起算，含等待时间'
+            />
+          </>
+        )}
+      </FieldGroup>
+      {slow && (
+        <FieldDescription>
+          总时限须大于快速失败界限与慢重试间隔之和。到期后不再发起慢重试，已开始的请求继续执行。
+        </FieldDescription>
+      )}
+    </FieldSet>
   )
 }
 
@@ -324,20 +490,6 @@ export function ChannelMonitorSmartScheduleGroupPolicyFields(
     control: props.form.control,
     name: 'adaptiveSamplingEnabled',
   })
-  const fastFailureRetryCount = useWatch({
-    control: props.form.control,
-    name: 'fastFailureSameChannelRetryCount',
-  })
-  // Keep an emptied input editable while the user enters a replacement count.
-  const fastFailureRetryEnabled =
-    fastFailureRetryCount != null &&
-    (String(fastFailureRetryCount) === '' ||
-      Number(fastFailureRetryCount) !== 0)
-  const lastRetryCount = useRef(
-    fastFailureRetryCount > 0
-      ? fastFailureRetryCount
-      : DEFAULT_CHANNEL_MONITOR_SMART_SCHEDULE_POLICY_CONTROLS.fastFailureSameChannelRetryCount
-  )
   const lastSampleMode = useRef<'traffic' | 'probe'>(
     sampleMode === 'probe' ? 'probe' : 'traffic'
   )
@@ -877,142 +1029,14 @@ export function ChannelMonitorSmartScheduleGroupPolicyFields(
       </FieldSet>
 
       <FieldSet className='min-w-0 rounded-lg border p-4'>
-        <FieldLegend variant='label'>快速失败重试</FieldLegend>
-        <div className='flex items-center justify-between gap-4'>
-          <FieldDescription>
-            可重试错误在界限内返回时，先在当前渠道额外重试；独立于稳定性保护，不消耗普通重试次数
-          </FieldDescription>
-          <Switch
-            checked={fastFailureRetryEnabled}
-            aria-label='启用快速失败重试'
-            onCheckedChange={(enabled) => {
-              if (!enabled && Number(fastFailureRetryCount) > 0) {
-                lastRetryCount.current = Number(fastFailureRetryCount)
-              }
-              props.form.setValue(
-                'fastFailureSameChannelRetryCount',
-                enabled ? lastRetryCount.current : 0,
-                { shouldDirty: true, shouldValidate: true }
-              )
-            }}
-          />
-        </div>
-        <FieldGroup className='grid items-start gap-4 sm:grid-cols-3'>
-          <FormField
-            control={props.form.control}
-            name='fastFailureSeconds'
-            render={({ field }) => (
-              <FormItem>
-                <ChannelMonitorSettingLabel
-                  label='快速失败界限'
-                  helpKey='fastFailureThreshold'
-                />
-                <InputGroup className='ring-inset'>
-                  <FormControl>
-                    <InputGroupInput
-                      type='number'
-                      min={0.1}
-                      max={59.9}
-                      step={0.1}
-                      inputMode='decimal'
-                      {...field}
-                      aria-invalid={Boolean(
-                        props.form.formState.errors.fastFailureSeconds
-                      )}
-                    />
-                  </FormControl>
-                  <InputGroupAddon align='inline-end'>秒</InputGroupAddon>
-                </InputGroup>
-                <FormDescription>
-                  此界限也用于稳定性评分；关闭重试后仍可调整
-                </FormDescription>
-                <FormMessage />
-              </FormItem>
-            )}
-          />
-          <FormField
-            control={props.form.control}
-            name='fastFailureSameChannelRetryCount'
-            render={({ field }) => (
-              <FormItem data-disabled={!fastFailureRetryEnabled}>
-                <ChannelMonitorSettingLabel
-                  label='同渠道快速重试'
-                  helpKey='fastFailureSameChannelRetry'
-                />
-                <InputGroup className='ring-inset'>
-                  <FormControl>
-                    <InputGroupInput
-                      type='number'
-                      min={0}
-                      max={
-                        MAX_SMART_SCHEDULE_FAST_FAILURE_SAME_CHANNEL_RETRY_COUNT
-                      }
-                      step={1}
-                      inputMode='numeric'
-                      value={field.value}
-                      disabled={!fastFailureRetryEnabled}
-                      onBlur={field.onBlur}
-                      onChange={(event) => {
-                        const count = Number(event.target.value)
-                        if (Number.isFinite(count) && count > 0) {
-                          lastRetryCount.current = count
-                        }
-                        field.onChange(event)
-                      }}
-                      name={field.name}
-                      ref={field.ref}
-                      aria-invalid={Boolean(
-                        props.form.formState.errors
-                          .fastFailureSameChannelRetryCount
-                      )}
-                    />
-                  </FormControl>
-                  <InputGroupAddon align='inline-end'>次</InputGroupAddon>
-                </InputGroup>
-                <FormDescription>0 表示关闭，独立于普通重试</FormDescription>
-                <FormMessage />
-              </FormItem>
-            )}
-          />
-          <FormField
-            control={props.form.control}
-            name='fastFailureSameChannelRetryDelayMs'
-            render={({ field }) => (
-              <FormItem data-disabled={!fastFailureRetryEnabled}>
-                <ChannelMonitorSettingLabel
-                  label='快速重试间隔'
-                  helpKey='fastFailureSameChannelRetryDelay'
-                />
-                <InputGroup className='ring-inset'>
-                  <FormControl>
-                    <InputGroupInput
-                      type='number'
-                      min={0}
-                      max={
-                        MAX_SMART_SCHEDULE_FAST_FAILURE_SAME_CHANNEL_RETRY_DELAY_MS
-                      }
-                      step={1}
-                      inputMode='numeric'
-                      value={field.value}
-                      disabled={!fastFailureRetryEnabled}
-                      onBlur={field.onBlur}
-                      onChange={field.onChange}
-                      name={field.name}
-                      ref={field.ref}
-                      aria-invalid={Boolean(
-                        props.form.formState.errors
-                          .fastFailureSameChannelRetryDelayMs
-                      )}
-                    />
-                  </FormControl>
-                  <InputGroupAddon align='inline-end'>毫秒</InputGroupAddon>
-                </InputGroup>
-                <FormDescription>每次同渠道快速重试前等待</FormDescription>
-                <FormMessage />
-              </FormItem>
-            )}
-          />
-        </FieldGroup>
+        <FieldLegend variant='label'>原渠道重试</FieldLegend>
+        <FieldDescription>
+          错误仍需符合系统重试条件，无需开启稳定性保护。每次访问同一渠道时，快慢重试分别计数，合计不超过两项次数的较大值。429
+          原地重试和普通跨渠道重试另行计数。
+        </FieldDescription>
+        <GroupPolicyRetryFields form={props.form} kind='fast' />
+        <FieldSeparator />
+        <GroupPolicyRetryFields form={props.form} kind='slow' />
       </FieldSet>
 
       <FieldSet className='min-w-0 rounded-lg border p-4'>
@@ -1542,7 +1566,7 @@ export function ChannelMonitorSmartScheduleGroupPolicyFields(
           )}
         />
         <div className='grid items-start gap-4 sm:grid-cols-3'>
-          <AdaptiveSamplingNumberField
+          <GroupPolicyNumberField
             form={props.form}
             name='firstTokenContext.baseTokens'
             label='上下文基准长度'
@@ -1552,7 +1576,7 @@ export function ChannelMonitorSmartScheduleGroupPolicyFields(
             unit='Token'
             helpKey='firstTokenContextBaseTokens'
           />
-          <AdaptiveSamplingNumberField
+          <GroupPolicyNumberField
             form={props.form}
             name='firstTokenContext.secondsPer10KTokens'
             label='每万 Token 首字宽限'
@@ -1562,7 +1586,7 @@ export function ChannelMonitorSmartScheduleGroupPolicyFields(
             unit='秒 / 10K Token'
             helpKey='firstTokenContextSecondsPer10KTokens'
           />
-          <AdaptiveSamplingNumberField
+          <GroupPolicyNumberField
             form={props.form}
             name='firstTokenContext.maxExtraSeconds'
             label='首字最大宽限'
@@ -1732,7 +1756,7 @@ export function ChannelMonitorSmartScheduleGroupPolicyFields(
         {applyMode === 'priority_weight' && adaptiveSamplingEnabled === true ? (
           <>
             <div className='grid items-start gap-4 sm:grid-cols-2'>
-              <AdaptiveSamplingNumberField
+              <GroupPolicyNumberField
                 form={props.form}
                 name='adaptiveSamplingBasePercent'
                 label='基础备援预算'
@@ -1743,7 +1767,7 @@ export function ChannelMonitorSmartScheduleGroupPolicyFields(
                 helpKey='adaptiveSamplingBasePercent'
                 description='主渠道刚进入压力时的起始采样上限'
               />
-              <AdaptiveSamplingNumberField
+              <GroupPolicyNumberField
                 form={props.form}
                 name='adaptiveSamplingMaxPercent'
                 label='最大备援预算'
@@ -1756,7 +1780,7 @@ export function ChannelMonitorSmartScheduleGroupPolicyFields(
               />
             </div>
             <div className='grid items-start gap-4 sm:grid-cols-2 lg:grid-cols-3'>
-              <AdaptiveSamplingNumberField
+              <GroupPolicyNumberField
                 form={props.form}
                 name='adaptiveSamplingErrorWarningPercent'
                 label='错误告警阈值'
@@ -1766,7 +1790,7 @@ export function ChannelMonitorSmartScheduleGroupPolicyFields(
                 unit='%'
                 helpKey='adaptiveSamplingErrorWarningPercent'
               />
-              <AdaptiveSamplingNumberField
+              <GroupPolicyNumberField
                 form={props.form}
                 name='adaptiveSamplingErrorCriticalPercent'
                 label='错误高风险阈值'
@@ -1776,7 +1800,7 @@ export function ChannelMonitorSmartScheduleGroupPolicyFields(
                 unit='%'
                 helpKey='adaptiveSamplingErrorCriticalPercent'
               />
-              <AdaptiveSamplingNumberField
+              <GroupPolicyNumberField
                 form={props.form}
                 name='adaptiveSamplingFirstTokenWarningSeconds'
                 label='首字告警阈值'
@@ -1786,7 +1810,7 @@ export function ChannelMonitorSmartScheduleGroupPolicyFields(
                 unit='秒'
                 helpKey='adaptiveSamplingFirstTokenWarningSeconds'
               />
-              <AdaptiveSamplingNumberField
+              <GroupPolicyNumberField
                 form={props.form}
                 name='adaptiveSamplingFirstTokenCriticalSeconds'
                 label='首字高风险阈值'
@@ -1796,7 +1820,7 @@ export function ChannelMonitorSmartScheduleGroupPolicyFields(
                 unit='秒'
                 helpKey='adaptiveSamplingFirstTokenCriticalSeconds'
               />
-              <AdaptiveSamplingNumberField
+              <GroupPolicyNumberField
                 form={props.form}
                 name='adaptiveSamplingFirstTokenWarningRequestPercent'
                 label='首字告警请求占比'
@@ -1807,7 +1831,7 @@ export function ChannelMonitorSmartScheduleGroupPolicyFields(
                 helpKey='adaptiveSamplingFirstTokenWarningRequestPercent'
                 description='启用校正时按首字有效样本计算超标占比，未知输入长度不稀释告警'
               />
-              <AdaptiveSamplingNumberField
+              <GroupPolicyNumberField
                 form={props.form}
                 name='adaptiveSamplingRecoverRequestPercent'
                 label='恢复健康请求占比'
@@ -1820,7 +1844,7 @@ export function ChannelMonitorSmartScheduleGroupPolicyFields(
               />
             </div>
             <div className='grid items-start gap-4 sm:grid-cols-2 lg:grid-cols-3'>
-              <AdaptiveSamplingNumberField
+              <GroupPolicyNumberField
                 form={props.form}
                 name='adaptiveSamplingWindowMinutes'
                 label='请求比例窗口分钟数'
@@ -1831,7 +1855,7 @@ export function ChannelMonitorSmartScheduleGroupPolicyFields(
                 helpKey='adaptiveSamplingWindowMinutes'
                 description='只统计最近这段时间内的有效请求'
               />
-              <AdaptiveSamplingNumberField
+              <GroupPolicyNumberField
                 form={props.form}
                 name='adaptiveSamplingWindowRequests'
                 label='请求比例窗口请求数'
@@ -1842,7 +1866,7 @@ export function ChannelMonitorSmartScheduleGroupPolicyFields(
                 helpKey='adaptiveSamplingWindowRequests'
                 description='时间范围内只取最近这些业务、手动测试和定时探测请求'
               />
-              <AdaptiveSamplingNumberField
+              <GroupPolicyNumberField
                 form={props.form}
                 name='adaptiveSamplingSwitchConfirmRequestPercent'
                 label='切换确认请求占比'
@@ -1853,7 +1877,7 @@ export function ChannelMonitorSmartScheduleGroupPolicyFields(
                 helpKey='adaptiveSamplingSwitchConfirmRequestPercent'
                 description='备用渠道窗口内健康请求达到该比例后才可接管'
               />
-              <AdaptiveSamplingNumberField
+              <GroupPolicyNumberField
                 form={props.form}
                 name='adaptiveSamplingMinComparableChannels'
                 label='最少可比渠道数'

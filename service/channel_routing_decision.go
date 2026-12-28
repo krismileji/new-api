@@ -49,6 +49,16 @@ func ChannelRoutingSkipsAffinityBinding(c *gin.Context, channelID int) bool {
 	return selected.ChannelID == channelID && selected.SkipAffinityBinding
 }
 
+// ChannelRoutingPoolModel preserves an explicit route with model modifiers
+// and resolves a base model or wildcard only when that pool was selected.
+func ChannelRoutingPoolModel(c *gin.Context, group string, channelID int) string {
+	selected, _ := common.GetContextKeyType[model.ChannelRoutingDecision](c, channelRoutingDecisionKey)
+	if selected.ChannelID != channelID || selected.Group != group {
+		return ""
+	}
+	return selected.MatchedPoolModel()
+}
+
 // A same-channel retry revalidates the route without running the selector.
 // Do not let a trial that began during the retry delay bind the next request.
 func MarkChannelRoutingTemporaryRetry(c *gin.Context, channelID int) {

@@ -1320,7 +1320,7 @@ function ChannelMonitorSettingsForm(props: ChannelMonitorSettingsFormProps) {
                     <h3 className='text-sm font-medium'>错误规则</h3>
                     <ChannelMonitorFieldInfo
                       label='错误规则'
-                      description='统一控制错误的用户可见文案、屏蔽关键字、不重试关键字和白名单调度排除。重试状态码请在系统设置中配置。'
+                      description='统一控制错误的用户可见文案、屏蔽关键字、不重试关键字和白名单调度排除。全局重试状态码在系统设置中配置，慢失败重试的状态码在智能调度分组策略中进一步限定。'
                     />
                   </div>
                   <div className='flex flex-col gap-5'>
@@ -1414,7 +1414,7 @@ function ChannelMonitorSettingsForm(props: ChannelMonitorSettingsFormProps) {
                             <FormLabel>重试关键字</FormLabel>
                             <ChannelMonitorFieldInfo
                               label='重试关键字'
-                              description='全局应用于所有渠道；每行一个关键字，最多 32 个、每个不超过 128 个字符。按原始错误内容（含 status_code）进行不区分大小写的子串匹配，命中后即使状态码不允许重试，也按正常重试次数切换其他渠道，不进行同渠道快速重试。不重试关键字优先；已输出响应、固定渠道、严格会话和明确禁止重试的错误仍不重试。留空关闭。'
+                              description='全局应用于所有渠道。每行一个关键字，最多 32 个、每个不超过 128 个字符。按原始错误内容（含 status_code）进行不区分大小写的子串匹配，命中后即使状态码不允许重试，也按正常重试次数切换其他渠道，不进行同渠道快速或慢速重试。不重试关键字优先。已输出响应、固定渠道、严格会话和明确禁止重试的错误仍不重试。留空关闭。'
                             />
                           </div>
                           <FormControl>

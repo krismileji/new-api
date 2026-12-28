@@ -36,6 +36,7 @@ import { createSmartScheduleCellRoute } from './smart-schedule-cell-test-data'
 const enabledFeatures = {
   sampleMode: 'traffic',
   fastFailureSameChannelRetryCount: 4,
+  slowFailureSameChannelRetryCount: 2,
   stabilityEnabled: true,
   immediateEjectionEnabled: true,
   degradedProbeEnabled: true,
@@ -91,6 +92,12 @@ const sections = [
     title: '快速失败重试',
     toggle: '启用快速失败重试',
     field: 'fastFailureSameChannelRetryCount',
+    off: 0,
+  },
+  {
+    title: '慢失败重试',
+    toggle: '启用慢失败重试',
+    field: 'slowFailureSameChannelRetryCount',
     off: 0,
   },
   {
@@ -408,6 +415,10 @@ describe('smart schedule policy sections', () => {
       ).toBeChecked()
     }
     expect(screen.getByRole('group', { name: '基础调度' })).toBeVisible()
+    const retries = within(screen.getByRole('group', { name: '原渠道重试' }))
+    expect(retries.getAllByRole('switch')).toHaveLength(2)
+    expect(retries.getByText(/重复计费/)).toBeVisible()
+    expect(retries.queryByRole('spinbutton', { name: '慢失败界限' })).toBeNull()
     expect(screen.getByRole('group', { name: '评分与流量' })).toBeVisible()
   })
 
@@ -431,6 +442,48 @@ describe('smart schedule policy sections', () => {
       })
     }
   )
+
+  test('慢失败状态码和总时限无效时标明错误，关闭后不阻止保存', async () => {
+    const user = userEvent.setup()
+    const onSubmit = vi.fn()
+    render(
+      <PolicySectionsForm
+        values={{
+          stabilityEnabled: false,
+          fastFailureSeconds: 3,
+          fastFailureSameChannelRetryCount: 0,
+          slowFailureRetryStatusCodes: '502,504',
+          slowFailureRetryMaxSeconds: 4,
+        }}
+        onSubmit={onSubmit}
+      />
+    )
+    const slow = within(screen.getByRole('group', { name: '慢失败重试' }))
+    const toggle = slow.getByRole('switch', { name: '启用慢失败重试' })
+    const codes = slow.getByRole('textbox', { name: '慢失败重试状态码' })
+    const limit = slow.getByRole('spinbutton', { name: '慢失败重试总时限' })
+    const save = screen.getByRole('button', { name: '保存策略' })
+    await user.click(save)
+    expect(await slow.findByText('慢失败重试不支持 504')).toBeVisible()
+    expect(codes).toHaveAttribute('aria-invalid', 'true')
+    await user.clear(codes)
+    await user.type(codes, '502,524')
+    await user.click(save)
+    expect(await slow.findByText(/总时限必须大于快速失败界限/)).toBeVisible()
+    expect(limit).toHaveAttribute('aria-invalid', 'true')
+    expect(onSubmit).not.toHaveBeenCalled()
+    await user.clear(limit)
+    await user.click(toggle)
+    expect(limit).toBeDisabled()
+    expect(limit).not.toHaveAttribute('aria-invalid', 'true')
+    await user.click(save)
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledOnce())
+    expect(onSubmit.mock.calls[0][0]).toMatchObject({
+      slowFailureSameChannelRetryCount: 0,
+      slowFailureRetryStatusCodes: '502,524',
+      slowFailureRetryMaxSeconds: 120,
+    })
+  })
 
   test('re-enabling sampling and retries with the keyboard restores the current editor choices', async () => {
     const user = userEvent.setup()
@@ -467,6 +520,14 @@ describe('smart schedule policy sections', () => {
     expect(
       screen.getByRole('spinbutton', { name: '同渠道快速重试' })
     ).toHaveValue(4)
+    const slow = screen.getByRole('switch', { name: '启用慢失败重试' })
+    await user.click(slow)
+    expect(slow).not.toBeChecked()
+    await user.keyboard(' ')
+    expect(slow).toBeChecked()
+    expect(
+      screen.getByRole('spinbutton', { name: '同渠道慢重试' })
+    ).toHaveValue(2)
     await user.click(screen.getByRole('button', { name: '保存策略' }))
 
     await waitFor(() => expect(onSubmit).toHaveBeenCalledOnce())
@@ -474,6 +535,7 @@ describe('smart schedule policy sections', () => {
       sampleMode: 'probe',
       probeIntervalMinutes: 17,
       fastFailureSameChannelRetryCount: 4,
+      slowFailureSameChannelRetryCount: 2,
     })
   })
 
