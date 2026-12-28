@@ -63,7 +63,7 @@ it('offers downstream task types and sends the selected type when listing and cl
       total: 1,
     },
   }))
-  const remove = vi.spyOn(api, 'delete').mockResolvedValue({
+  const remove = vi.spyOn(api, 'post').mockResolvedValue({
     data: { success: true, data: { deleted_count: 1 } },
   })
   const client = new QueryClient({
@@ -119,9 +119,13 @@ it('offers downstream task types and sends the selected type when listing and cl
       })
     )
     await waitFor(() =>
-      expect(remove).toHaveBeenCalledWith('/api/system-task/history', {
-        params: { type: 'channel_model_detection', status: '' },
-      })
+      expect(remove).toHaveBeenCalledWith(
+        '/api/system-task/history/clear',
+        undefined,
+        {
+          params: { type: 'channel_model_detection', status: '' },
+        }
+      )
     )
   } finally {
     cleanup()

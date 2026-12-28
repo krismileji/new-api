@@ -2869,8 +2869,8 @@ func TestChannelMonitorIncomeRefundBatchCommitLoss(t *testing.T) {
 						common.BatchUpdateEnabled, common.RedisEnabled = oldBatch, oldRedis
 						ChannelMonitorIncomeReady.Store(ready)
 						DB = db
-						delete(batchUpdateStores[BatchUpdateTypeUserQuota], 98977)
-						delete(batchUpdateStores[BatchUpdateTypeTokenQuota], 98977)
+						delete(batchUpdateStores, batchRow{BatchUpdateTypeUserQuota, 98977})
+						delete(batchUpdateStores, batchRow{BatchUpdateTypeTokenQuota, 98977})
 						channelLocalRefundTransfers.Delete("refund-commit-batch")
 					})
 					require.NoError(t, db.Create(&User{Id: 98977, Username: "refund-commit-batch", AffCode: "refund-commit-batch", Quota: 900}).Error)
@@ -2903,8 +2903,8 @@ func TestChannelMonitorIncomeRefundBatchCommitLoss(t *testing.T) {
 					DB = db
 					if stage == "before_commit" {
 						require.NoError(t, db.Callback().Update().Remove("test:refund_rollback"))
-						assert.Equal(t, delta, batchUpdateStores[BatchUpdateTypeUserQuota][98977])
-						assert.Equal(t, delta, batchUpdateStores[BatchUpdateTypeTokenQuota][98977])
+						assert.Equal(t, delta, batchUpdateStores[batchRow{BatchUpdateTypeUserQuota, 98977}].quota)
+						assert.Equal(t, delta, batchUpdateStores[batchRow{BatchUpdateTypeTokenQuota, 98977}].quota)
 					} else if stage != "apply" {
 						require.ErrorIs(t, err, ErrTaskBillingCommitUncertain)
 					}

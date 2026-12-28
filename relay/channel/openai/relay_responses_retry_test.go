@@ -145,6 +145,52 @@ func newResponsesTestContext() (*gin.Context, *httptest.ResponseRecorder) {
 	return c, w
 }
 
+func TestZeroOutputRetryIgnoresSettlementEstimate(t *testing.T) {
+	c, w := newResponsesTestContext()
+	info := &relaycommon.RelayInfo{RetryEmptyResponse: true, ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gpt-test"}}
+	const body = `{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"estimated answer"}]}],"usage":{"input_tokens":7,"output_tokens":0,"billing_usage":{"source":"oai_responses","openai_usage":{"input_tokens":7}}}}`
+	resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}
+	usage, apiErr := OaiResponsesHandler(c, info, resp)
+	require.NotNil(t, apiErr)
+	assert.Equal(t, types.ErrorCodeEmptyResponse, apiErr.GetErrorCode())
+	assert.Empty(t, w.Body.String())
+	require.NotNil(t, usage)
+	assert.Positive(t, usage.CompletionTokens, "the final attempt can still settle the estimated output")
+	assert.True(t, info.ChannelCostUsageUnresolved)
+	require.NotNil(t, info.CompleteEmptyResponse)
+	require.Nil(t, info.CompleteEmptyResponse())
+	assert.JSONEq(t, body, w.Body.String())
+}
+
+func TestZeroOutputRetryPreservesResponsesFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		generation bool
+	}{
+		{"failed generation", `{"status":"failed","error":{"code":"server_error","message":"failed"},"usage":{"input_tokens":7,"output_tokens":0}}`, true},
+		{"standalone error", `{"error":{"code":"server_error","message":"failed"}}`, false},
+		{"capacity error", `{"status":"failed","error":{"code":"server_is_overloaded"}}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, w := newResponsesTestContext()
+			info := &relaycommon.RelayInfo{RetryEmptyResponse: true}
+			resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(tc.body)), Header: make(http.Header)}
+			usage, apiErr := OaiResponsesHandler(c, info, resp)
+			assert.Nil(t, info.CompleteEmptyResponse)
+			if tc.generation {
+				require.Nil(t, apiErr)
+				require.NotNil(t, usage)
+				assert.Equal(t, 7, usage.PromptTokens)
+				assert.JSONEq(t, tc.body, w.Body.String())
+				return
+			}
+			require.NotNil(t, apiErr)
+			assert.NotEqual(t, types.ErrorCodeEmptyResponse, apiErr.GetErrorCode())
+			assert.Empty(t, w.Body.String())
+		})
+	}
+}
+
 func TestOaiResponsesHandlerNormalizesCapacityErrorStatus(t *testing.T) {
 	c, w := newResponsesTestContext()
 	resp := &http.Response{

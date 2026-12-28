@@ -140,9 +140,13 @@ func (transfer *channelLocalRefundTransfer) enqueue(ctx context.Context) error {
 		}
 	}
 	firstBatch := common.BatchUpdateEnabled && !transfer.detached
+	userRow := batchRow{BatchUpdateTypeUserQuota, refund.UserID}
+	tokenRow := batchRow{BatchUpdateTypeTokenQuota, refund.TokenID}
 	if firstBatch {
 		// Enqueue has not transferred ownership yet; preserve the existing
 		// batch-drain behavior instead of rejecting a refund on contention.
+		batchFlushMu.RLock()
+		defer batchFlushMu.RUnlock()
 		userQuotaBatchMutationLock.Lock()
 		defer userQuotaBatchMutationLock.Unlock()
 		tokenQuotaBatchMutationLock.Lock()
@@ -151,8 +155,10 @@ func (transfer *channelLocalRefundTransfer) enqueue(ctx context.Context) error {
 	// Make any in-memory pre-consume durable together with the intent. A crash
 	// after enqueue must not replay a refund for a debit that never reached DB.
 	if firstBatch {
-		transfer.userPending = batchUpdateStores[BatchUpdateTypeUserQuota][refund.UserID]
-		transfer.tokenPending = batchUpdateStores[BatchUpdateTypeTokenQuota][refund.TokenID]
+		batchUpdateMu.Lock()
+		transfer.userPending = batchUpdateStores[userRow].quota
+		transfer.tokenPending = batchUpdateStores[tokenRow].quota
+		batchUpdateMu.Unlock()
 	}
 	userPending, tokenPending := transfer.userPending, transfer.tokenPending
 	var saved ChannelLocalResponseRefund
@@ -268,8 +274,8 @@ func (transfer *channelLocalRefundTransfer) enqueue(ctx context.Context) error {
 		return nil
 	})
 	if firstBatch && (err == nil && ownBatch || commitAttempted) {
-		delete(batchUpdateStores[BatchUpdateTypeUserQuota], refund.UserID)
-		delete(batchUpdateStores[BatchUpdateTypeTokenQuota], refund.TokenID)
+		consumeBatchQuota(userRow)
+		consumeBatchQuota(tokenRow)
 		transfer.detached = true
 	}
 	if commitAttempted {
@@ -302,16 +308,20 @@ func (transfer *channelLocalRefundTransfer) enqueue(ctx context.Context) error {
 		defer tokenQuotaBatchMutationLock.Unlock()
 		// Match the normal batch writer's signed-integer limit, without
 		// clipping a transferred batch or modifying either half on overflow.
-		userCurrent := batchUpdateStores[BatchUpdateTypeUserQuota][refund.UserID]
-		tokenCurrent := batchUpdateStores[BatchUpdateTypeTokenQuota][refund.TokenID]
+		batchUpdateMu.Lock()
+		defer batchUpdateMu.Unlock()
+		userCurrent := batchUpdateStores[userRow].quota
+		tokenCurrent := batchUpdateStores[tokenRow].quota
 		userSum, tokenSum := userCurrent+userPending, tokenCurrent+tokenPending
 		if userPending > 0 && userSum < userCurrent || userPending < 0 && userSum > userCurrent ||
 			tokenPending > 0 && tokenSum < tokenCurrent || tokenPending < 0 && tokenSum > tokenCurrent {
 			return errors.New("退款入队批次还原溢出，保留记录等待核对")
 		}
-		batchUpdateStores[BatchUpdateTypeUserQuota][refund.UserID] = userSum
-		if refund.TokenID > 0 {
-			batchUpdateStores[BatchUpdateTypeTokenQuota][refund.TokenID] = tokenSum
+		if userPending != 0 {
+			mergeBatchDelta(userRow, batchDelta{quota: userPending})
+		}
+		if refund.TokenID > 0 && tokenPending != 0 {
+			mergeBatchDelta(tokenRow, batchDelta{quota: tokenPending})
 		}
 	}
 	*refund = saved

@@ -9,6 +9,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -85,14 +86,7 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 			return newApiErr
 		}
 
-		var containAudioTokens = usage.CompletionTokenDetails.AudioTokens > 0 || usage.PromptTokensDetails.AudioTokens > 0
-		var containsAudioRatios = ratio_setting.ContainsAudioRatio(info.OriginModelName) || ratio_setting.ContainsAudioCompletionRatio(info.OriginModelName)
-
-		if containAudioTokens && containsAudioRatios {
-			service.PostAudioConsumeQuota(c, info, usage, nil)
-		} else {
-			service.PostTextConsumeQuota(c, info, usage, nil)
-		}
+		consumeChatQuota(c, info, usage)
 		return nil
 	}
 
@@ -145,7 +139,7 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 				return newAPIErrorFromParamOverride(err)
 			}
 		}
-		if newAPIError = requestplugin.Egress(c, info, jsonData); newAPIError != nil {
+		if jsonData, newAPIError = finalizeTextRequest(c, info, adaptor, jsonData); newAPIError != nil {
 			return newAPIError
 		}
 
@@ -161,48 +155,65 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 		requestBody = body
 	}
 
-	var httpResp *http.Response
-	resp, err := adaptor.DoRequest(c, info, requestBody)
-	if err != nil {
-		return types.NewOpenAIError(err, types.ErrorCodeDoRequestFailed, http.StatusInternalServerError)
+	usage, apiErr := doTextRequest(c, info, adaptor, requestBody, uploadOwner)
+	if apiErr != nil {
+		return apiErr
 	}
-	common.ReleaseUploadedBody(requestBody, uploadOwner)
-
-	statusCodeMappingStr := c.GetString("status_code_mapping")
-
-	if resp != nil {
-		httpResp = resp.(*http.Response)
-		info.IsStream = info.IsStream || strings.HasPrefix(httpResp.Header.Get("Content-Type"), "text/event-stream")
-		if httpResp.StatusCode != http.StatusOK {
-			newApiErr := service.RelayErrorHandler(c.Request.Context(), httpResp, false)
-			// reset status code 重置状态码
-			service.ResetStatusCode(newApiErr, statusCodeMappingStr)
-			return newApiErr
-		}
-	}
-
-	usage, newApiErr := adaptor.DoResponse(c, httpResp, info)
-	if newApiErr == nil {
-		newApiErr = WaiveEmptyStreamFailure(c, info)
-	}
-	if newApiErr != nil {
-		deferEmptyResponseSettlement(c, info, usage, consumeChatQuota)
-		// reset status code 重置状态码
-		service.ResetStatusCode(newApiErr, statusCodeMappingStr)
-		return newApiErr
-	}
-
-	consumeChatQuota(c, info, usage.(*dto.Usage))
+	consumeChatQuota(c, info, usage)
 	return nil
 }
 
-func consumeChatQuota(c *gin.Context, info *relaycommon.RelayInfo, usage *dto.Usage) {
-	var containAudioTokens = usage.CompletionTokenDetails.AudioTokens > 0 || usage.PromptTokensDetails.AudioTokens > 0
-	var containsAudioRatios = ratio_setting.ContainsAudioRatio(info.OriginModelName) || ratio_setting.ContainsAudioCompletionRatio(info.OriginModelName)
-
-	if containAudioTokens && containsAudioRatios {
-		service.PostAudioConsumeQuota(c, info, usage, nil)
-	} else {
-		service.PostTextConsumeQuota(c, info, usage, nil)
+// doTextRequest handles a single upstream attempt for the standard text
+// handlers. A buffered empty response can still be delivered after retries.
+func doTextRequest(c *gin.Context, info *relaycommon.RelayInfo, adaptor channel.Adaptor, body io.Reader, uploadOwner io.Closer) (*dto.Usage, *types.NewAPIError) {
+	raw, err := adaptor.DoRequest(c, info, body)
+	if err != nil {
+		if info.RelayFormat == types.RelayFormatGemini {
+			logger.LogError(c, common.LogText("Do gemini request failed: %s", err.Error()))
+		}
+		return nil, types.NewOpenAIError(err, types.ErrorCodeDoRequestFailed, http.StatusInternalServerError)
 	}
+	common.ReleaseUploadedBody(body, uploadOwner)
+	statusCodeMapping := c.GetString("status_code_mapping")
+	isResponses := info.RelayMode == relayconstant.RelayModeResponses || info.RelayMode == relayconstant.RelayModeResponsesCompact
+	// SDK-backed adaptors can handle the request entirely in DoResponse.
+	resp, _ := raw.(*http.Response)
+	if resp != nil {
+		if !isResponses {
+			info.IsStream = info.IsStream || strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream")
+		}
+		if resp.StatusCode != http.StatusOK {
+			apiErr := service.RelayErrorHandler(c.Request.Context(), resp, false)
+			if isResponses {
+				applyResponsesUpstreamErrorPolicy(apiErr)
+			}
+			service.ResetStatusCode(apiErr, statusCodeMapping)
+			return nil, apiErr
+		}
+	}
+	result, apiErr := adaptor.DoResponse(c, resp, info)
+	if apiErr == nil {
+		apiErr = WaiveEmptyStreamFailure(c, info)
+	}
+	if apiErr != nil {
+		if isResponses {
+			deferEmptyResponseSettlement(c, info, result, ConsumeResponsesQuota)
+		} else {
+			deferEmptyResponseSettlement(c, info, result, consumeChatQuota)
+		}
+		service.ResetStatusCode(apiErr, statusCodeMapping)
+		return nil, apiErr
+	}
+	return result.(*dto.Usage), nil
+}
+
+// consumeChatQuota 只选择文本或音频计价方式。即使没有输出也要继续结算，
+// 由 service.settleUsageQuota 统一决定实际扣款并处理预扣额度。
+func consumeChatQuota(c *gin.Context, info *relaycommon.RelayInfo, usage *dto.Usage) {
+	hasAudio := usage.CompletionTokenDetails.AudioTokens > 0 || usage.PromptTokensDetails.AudioTokens > 0
+	if hasAudio && (ratio_setting.ContainsAudioRatio(info.OriginModelName) || ratio_setting.ContainsAudioCompletionRatio(info.OriginModelName)) {
+		service.PostAudioConsumeQuota(c, info, usage, nil)
+		return
+	}
+	service.PostTextConsumeQuota(c, info, usage, nil)
 }

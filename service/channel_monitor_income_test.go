@@ -688,7 +688,7 @@ func TestRealtimeProfitIncludesEachFundingDeductionAndFinalSettlement(t *testing
 			UserSetting: dto.UserSetting{BillingPreference: "wallet_only"},
 		}
 		require.Nil(t, PreConsumeBilling(ctx, 5, next))
-		hookSettlementCommit(t, loseSettlementAcknowledgement)
+		hookSettlementCommit(t, nil, loseSettlementAcknowledgement)
 		_, err := PreWssConsumeQuota(ctx, next, usage)
 		require.ErrorIs(t, err, model.ErrSettlementCommitUnknown)
 		_, err = PreWssConsumeQuota(ctx, next, usage)

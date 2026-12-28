@@ -64,13 +64,10 @@ func relayHandler(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIErro
 }
 
 func geminiRelayHandler(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {
-	var err *types.NewAPIError
-	if strings.Contains(c.Request.URL.Path, "embed") {
-		err = relay.GeminiEmbeddingHandler(c, info)
-	} else {
-		err = relay.GeminiHelper(c, info)
+	if info.IsNativeGeminiEmbedding() {
+		return relay.GeminiEmbeddingHandler(c, info)
 	}
-	return err
+	return relay.GeminiHelper(c, info)
 }
 
 func Relay(c *gin.Context, relayFormat types.RelayFormat) {
@@ -116,11 +113,12 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		if newAPIError != nil {
 			service.RecordRequestPolicyTermination(c, newAPIError)
 			logger.LogError(c, common.LogText("relay error: %s", common.LocalLogPreview(newAPIError.Error())))
-			newAPIError.SetMessage(common.MessageWithRequestId(newAPIError.Error(), requestId))
+			clientErr := newAPIError.ForClient()
+			clientErr.SetMessage(common.MessageWithRequestId(clientErr.Error(), requestId))
 			upstreamURLs := common.UpstreamAddresses(c)
 			if relayFormat != types.RelayFormatOpenAIRealtime && c.Writer.Written() &&
 				strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream") {
-				helper.StreamErrorData(c, relayFormat, newAPIError)
+				helper.StreamErrorData(c, relayFormat, clientErr)
 				return
 			}
 			if relayFormat != types.RelayFormatOpenAIRealtime {
@@ -128,15 +126,15 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			}
 			switch relayFormat {
 			case types.RelayFormatOpenAIRealtime:
-				helper.WssError(c, ws, newAPIError.ToOpenAIError(upstreamURLs...))
+				helper.WssError(c, ws, clientErr.ToOpenAIError(upstreamURLs...))
 			case types.RelayFormatClaude:
-				c.JSON(newAPIError.StatusCode, gin.H{
+				c.JSON(clientErr.StatusCode, gin.H{
 					"type":  "error",
-					"error": newAPIError.ToClaudeError(upstreamURLs...),
+					"error": clientErr.ToClaudeError(upstreamURLs...),
 				})
 			default:
-				c.JSON(newAPIError.StatusCode, gin.H{
-					"error": newAPIError.ToOpenAIError(upstreamURLs...),
+				c.JSON(clientErr.StatusCode, gin.H{
+					"error": clientErr.ToOpenAIError(upstreamURLs...),
 				})
 			}
 		}
@@ -1287,12 +1285,13 @@ func executeTaskSubmissionWith(
 		if retryModelName == "" {
 			retryModelName = relayInfo.OriginModelName
 		}
+		taskAPIError := taskSubmissionAPIError(taskErr)
 		retryDecision, retryDelay := fastFailureRetryBudget.decide(
 			relayRetryGroup(c, retryParam.TokenGroup),
 			retryModelName,
 			channel.Id,
 			attemptDuration,
-			!responseStarted && !service.ShouldIncludeErrorInRetry(taskErrorForChannelLog(taskErr).ErrorWithStatusCode()) && shouldRetryTaskRelay(c, channel.Id, taskErr, 1),
+			!responseStarted && !service.ShouldIncludeErrorInRetry(taskAPIError.ErrorWithStatusCode()) && shouldRetryTaskRelay(c, channel.Id, taskErr, 1),
 			!responseStarted && shouldRetryTaskRelay(c, channel.Id, taskErr, common.RetryTimes-retryParam.GetRetry()),
 			sameChannelRetryStatus(c, taskErr.StatusCode, allowAlternative),
 		)
@@ -1316,7 +1315,6 @@ func executeTaskSubmissionWith(
 			}
 		}
 
-		taskAPIError := taskErrorForChannelLog(taskErr)
 		relayInfo.LastError = taskAPIError
 		decision := decideTaskRetry(c, taskErr, common.RetryTimes-retryParam.GetRetry())
 		if shouldRetry {
@@ -1366,7 +1364,7 @@ func executeTaskSubmissionWith(
 	}
 	if taskErr != nil && finalRetryLogPending && finalRetryChannelError != nil {
 		processChannelErrorWithTiming(c, *finalRetryChannelError,
-			taskErrorForChannelLog(taskErr),
+			taskSubmissionAPIError(taskErr),
 			false, false, &finalRetryAttemptDuration, true, relayInfo)
 	}
 
@@ -1576,7 +1574,7 @@ func presentTaskSubmission(c *gin.Context, outcome *taskSubmissionOutcome) {
 }
 
 func respondTaskSubmissionError(c *gin.Context, taskErr *taskdto.TaskError) {
-	service.RecordRequestPolicyTermination(c, taskErrorForChannelLog(taskErr))
+	service.RecordRequestPolicyTermination(c, taskSubmissionAPIError(taskErr))
 	newTaskPluginSubmitDiagnostics(c).presentError(taskErr)
 	// The client of a relayed event stream already has the vendor's events,
 	// including any error event; nothing can follow them.
@@ -1585,7 +1583,7 @@ func respondTaskSubmissionError(c *gin.Context, taskErr *taskdto.TaskError) {
 	}
 	responseErr := taskErr
 	if taskErr != nil {
-		if status := service.RetryExcludedErrorStatusCode(taskErrorForChannelLog(taskErr).ErrorWithStatusCode()); status != 0 {
+		if status := service.RetryExcludedErrorStatusCode(taskSubmissionAPIError(taskErr).ErrorWithStatusCode()); status != 0 {
 			copy := *taskErr
 			copy.StatusCode = status
 			responseErr = &copy
@@ -1597,19 +1595,32 @@ func respondTaskSubmissionError(c *gin.Context, taskErr *taskdto.TaskError) {
 	respondTaskError(c, taskErr)
 }
 
-func taskErrorForChannelLog(taskErr *taskdto.TaskError) *types.NewAPIError {
+// taskSubmissionAPIError 将任务提交错误适配为共享 Relay 错误类型。
+// 若底层已携带 NewAPIError，直接保留其错误码、来源与重试/日志标记；
+// 其余本机拒绝保留为 ErrorTypeNewAPIError，避免被误归因为上游响应；
+// 传输层失败保留 ErrorCodeDoRequestFailed，其余上游失败走 ErrorCodeBadResponseStatusCode。
+func taskSubmissionAPIError(taskErr *taskdto.TaskError) *types.NewAPIError {
 	if taskErr == nil {
 		return nil
+	}
+	if apiErr, ok := errors.AsType[*types.NewAPIError](taskErr.Error); ok && apiErr != nil {
+		return apiErr
 	}
 	err := taskErr.Error
 	if err == nil {
 		err = errors.New(taskErr.Message)
 	}
-	errorCode := types.ErrorCode(taskErr.Code)
-	if errorCode == "" {
-		errorCode = types.ErrorCodeBadResponseStatusCode
+	if taskErr.LocalError {
+		code := types.ErrorCode(taskErr.Code)
+		if code == "" {
+			code = types.ErrorCodeInvalidRequest
+		}
+		return types.NewErrorWithStatusCode(err, code, taskErr.StatusCode)
 	}
-	return types.NewOpenAIError(err, errorCode, taskErr.StatusCode)
+	if taskErr.Code == string(types.ErrorCodeDoRequestFailed) {
+		return types.NewErrorWithStatusCode(err, types.ErrorCodeDoRequestFailed, taskErr.StatusCode)
+	}
+	return types.NewOpenAIError(err, types.ErrorCodeBadResponseStatusCode, taskErr.StatusCode)
 }
 
 // respondTaskError 统一输出 Task 错误响应（含 429 限流提示改写）
@@ -1619,7 +1630,7 @@ func respondTaskError(c *gin.Context, taskErr *taskdto.TaskError) {
 	}
 	public := *taskErr
 	statusCode := taskErr.StatusCode
-	if override := service.RetryExcludedErrorStatusCode(taskErrorForChannelLog(taskErr).ErrorWithStatusCode()); override != 0 {
+	if override := service.RetryExcludedErrorStatusCode(taskSubmissionAPIError(taskErr).ErrorWithStatusCode()); override != 0 {
 		statusCode = override
 	}
 	if taskErr.StatusCode == http.StatusTooManyRequests {
@@ -1666,13 +1677,13 @@ func shouldRetryTaskRelay(c *gin.Context, channelId int, taskErr *taskdto.TaskEr
 	if service.GetChannelConstraints(c).SuppressesRetry() {
 		return false
 	}
-	if service.ShouldExcludeErrorFromRetry(taskErrorForChannelLog(taskErr).ErrorWithStatusCode()) {
+	if service.ShouldExcludeErrorFromRetry(taskSubmissionAPIError(taskErr).ErrorWithStatusCode()) {
 		return false
 	}
 	if taskErr.StatusCode/100 != 2 &&
 		!operation_setting.IsAlwaysSkipRetryCode(types.ErrorCode(taskErr.Code)) &&
 		(apiErr == nil || !operation_setting.IsAlwaysSkipRetryCode(apiErr.GetErrorCode())) &&
-		service.ShouldIncludeErrorInRetry(taskErrorForChannelLog(taskErr).ErrorWithStatusCode()) {
+		service.ShouldIncludeErrorInRetry(taskSubmissionAPIError(taskErr).ErrorWithStatusCode()) {
 		return true
 	}
 	if taskErr.StatusCode == http.StatusTooManyRequests {
@@ -1706,6 +1717,12 @@ func shouldRetryTaskRelay(c *gin.Context, channelId int, taskErr *taskdto.TaskEr
 func decideTaskRetry(c *gin.Context, taskErr *taskdto.TaskError, retryTimes int) service.PolicyDecision {
 	stop := service.PolicyDecision{Action: "stop", Source: "system"}
 	retry := service.PolicyDecision{Action: "retry", Reason: "retry_status_matched", Source: "system"}
+	skipRetry := false
+	if taskErr != nil {
+		if apiErr, ok := errors.AsType[*types.NewAPIError](taskErr.Error); ok && !types.IsChannelError(apiErr) && types.IsSkipRetryError(apiErr) {
+			skipRetry = true
+		}
+	}
 	switch {
 	case taskErr == nil:
 		stop.Reason = "request_completed"
@@ -1717,6 +1734,8 @@ func decideTaskRetry(c *gin.Context, taskErr *taskdto.TaskError, retryTimes int)
 		stop.Reason = "local_rejection"
 	case types.IsClientGoneError(taskErr.Error):
 		stop.Reason = "client_gone"
+	case skipRetry:
+		stop.Reason = "non_retryable_error"
 	case service.ShouldSkipRetryAfterChannelAffinityFailure(c):
 		stop.Reason, stop.Source = "strict_session", "session_rule"
 		if source := service.RequestPolicy(c).SessionModeSource; source != "" {
@@ -1726,9 +1745,9 @@ func decideTaskRetry(c *gin.Context, taskErr *taskdto.TaskError, retryTimes int)
 		stop.Reason, stop.Source = "attempt_budget_exhausted", "global"
 	case service.GetChannelConstraints(c).SuppressesRetry():
 		stop.Reason, stop.Source = "pinned_channel", "channel_constraint"
-	case service.ShouldExcludeErrorFromRetry(taskErrorForChannelLog(taskErr).ErrorWithStatusCode()):
+	case service.ShouldExcludeErrorFromRetry(taskSubmissionAPIError(taskErr).ErrorWithStatusCode()):
 		stop.Reason, stop.Source = service.RetryExcludeKeywordsReason, "global"
-	case shouldRetryTaskRelay(c, 0, taskErr, retryTimes) && service.ShouldIncludeErrorInRetry(taskErrorForChannelLog(taskErr).ErrorWithStatusCode()):
+	case shouldRetryTaskRelay(c, 0, taskErr, retryTimes) && service.ShouldIncludeErrorInRetry(taskSubmissionAPIError(taskErr).ErrorWithStatusCode()):
 		return service.PolicyDecision{Action: "retry", Reason: service.RetryIncludeKeywordsReason, Source: "global"}
 	case taskErr.StatusCode == http.StatusTooManyRequests, taskErr.StatusCode == 307:
 		return retry

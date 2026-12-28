@@ -244,12 +244,12 @@ func taskPluginImageResponseFormat(request pluginruntime.ProtocolRequestContext)
 // API. DashScope failure bodies arrive as JSON {code, message}; their message
 // is surfaced so a client sees the vendor reason instead of raw JSON.
 func respondTaskPluginImageError(c *gin.Context, taskErr *dto.TaskError) {
-	service.RecordRequestPolicyTermination(c, taskErrorForChannelLog(taskErr))
+	service.RecordRequestPolicyTermination(c, taskSubmissionAPIError(taskErr))
 	status := http.StatusInternalServerError
 	if taskErr.StatusCode >= 400 && taskErr.StatusCode <= 599 {
 		status = taskErr.StatusCode
 	}
-	if override := service.RetryExcludedErrorStatusCode(taskErrorForChannelLog(taskErr).ErrorWithStatusCode()); override != 0 {
+	if override := service.RetryExcludedErrorStatusCode(taskSubmissionAPIError(taskErr).ErrorWithStatusCode()); override != 0 {
 		status = override
 	}
 	code := taskErr.Code

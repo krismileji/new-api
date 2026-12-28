@@ -70,6 +70,8 @@ func TestChannelSmallInputResponseRefundDatabase(t *testing.T) {
 					if batch {
 						addNewRecord(BatchUpdateTypeUserQuota, 17, -125)
 						addNewRecord(BatchUpdateTypeTokenQuota, 18, -125)
+						addNewRecord(BatchUpdateTypeUsedQuota, 17, 44)
+						addNewRecord(BatchUpdateTypeRequestCount, 17, 1)
 					} else {
 						ok, err := TryReserveUserQuota(17, 125)
 						require.NoError(t, err)
@@ -83,12 +85,16 @@ func TestChannelSmallInputResponseRefundDatabase(t *testing.T) {
 					var user User
 					require.NoError(t, db.First(&user, 17).Error)
 					assert.Equal(t, 875, user.Quota, "queued intent has a durable debit")
-					require.Empty(t, batchUpdateStores[BatchUpdateTypeUserQuota])
+					require.NoError(t, batchUpdate())
 					for range 2 {
 						require.NoError(t, ApplyChannelLocalResponseRefund(t.Context(), requestID))
 					}
 					require.NoError(t, db.First(&user, 17).Error)
 					assert.Equal(t, 1000, user.Quota)
+					if batch {
+						assert.Equal(t, 44, user.UsedQuota)
+						assert.Equal(t, 1, user.RequestCount)
+					}
 					var token Token
 					require.NoError(t, db.First(&token, 18).Error)
 					assert.Equal(t, 1000, token.RemainQuota)

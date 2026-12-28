@@ -85,7 +85,11 @@ func ReserveChannelMonitorIncome(ctx context.Context, record *ChannelMonitorInco
 	if common.BatchUpdateEnabled {
 		// Only wallet debits on row-locking databases can share the batch
 		// locks. Keep subscription selection and SQLite writers serialized
-		// as before. Batch writers and refund transfers wait until commit.
+		// as before. Refund transfers and new debits wait until commit.
+		if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+			batchFlushMu.RLock()
+			defer batchFlushMu.RUnlock()
+		}
 		userLock, tokenLock := userQuotaBatchMutationLock.RLocker(), tokenQuotaBatchMutationLock.RLocker()
 		if record.BillingSource == taskBillingSubscriptionSource || common.UsingMainDatabase(common.DatabaseTypeSQLite) {
 			userLock, tokenLock = &userQuotaBatchMutationLock, &tokenQuotaBatchMutationLock
@@ -95,8 +99,13 @@ func ReserveChannelMonitorIncome(ctx context.Context, record *ChannelMonitorInco
 		tokenLock.Lock()
 		defer tokenLock.Unlock()
 		// A legacy batch must be flushed before consuming its DB balance.
-		if batchUpdateStores[BatchUpdateTypeUserQuota][record.UserID] != 0 ||
-			batchUpdateStores[BatchUpdateTypeTokenQuota][record.FundingTokenID] != 0 {
+		userRow := batchRow{BatchUpdateTypeUserQuota, record.UserID}
+		tokenRow := batchRow{BatchUpdateTypeTokenQuota, record.FundingTokenID}
+		batchUpdateMu.Lock()
+		pending := batchUpdateStores[userRow].quota != 0 || batchUpdateStores[tokenRow].quota != 0 ||
+			writingBatch[userRow].quota != 0 || writingBatch[tokenRow].quota != 0
+		batchUpdateMu.Unlock()
+		if pending {
 			return nil, errors.New("预扣前仍有额度批次待落库，请稍后重试")
 		}
 	}

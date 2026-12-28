@@ -42,7 +42,7 @@ function show(initial: boolean, failure?: 'read' | 'write') {
   }
   api.defaults.adapter = async (config) => {
     expect(config.url).toBe('/api/option/request_policy')
-    const write = config.method === 'patch'
+    const write = config.method === 'post'
     const failed = state.failure === (write ? 'write' : 'read')
     if (write) {
       const body = JSON.parse(String(config.data)) as {

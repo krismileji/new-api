@@ -23,6 +23,23 @@ import { defineConfig } from 'vitest/config'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
+// These tests need globals provided by the Node process. In jsdom's VM,
+// window cannot be replaced and crypto.subtle is unavailable.
+const forkTests = [
+  'src/features/channel-monitor/components/__tests__/channel-monitor-disable-channel-action.test.tsx',
+  'src/features/channel-monitor/components/__tests__/channel-view-layout.test.tsx',
+  'src/features/channel-monitor/components/__tests__/smart-schedule-group-policy-order.test.tsx',
+  'src/features/channel-monitor/components/__tests__/smart-schedule-model-order.test.tsx',
+  'src/features/channel-monitor/components/__tests__/smart-schedule-model-selection-order.test.tsx',
+  'src/features/channel-monitor/components/__tests__/smart-schedule-primary-controls.test.tsx',
+  'src/features/channel-monitor/components/__tests__/status-probe-filter-layout.test.tsx',
+  'src/features/channel-monitor/components/__tests__/status-window.test.tsx',
+  'src/features/channel-monitor/components/__tests__/upstream-config-credentials.test.tsx',
+  'src/features/errors/__tests__/general-error.test.tsx',
+  'src/features/task-plugins/__tests__/plugin-icon-file.test.ts',
+  'src/features/usage-logs/components/__tests__/upstream-error-details.test.tsx',
+]
+
 export default defineConfig({
   resolve: {
     alias: {
@@ -44,9 +61,24 @@ export default defineConfig({
     clearMocks: true,
     restoreMocks: true,
     maxWorkers: 4,
-    include: [
-      'src/**/*.{test,spec}.{ts,tsx}',
-      'scripts/oxlint/__tests__/*.test.ts',
+    projects: [
+      {
+        extends: true,
+        test: {
+          name: 'dom',
+          // Reuse jsdom across files, with a fresh window and VM per file.
+          pool: 'vmThreads',
+          include: [
+            'src/**/*.{test,spec}.{ts,tsx}',
+            'scripts/oxlint/__tests__/*.test.ts',
+          ],
+          exclude: forkTests,
+        },
+      },
+      {
+        extends: true,
+        test: { name: 'forks', pool: 'forks', include: forkTests },
+      },
     ],
   },
 })

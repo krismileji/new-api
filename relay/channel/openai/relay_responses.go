@@ -25,11 +25,30 @@ func normalizeModelCapacityError(apiErr *types.NewAPIError) *types.NewAPIError {
 	return apiErr
 }
 
+// Only a fully decoded response can establish a terminal status. A response
+// may carry both a cancellation status and a typed upstream error.
+func decodeResponsesResponse(info *relaycommon.RelayInfo, statusCode int, body []byte) (*dto.OpenAIResponsesResponse, *types.NewAPIError) {
+	var response dto.OpenAIResponsesResponse
+	if err := common.Unmarshal(body, &response); err != nil {
+		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
+	}
+	if upstream := response.GetOpenAIError(); upstream != nil && (upstream.Type != "" || upstream.Message != "" || upstream.Code != nil) {
+		// A failed generation can carry a native {code, message} detail and
+		// billable usage. Keep standalone errors and capacity failures retryable
+		// under the normal error policy.
+		apiErr := types.WithOpenAIError(*upstream, statusCode)
+		if upstream.Type != "" || response.StatusString() != "failed" || types.IsModelCapacityError(apiErr) {
+			return &response, normalizeModelCapacityError(apiErr)
+		}
+	}
+	service.ObserveResponsesJSON(info, &response, body)
+	return &response, nil
+}
+
 func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 	defer service.CloseResponseBodyGracefully(resp)
 
 	// read response body
-	var responsesResponse dto.OpenAIResponsesResponse
 	responseBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)
@@ -40,42 +59,18 @@ func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	} else {
 		responseBody = normalizedBody
 	}
-	err = common.Unmarshal(responseBody, &responsesResponse)
-	if err != nil {
-		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
-	}
-	if oaiError := responsesResponse.GetOpenAIError(); oaiError != nil && (oaiError.Type != "" || oaiError.Message != "" || oaiError.Code != nil) {
-		return nil, normalizeModelCapacityError(types.WithOpenAIError(*oaiError, resp.StatusCode))
+	responsesResponse, apiErr := decodeResponsesResponse(info, resp.StatusCode, responseBody)
+	if apiErr != nil {
+		return nil, apiErr
 	}
 	observeResponsesJSONStatus(c, responsesResponse.Status)
-
-	info.ObserveResponseModel(responsesResponse.Model)
 	responseBody = rewriteSGLangResponsesCreatedAt(info, responseBody, "created_at", responsesResponse.CreatedAt)
-	service.RecordResponsesChannelContextCheck(c, &responsesResponse, responseBody, "usage")
+	service.RecordResponsesChannelContextCheck(c, responsesResponse, responseBody, "usage")
 
-	// compute usage
-	usage := &dto.Usage{}
-	service.ApplyResponsesUsage(usage, responsesResponse.Usage)
-	// Count actual tool invocations from Output (not tool declarations).
-	for _, output := range responsesResponse.Output {
-		switch output.Type {
-		case dto.BuildInCallWebSearchCall:
-			info.CountBillableToolCall(dto.BuildInCallWebSearchCall, "")
-		case dto.BuildInCallFileSearchCall:
-			info.CountBillableToolCall(dto.BuildInCallFileSearchCall, "")
-		case dto.BuildInCallFunctionCall:
-			info.CountBillableToolCall(dto.BuildInCallFunctionCall, output.Name)
-		}
-	}
-	info.ApplyVendorToolUsage(responseBody)
-
-	imageCounter := &relaycommon.ImageGenerationCallCounter{}
-	for i := range responsesResponse.Output {
-		imageCounter.Observe(&responsesResponse.Output[i], &i)
-	}
-	imageCounter.Commit(info)
-
-	if info.RetryEmptyResponse && usage.CompletionTokens == 0 && !c.Writer.Written() {
+	// Retry on the reported output count even when settlement estimated it.
+	usage := info.Generation.Usage
+	if info.RetryEmptyResponse && !c.Writer.Written() && responsesResponse.FailureType() == "" &&
+		(responsesResponse.Usage == nil || responsesResponse.Usage.OutputTokens == 0) {
 		info.CompleteEmptyResponse = func() *types.NewAPIError {
 			service.IOCopyBytesGracefully(c, resp, responseBody)
 			return nil
@@ -104,31 +99,22 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	var emptyCompletion bool
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
-
-		// 检查当前数据是否包含 completed 状态和 usage 信息
-		var streamResponse dto.ResponsesStreamResponse
-		if err := common.UnmarshalJsonStr(data, &streamResponse); err != nil {
-			logger.LogError(c, common.LogText("failed to unmarshal stream response: %s", err.Error()))
-			sr.Error(err)
-			return
-		}
 		normalizedData, normalizeErr := dto.NormalizeResponsesJSON(common.StringToByteSlice(data))
 		if normalizeErr != nil {
 			logger.LogWarn(c, "responses compatibility normalization skipped: "+normalizeErr.Error())
 		} else if string(normalizedData) != data {
-			var normalizedResponse dto.ResponsesStreamResponse
-			if err := common.Unmarshal(normalizedData, &normalizedResponse); err != nil {
-				logger.LogWarn(c, "responses compatibility output skipped: "+err.Error())
-			} else {
-				data = string(normalizedData)
-				streamResponse = normalizedResponse
-			}
+			data = string(normalizedData)
+		}
+		streamResponse, err := accumulator.Decode(data)
+		if err != nil {
+			logger.LogError(c, common.LogText("failed to unmarshal stream response: %s", err.Error()))
+			sr.Error(err)
+			return
 		}
 		if streamResponse.Type == "response.failed" && streamResponse.Response != nil {
 			if oaiError := streamResponse.Response.GetOpenAIError(); oaiError != nil && (oaiError.Type != "" || oaiError.Message != "" || oaiError.Code != nil) {
 				candidate := normalizeModelCapacityError(types.WithOpenAIError(*oaiError, resp.StatusCode))
 				if types.IsModelCapacityError(candidate) {
-					info.ObserveResponseModel(streamResponse.Response.Model)
 					streamErr = candidate
 					sr.Stop(candidate)
 					return
@@ -138,12 +124,10 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		if streamResponse.Response != nil && info.GetChannelType() == constant.ChannelTypeSGLang {
 			data = string(rewriteSGLangResponsesCreatedAt(info, []byte(data), "response.created_at", streamResponse.Response.CreatedAt))
 		}
-		payload := common.StringToByteSlice(data)
-		accumulator.Observe(&streamResponse, payload)
 		completed := (streamResponse.Type == "response.completed" || streamResponse.Type == "response.done") &&
 			streamResponse.Response != nil && info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCompleted)
 		if completed {
-			service.RecordResponsesChannelContextCheck(c, streamResponse.Response, payload, "response.usage")
+			service.RecordResponsesChannelContextCheck(c, streamResponse.Response, common.StringToByteSlice(data), "response.usage")
 		}
 		if bufferForRetry {
 			pending = append(pending, responsesStreamFrame{kind: streamResponse.Type, data: data})
@@ -158,12 +142,12 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 				pending = nil
 			}
 			if completed {
-				emptyCompletion = streamResponse.Response.Usage == nil || streamResponse.Response.Usage.OutputTokens == 0
+				emptyCompletion = !info.Generation.HasOutput
 				sr.Done()
 			}
 			return
 		}
-		if err := helper.ResponseChunkData(c, streamResponse, data); err != nil {
+		if err := helper.ResponseChunkData(c, *streamResponse, data); err != nil {
 			sr.Stop(err)
 			return
 		}

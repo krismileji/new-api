@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/base64"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/relay/channel"
@@ -323,18 +324,30 @@ func difyStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 	helper.SetEventStreamHeaders(c)
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		var difyResponse DifyChunkChatCompletionResponse
-		if err := common.Unmarshal([]byte(data), &difyResponse); err != nil {
+		if err := common.UnmarshalJsonStr(data, &difyResponse); err != nil {
 			common.SysLog(common.LogText("error unmarshalling stream response: %s", err.Error()))
 			sr.Error(err)
 			return
 		}
-		if difyResponse.Event == "message_end" {
+		info.Generation.HasOutput = info.Generation.HasOutput || difyResponse.Answer != "" ||
+			service.UsageHasOutputTokens(&difyResponse.MetaData.Usage)
+		switch difyResponse.Event {
+		case "message_end":
+			info.StreamStatus.MarkCompleted()
 			usage = &difyResponse.MetaData.Usage
 			sr.Done()
 			return
-		} else if difyResponse.Event == "error" {
-			sr.Stop(fmt.Errorf("dify error event"))
+		case "error":
+			// Keep the protocol failure for settlement, including any partial output.
+			info.StreamStatus.MarkFailed("error", "", 0)
+			sr.Stop(nil)
 			return
+		case "workflow_finished":
+			if difyResponse.Data.Status == "failed" {
+				info.StreamStatus.MarkFailed("failed", "", 0)
+			} else {
+				info.StreamStatus.MarkCompleted()
+			}
 		}
 		openaiResponse := *streamResponseDify2OpenAI(difyResponse)
 		if len(openaiResponse.Choices) != 0 {
@@ -351,6 +364,7 @@ func difyStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 	if info.StreamStatus == nil {
 		return nil, types.NewError(errors.New("dify stream status is unavailable"), types.ErrorCodeBadResponse)
 	}
+	info.StreamStatus.RequireTerminal()
 	if service.TokenAutoDisableFromContext(c.Request.Context()) != nil {
 		if usage.TotalTokens == 0 {
 			usage = service.ResponseText2Usage(c, responseText, info.UpstreamModelName, info.GetEstimatePromptTokens())
@@ -360,7 +374,9 @@ func difyStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 	if info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone {
 		return nil, types.NewClientGoneError(c.Request.Context().Err())
 	}
-	if info.StreamStatus.EndReason != relaycommon.StreamEndReasonDone || info.StreamStatus.HasErrors() {
+	// The scanner can observe EOF before the handler processes the terminal event.
+	terminated := info.StreamStatus.EndReason == relaycommon.StreamEndReasonDone || info.StreamStatus.ResponseOutcome() != ""
+	if !terminated || !info.StreamStatus.IsNormalEnd() || info.StreamStatus.HasErrors() {
 		streamErr := info.StreamStatus.EndError
 		if streamErr == nil {
 			streamErr = errors.New("dify stream ended before completion")
@@ -390,6 +406,11 @@ func difyHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respons
 	if err != nil {
 		return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
 	}
+	// Workflow data can have other shapes. Observing status must not make
+	// an otherwise valid message fail to decode.
+	info.Generation.JSONUnfinished = ojson.GetBytes(responseBody, "event").Str == "error" ||
+		ojson.GetBytes(responseBody, "data.status").Str == "failed"
+	info.Generation.HasOutput = difyResponse.Answer != ""
 	fullTextResponse := dto.OpenAITextResponse{
 		Id:      difyResponse.ConversationId,
 		Object:  "chat.completion",

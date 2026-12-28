@@ -48,9 +48,9 @@ func TestStreamTokenDataAndObservations(t *testing.T) {
 		wantErr, wantChat             bool
 	}{
 		{name: "chat", mode: relayconstant.RelayModeChatCompletions, data: mixed, wantText: "answerthoughtlookup{}", outcome: "completed", wantChat: true},
-		{name: "invalid chat", mode: relayconstant.RelayModeChatCompletions, data: invalidChat, wantErr: true},
+		{name: "invalid chat", mode: relayconstant.RelayModeChatCompletions, data: invalidChat, wantErr: true, outcome: "completed"},
 		{name: "legacy", mode: relayconstant.RelayModeCompletions, data: `{"choices":[{"text":"legacy","finish_reason":"stop"}]}`, wantText: "legacy", outcome: "completed"},
-		{name: "legacy ignores invalid delta", mode: relayconstant.RelayModeCompletions, data: invalidChat, wantText: "legacy"},
+		{name: "legacy ignores invalid delta", mode: relayconstant.RelayModeCompletions, data: invalidChat, wantText: "legacy", outcome: "completed"},
 		{name: "invalid legacy text", mode: relayconstant.RelayModeCompletions, data: `{"choices":[{"text":{},"finish_reason":"stop"}]}`, wantErr: true, outcome: "completed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -59,7 +59,10 @@ func TestStreamTokenDataAndObservations(t *testing.T) {
 			var tools int
 			var names []string
 			seen := make(map[string]struct{})
-			err := processTokenData(info, tc.data, &text, &tools, seen, &names)
+			// The upstream finish reason survives even if the selected
+			// client's typed decoder rejects a field in the same chunk.
+			observeStreamChoices(info, tc.data, seen, &names)
+			err := processTokenData(info, tc.data, &text, &tools)
 			if tc.wantErr {
 				require.Error(t, err)
 			} else {
@@ -91,7 +94,8 @@ func BenchmarkChatStreamTokenData(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		text.Reset()
-		if err := processTokenData(info, data, &text, &tools, seen, &names); err != nil {
+		observeStreamChoices(info, data, seen, &names)
+		if err := processTokenData(info, data, &text, &tools); err != nil {
 			b.Fatal(err)
 		}
 	}

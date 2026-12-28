@@ -1251,7 +1251,7 @@ func respondPluginProtocolSubmissionError(c *gin.Context, taskErr *dto.TaskError
 		return
 	}
 	if taskErr != nil {
-		if override := service.RetryExcludedErrorStatusCode(taskErrorForChannelLog(taskErr).ErrorWithStatusCode()); override != 0 {
+		if override := service.RetryExcludedErrorStatusCode(taskSubmissionAPIError(taskErr).ErrorWithStatusCode()); override != 0 {
 			status = override
 		}
 	}

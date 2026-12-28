@@ -6,14 +6,10 @@ import (
 )
 
 func TaskErrorFromBillingAPIError(apiErr *types.NewAPIError) *taskdto.TaskError {
-	if apiErr == nil {
-		return nil
+	taskErr := TaskErrorFromAPIError(apiErr)
+	if taskErr != nil {
+		// A failed reservation precedes dispatch, even when it wraps a channel error.
+		taskErr.LocalError = true
 	}
-	return &taskdto.TaskError{
-		Code:       string(apiErr.GetErrorCode()),
-		Message:    apiErr.Error(),
-		StatusCode: apiErr.StatusCode,
-		LocalError: true,
-		Error:      apiErr,
-	}
+	return taskErr
 }
