@@ -119,6 +119,7 @@ func SaveLogicalChannelSmartScheduleModelSample(
 	channelStatusLock.Lock()
 
 	var view ChannelSmartScheduleModelSampleState
+	sampleInserted := false
 	err = DB.Transaction(func(tx *gorm.DB) error {
 		group, err := lockLogicalSmartScheduleIdentityTx(tx, identity)
 		if err != nil {
@@ -218,11 +219,12 @@ func SaveLogicalChannelSmartScheduleModelSample(
 		if err := tx.Save(&state).Error; err != nil {
 			return err
 		}
+		sampleInserted = true
 		view = logicalSmartScheduleSampleView(identity.ChannelID, modelName, state)
 		return nil
 	})
 	channelStatusLock.Unlock()
-	if err == nil && result.ProbeRecovery != nil {
+	if err == nil && sampleInserted && result.ProbeRecovery != nil {
 		result.ProbeRecovery.Result, err = ApplyLogicalChannelSmartScheduleProbeRecovery(
 			identity, groupName, modelName, result.Success, view.LastTime, *result.ProbeRecovery,
 		)

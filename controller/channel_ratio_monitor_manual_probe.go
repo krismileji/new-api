@@ -29,6 +29,23 @@ func wasChannelTestRequestDispatched(c *gin.Context, response any) bool {
 	return c.GetBool(channelTestRequestDispatchedKey) || response != nil
 }
 
+// Keep an in-flight manual probe tied to the group that sent it, even if
+// membership is edited while the upstream is responding.
+func captureManualChannelSmartScheduleProbeIdentity(channel *model.Channel, record bool) *model.LogicalChannelIdentity {
+	if !record || channel == nil {
+		return nil
+	}
+	if channel.LogicalChannelID == nil || *channel.LogicalChannelID <= 0 || !model.IsLogicalChannelGroupingEnabled() {
+		return &model.LogicalChannelIdentity{ChannelID: channel.Id, LogicalChannelID: int64(channel.Id)}
+	}
+	identity, err := model.ResolveChannelLogicalIdentity(channel.Id)
+	if err != nil {
+		common.SysError(fmt.Sprintf("手动渠道测试读取逻辑渠道失败: channel_id=%d err=%s", channel.Id, err))
+		return &model.LogicalChannelIdentity{}
+	}
+	return &identity
+}
+
 func recordManualChannelSmartScheduleProbeResult(
 	channel *model.Channel,
 	result testResult,
@@ -187,6 +204,10 @@ func recordChannelSmartScheduleProbeResult(
 	}
 	if !result.requestDispatched {
 		return false, "测试请求未发出，未计入智能调度样本"
+	}
+	if frozenIdentity != nil && ((source == model.ChannelSmartScheduleSampleSourceManualTest && frozenIdentity.ChannelID <= 0) ||
+		(frozenIdentity.Revision > 0 && !model.IsLogicalChannelGroupingEnabled())) {
+		return false, "逻辑渠道身份不可用，本次未计入样本"
 	}
 	if isChannelSmartScheduleUpstreamRateLimit(result) {
 		protectChannelSmartScheduleRuntimeFailure(channel.Id, modelName, result.newAPIError)

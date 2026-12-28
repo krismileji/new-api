@@ -18,6 +18,9 @@ type ChannelSelectionOptions struct {
 	ObserveRouting        func(ChannelRoutingDecision)
 	RateLimitFallback     bool
 	CooldownChannelIDs    []int // pool-wide exclusions, unlike request-specific retries and saturation
+	// A saved session follows the group across membership revisions. Zero
+	// keeps the physical lookup used by legacy bindings and normal selection.
+	AffinityLogicalChannelID int64
 	// Internal second pass after exact and matching model pools have no
 	// non-degraded route. All other request constraints remain in force.
 	smartScheduleDegradedFallback bool

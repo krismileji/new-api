@@ -1180,6 +1180,58 @@ func TestRunChannelSmartScheduleProbeSharesLogicalExecutionAndUsesMemberWeight(t
 	assert.Empty(t, physicalSamples)
 }
 
+func TestRunChannelSmartScheduleProbeRecoversLogicalGroup(t *testing.T) {
+	holdChannelSmartScheduleAdaptiveRefreshQueue(t)
+	for _, mode := range []string{"database", "cache"} {
+		t.Run(mode, func(t *testing.T) {
+			db, _ := setupChannelSmartScheduleLogicalProbeTest(t, nil)
+			const name = "gpt-4o-mini"
+			policy := channelSmartScheduleTestGroupPolicy(
+				"vip", channelMonitorSmartScheduleStrategyFirstToken, true,
+				channelMonitorSmartScheduleApplyPriorityWeight, []string{name}, 2, 80, 30,
+			)
+			policy.DegradedProbeEnabled = common.GetPointer(true)
+			policy.RecoverySuccessThreshold = common.GetPointer(1)
+			useChannelMonitorOptionMap(t, map[string]string{
+				channelMonitorSmartScheduleEnabledOption:       "true",
+				channelMonitorSmartScheduleGroupPoliciesOption: channelSmartScheduleTestGroupPoliciesJSON(t, policy),
+			})
+			protected, err := model.ProtectChannelSmartScheduleRouteOnShortTermFailure(
+				1441, "vip", name, common.GetTimestamp()+600, "失败", "",
+			)
+			require.NoError(t, err)
+			require.True(t, protected.Handled)
+			if mode == "cache" {
+				common.MemoryCacheEnabled = true
+				model.InitChannelCache()
+			}
+			runtime, err := model.GetChannelSmartScheduleRuntimeRoutes(1442, name)
+			require.NoError(t, err)
+			require.Equal(t, model.ChannelSmartScheduleStabilityDegraded, runtime["vip"].StabilityState)
+			t.Run("grouping_off", func(t *testing.T) {
+				t.Setenv(model.ChannelLogicalGroupGlobalEnableEnv, "false")
+				physical, err := model.GetChannelSmartScheduleRuntimeRoutes(1442, name)
+				require.NoError(t, err)
+				require.Contains(t, physical, "vip")
+				assert.Empty(t, physical["vip"].StabilityState)
+			})
+			result, err := runChannelSmartScheduleProbeOnce(context.Background(), nil)
+			require.NoError(t, err)
+			require.Equal(t, 1, result.Succeeded)
+			runtime, err = model.GetChannelSmartScheduleRuntimeRoutes(1441, name)
+			require.NoError(t, err)
+			require.Contains(t, runtime, "vip")
+			assert.Empty(t, runtime["vip"].StabilityState)
+			var states []model.ChannelSmartScheduleRouteState
+			require.NoError(t, db.Find(&states).Error)
+			for _, state := range states {
+				assert.Empty(t, state.StabilityState)
+				assert.Zero(t, state.LastScheduleTime)
+			}
+		})
+	}
+}
+
 func TestRunChannelSmartScheduleProbeDiscardsStaleLogicalRevisionWithoutPhysicalFallback(t *testing.T) {
 	var db *gorm.DB
 	var logicalGroup model.ChannelLogicalGroup
@@ -1190,6 +1242,12 @@ func TestRunChannelSmartScheduleProbeDiscardsStaleLogicalRevisionWithoutPhysical
 			"revision": logicalGroup.Revision + 1, "updated_at": common.GetTimestamp(),
 		}).Error)
 	})
+	var member model.Channel
+	require.NoError(t, db.First(&member, 1442).Error)
+	manualIdentity := captureManualChannelSmartScheduleProbeIdentity(&member, true)
+	runtime, err := model.GetChannelSmartScheduleRuntimeRoutes(member.Id, "gpt-4o-mini")
+	require.NoError(t, err)
+	require.Contains(t, runtime, "vip")
 
 	result, err := runChannelSmartScheduleProbeOnce(context.Background(), nil)
 
@@ -1198,6 +1256,12 @@ func TestRunChannelSmartScheduleProbeDiscardsStaleLogicalRevisionWithoutPhysical
 	assert.Equal(t, 1, result.Probed)
 	assert.Equal(t, 1, result.Succeeded)
 	assert.Equal(t, 1, requestCount)
+	recorded, _ := recordChannelSmartScheduleProbeResult(&member, testResult{
+		requestDispatched: true, originalModelName: "gpt-4o-mini",
+	}, 100, "", model.ChannelSmartScheduleSampleSourceManualTest, "", 0, manualIdentity)
+	assert.False(t, recorded, "an in-flight manual probe must not update the new revision")
+	_, err = runtime["vip"].ProtectOnFailure(member.Id, "vip", common.GetTimestamp()+60, "失败", "", false, 0)
+	require.ErrorIs(t, err, model.ErrChannelLogicalGroupRevisionConflict)
 	var logicalSamples []model.ChannelLogicalSmartScheduleSampleState
 	require.NoError(t, db.Find(&logicalSamples).Error)
 	require.Len(t, logicalSamples, 1)

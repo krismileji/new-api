@@ -90,6 +90,9 @@ func setupLogicalAffinityCooldownTest(t *testing.T, dialects ...gorm.Dialector) 
 		common.MemoryCacheEnabled = originalMemoryCacheEnabled
 		common.SetDatabaseTypes(originalMainDatabaseType, originalLogDatabaseType)
 	})
+	// Initialize dialect-specific column names for uncached channel selection.
+	t.Setenv("LOG_SQL_DSN", "")
+	require.NoError(t, model.InitLogDB())
 	return db
 }
 
@@ -123,7 +126,8 @@ func seedLogicalAffinityCooldownTest(t *testing.T, db *gorm.DB, firstStability s
 	}).Error)
 }
 
-func TestStrictLogicalAffinity(t *testing.T) {
+func setupLogicalAffinityDatabase(t *testing.T) *gorm.DB {
+	t.Helper()
 	var dialects []gorm.Dialector
 	switch os.Getenv("TEST_TASK_DB_DIALECT") {
 	case "", "sqlite":
@@ -145,6 +149,11 @@ func TestStrictLogicalAffinity(t *testing.T) {
 	require.NoError(t, db.Raw(query).Scan(&version).Error)
 	t.Logf("database version: %s", version)
 	seedLogicalAffinityCooldownTest(t, db, "")
+	return db
+}
+
+func TestStrictLogicalAffinity(t *testing.T) {
+	db := setupLogicalAffinityDatabase(t)
 	require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", 9801).Update("setting", `{"stream_only":true}`).Error)
 	require.NoError(t, db.Create(&model.Channel{Id: 9803, Name: "outside", Group: "vip", Models: "model-a", Status: common.ChannelStatusEnabled}).Error)
 	require.NoError(t, db.Create(&model.Ability{ChannelId: 9803, Group: "vip", Model: "model-a", Enabled: true, Priority: common.GetPointer(int64(100)), Weight: 100}).Error)
@@ -207,6 +216,121 @@ func TestStrictLogicalAffinity(t *testing.T) {
 				assert.Nil(t, alternative)
 			})
 		}
+	}
+}
+
+func TestLogicalAffinityFollowsOriginalGroupAfterMemberMove(t *testing.T) {
+	for _, cached := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cache=%t", cached), func(t *testing.T) {
+			db := setupLogicalAffinityDatabase(t)
+			const original, destination int64 = 9800, 9900
+			require.NoError(t, db.Create(&model.ChannelLogicalGroup{
+				Id: destination, Name: "destination", Status: model.ChannelLogicalGroupStatusEnabled, Revision: 1,
+			}).Error)
+			for _, member := range []model.ChannelLogicalGroupMember{
+				{LogicalGroupID: original, ChannelID: 9803},
+				{LogicalGroupID: destination, ChannelID: 9901, Weight: 100},
+				{LogicalGroupID: destination, ChannelID: 9902},
+			} {
+				member.AddressFingerprint = strings.Repeat("a", 64)
+				require.NoError(t, db.Create(&model.Channel{
+					Id: member.ChannelID, Name: fmt.Sprint(member.ChannelID), Group: "vip", Models: "model-a",
+					Status: common.ChannelStatusEnabled, LogicalChannelID: &member.LogicalGroupID,
+				}).Error)
+				require.NoError(t, db.Create(&member).Error)
+				require.NoError(t, db.Create(&model.Ability{
+					ChannelId: member.ChannelID, Group: "vip", Model: "model-a", Enabled: true, Priority: common.GetPointer(int64(100)), Weight: 100,
+				}).Error)
+				require.NoError(t, db.Create(&model.ChannelSmartScheduleRouteState{
+					ChannelId: member.ChannelID, GroupName: "vip", ModelName: "model-a", ParticipationSet: true,
+				}).Error)
+			}
+			common.OptionMapRWMutex.Lock()
+			common.OptionMap[model.ChannelMonitorSmartScheduleGroupPoliciesOption] = `[{"group":"vip","models":["model-a"],"fixed_order":{"mode":"manual","channel_ids":[9802,9901]}}]`
+			common.OptionMapRWMutex.Unlock()
+			common.MemoryCacheEnabled = cached
+			if cached {
+				model.InitChannelCache()
+			}
+			setting := operation_setting.GetChannelAffinitySetting()
+			previous := *setting
+			t.Cleanup(func() { *setting = previous })
+			setting.Enabled, setting.SwitchOnSuccess = true, false
+			rule := operation_setting.ChannelAffinityRule{
+				Name: t.Name(), ModelRegex: []string{"^model-a$"}, SessionMode: "strict", IncludeRuleName: true,
+				KeySources: []operation_setting.ChannelAffinityKeySource{{Type: "request_header", Key: "X-Session"}},
+			}
+			setting.Rules = []operation_setting.ChannelAffinityRule{rule}
+			key := buildChannelAffinityCacheKeySuffix(rule, "model-a", "vip", t.Name())
+			cache := getChannelAffinityCache()
+			inFlightKey := buildChannelAffinityCacheKeySuffix(rule, "model-a", "vip", "in-flight")
+			t.Cleanup(func() { _, err := cache.DeleteMany([]string{key, inFlightKey}); assert.NoError(t, err) })
+			selectMember := func(session string, exclude ...int) (*gin.Context, *model.Channel, *ChannelSelectError) {
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+				c.Request.Header.Set("X-Session", session)
+				options := ChannelSelectionOptionsForRequest(c, 0)
+				options.ExcludedChannelIds = exclude
+				ch, _, selectionErr := SelectChannelForRequest(c, "model-a", &RetryParam{
+					Ctx: c, TokenGroup: "vip", ModelName: "model-a", RequestPath: c.Request.URL.Path, SelectionOptions: options,
+				})
+				return c, ch, selectionErr
+			}
+			// The legacy member has zero weight. Its sibling can renew the
+			// original group even with cross-group handoff disabled.
+			require.NoError(t, cache.SetWithTTL(key, cachex.VersionedID{ID: 9802}, time.Minute))
+			initial, first, err := selectMember(t.Name())
+			require.Nil(t, err)
+			require.NotNil(t, first)
+			require.Equal(t, 9801, first.Id)
+			RecordChannelAffinity(initial, first.Id)
+			upgraded, found, cacheErr := cache.Get(key)
+			require.NoError(t, cacheErr)
+			require.True(t, found)
+			require.Equal(t, original, upgraded.GroupID)
+			require.Equal(t, first.Id, upgraded.ID)
+			ongoing, started, err := selectMember("in-flight")
+			require.Nil(t, err)
+			require.NotNil(t, started)
+			require.Equal(t, 9801, started.Id)
+			require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", 9801).Update("logical_channel_id", destination).Error)
+			require.NoError(t, db.Model(&model.ChannelLogicalGroupMember{}).Where("channel_id = ?", 9801).
+				Update("logical_group_id", destination).Error)
+			require.NoError(t, db.Model(&model.ChannelLogicalGroup{}).Where("id IN ?", []int64{original, destination}).Update("revision", 2).Error)
+			if cached {
+				model.InitChannelCache()
+			}
+			// The member is healthy in its new group, but its in-flight
+			// response cannot establish a binding on behalf of that group.
+			RecordChannelAffinity(ongoing, started.Id)
+			_, found, cacheErr = cache.Get(inFlightKey)
+			require.NoError(t, cacheErr)
+			assert.False(t, found)
+			sameGroup, sibling, err := selectMember(t.Name(), 9803)
+			require.Nil(t, err)
+			require.NotNil(t, sibling)
+			require.Equal(t, 9802, sibling.Id)
+			RecordChannelAffinity(sameGroup, sibling.Id)
+			updated, found, cacheErr := cache.Get(key)
+			require.NoError(t, cacheErr)
+			require.True(t, found)
+			assert.Equal(t, original, updated.GroupID)
+			assert.Equal(t, sibling.Id, updated.ID)
+			_, blocked, err := selectMember(t.Name(), 9802, 9803)
+			require.Nil(t, blocked)
+			require.NotNil(t, err)
+			assert.Equal(t, http.StatusServiceUnavailable, err.StatusCode)
+			setting.Rules[0].SessionMode = "prefer"
+			next, fallback, err := selectMember(t.Name(), 9801, 9802, 9803)
+			require.Nil(t, err)
+			require.NotNil(t, fallback)
+			assert.Equal(t, 9901, fallback.Id)
+			RecordChannelAffinity(next, fallback.Id)
+			kept, found, cacheErr := cache.Get(key)
+			require.NoError(t, cacheErr)
+			require.True(t, found)
+			assert.Equal(t, updated, kept, "switch disabled must preserve the logical group")
+		})
 	}
 }
 

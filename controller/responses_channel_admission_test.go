@@ -231,8 +231,10 @@ func TestResponsesWSAffinityFollowsCompletedGenerations(t *testing.T) {
 		{"in_progress", "done", "in_progress"},
 		{"protected dial", "completed", "completed"},
 		{"cooling on reuse", "failed", "failed"},
+		{"disabled during reuse", "failed", "failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			var disableOnReuse atomic.Pointer[model.Channel]
 			fixture := newResponsesWSBillingTest(t, `tier("base", p * 2)`, func(ws *websocket.Conn, _ *http.Request) {
 				if _, _, err := ws.ReadMessage(); err != nil {
 					return
@@ -246,6 +248,13 @@ func TestResponsesWSAffinityFollowsCompletedGenerations(t *testing.T) {
 					}
 				}
 				if _, _, err := ws.ReadMessage(); err == nil {
+					if channel := disableOnReuse.Load(); channel != nil {
+						// Disable the protocol after dispatch, before the terminal event.
+						settings := channel.GetSetting()
+						settings.ResponsesWebSocketEnabled = false
+						channel.SetSetting(settings)
+						assert.NoError(t, model.DB.Model(channel).Update("setting", channel.Setting).Error)
+					}
 					_ = ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"id":"r2","status":"completed","usage":{"input_tokens":20,"output_tokens":5}}}`))
 				}
 				_, _, _ = ws.ReadMessage()
@@ -282,12 +291,15 @@ func TestResponsesWSAffinityFollowsCompletedGenerations(t *testing.T) {
 				service.ClearChannelRateLimitCooldowns()
 			case "cooling on reuse":
 				service.StartChannelRateLimitCooldown(fixture.channel.Id, "ws-billing", 120)
+			case "disabled during reuse":
+				channel := *fixture.channel
+				disableOnReuse.Store(&channel)
 			}
 			require.NoError(t, fixture.client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"ws-billing","input":"again"}`)))
 			require.Equal(t, "response.completed", readResponsesWSTestEvent(t, fixture.client)["type"])
 			bound, found = service.GetPreferredChannelByAffinity(ctx, "ws-billing", "default")
 			switch tc.name {
-			case "protected dial", "cooling on reuse":
+			case "protected dial", "cooling on reuse", "disabled during reuse":
 				assert.False(t, found)
 			case "completed":
 				require.True(t, found)

@@ -18,28 +18,29 @@ type ChannelSmartScheduleRuntimeRoute struct {
 	SampleSince          int64
 	StabilityState       string
 	TemporaryTrafficKind string
+	logicalIdentity      LogicalChannelIdentity
 }
 
-func getChannelSmartScheduleRuntimeAbilityRoutes(channelId int, modelName string) (map[string]string, []string, error) {
+func getChannelSmartScheduleRuntimeAbilityRoutes(channelId int, modelName string) (map[string]string, []string, *int64, error) {
 	modelNames := channelSmartScheduleRouteModelNames(modelName)
 	if channelId <= 0 || len(modelNames) == 0 {
-		return map[string]string{}, nil, nil
+		return map[string]string{}, nil, nil, nil
 	}
 
 	var channel Channel
-	err := DB.Select("id", "status").Where("id = ?", channelId).First(&channel).Error
+	err := DB.Select("id", "status", "logical_channel_id").Where("id = ?", channelId).First(&channel).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) || (err == nil && channel.Status != common.ChannelStatusEnabled) {
-		return map[string]string{}, nil, nil
+		return map[string]string{}, nil, nil, nil
 	}
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	var abilities []Ability
 	if err := DB.Select(commonGroupCol, "model").
 		Where("channel_id = ? AND model IN ? AND enabled = ?", channelId, modelNames, true).
 		Find(&abilities).Error; err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	selectedModelByGroup := make(map[string]string)
 	abilityModelsByGroup := make(map[string]map[string]struct{})
@@ -59,10 +60,7 @@ func getChannelSmartScheduleRuntimeAbilityRoutes(channelId int, modelName string
 			}
 		}
 	}
-	if len(selectedModelByGroup) == 0 {
-		return map[string]string{}, modelNames, nil
-	}
-	return selectedModelByGroup, modelNames, nil
+	return selectedModelByGroup, modelNames, channel.LogicalChannelID, nil
 }
 
 // GetChannelSmartScheduleRuntimeParticipatingRoutes returns the effective
@@ -72,7 +70,7 @@ func GetChannelSmartScheduleRuntimeParticipatingRoutes(channelId int, modelName 
 	if routes, cacheEnabled := GetCachedChannelSmartScheduleRuntimeParticipatingRoutes(channelId, modelName); cacheEnabled {
 		return routes, nil
 	}
-	selectedModelByGroup, modelNames, err := getChannelSmartScheduleRuntimeAbilityRoutes(channelId, modelName)
+	selectedModelByGroup, modelNames, _, err := getChannelSmartScheduleRuntimeAbilityRoutes(channelId, modelName)
 	if err != nil || len(selectedModelByGroup) == 0 {
 		return selectedModelByGroup, err
 	}
@@ -104,7 +102,7 @@ func GetChannelSmartScheduleRuntimeRoutes(channelId int, modelName string) (map[
 	if routes, cacheEnabled := GetCachedChannelSmartScheduleRuntimeRoutes(channelId, modelName); cacheEnabled {
 		return routes, nil
 	}
-	selectedModelByGroup, modelNames, err := getChannelSmartScheduleRuntimeAbilityRoutes(channelId, modelName)
+	selectedModelByGroup, modelNames, logicalID, err := getChannelSmartScheduleRuntimeAbilityRoutes(channelId, modelName)
 	if err != nil || len(selectedModelByGroup) == 0 {
 		return map[string]ChannelSmartScheduleRuntimeRoute{}, err
 	}
@@ -138,11 +136,65 @@ func GetChannelSmartScheduleRuntimeRoutes(channelId int, modelName string) (map[
 			TemporaryTrafficKind: state.TemporaryTrafficKind,
 		}
 	}
+	if len(routes) == 0 || logicalID == nil || *logicalID <= 0 || !IsLogicalChannelGroupingEnabled() {
+		return routes, nil
+	}
+	var group ChannelLogicalGroup
+	if err := DB.Select("id", "revision", "status").Where("id = ?", *logicalID).First(&group).Error; err != nil {
+		return nil, err
+	}
+	if !IsLogicalChannelGroupActive(group.Status) {
+		return routes, nil
+	}
+	identity := LogicalChannelIdentity{ChannelID: channelId, LogicalChannelID: group.Id, Revision: group.Revision}
+	for i, name := range modelNames {
+		modelNames[i] = channelSmartScheduleModelName(name)
+	}
+	var rows []ChannelLogicalSmartScheduleRouteState
+	if err := DB.Where("logical_group_id = ? AND logical_revision = ? AND group_name IN ? AND model_name IN ?",
+		group.Id, group.Revision, groups, modelNames).Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	overlays, err := logicalSmartScheduleRouteOverlaysFromStates(rows)
+	if err != nil {
+		return nil, err
+	}
+	applyLogicalSmartScheduleRuntimeRoutes(routes, identity, overlays)
 	return routes, nil
 }
 
+// Physical participation and exact model matching are decided before a
+// logical group's shared health replaces its members' old protection state.
+func applyLogicalSmartScheduleRuntimeRoutes(
+	routes map[string]ChannelSmartScheduleRuntimeRoute,
+	identity LogicalChannelIdentity,
+	overlays map[channelLogicalSmartScheduleRouteKey]channelLogicalSmartScheduleRouteOverlay,
+) {
+	for group, route := range routes {
+		route.logicalIdentity = identity
+		overlay, exists := overlays[channelLogicalSmartScheduleRouteKey{
+			logicalID: identity.LogicalChannelID, revision: identity.Revision,
+			group: group, model: channelSmartScheduleModelName(route.ModelName),
+		}]
+		if exists {
+			state := &overlay.state
+			if !state.Participates() {
+				delete(routes, group)
+				continue
+			}
+			route.StabilityState = state.StabilityState
+			route.TemporaryTrafficKind = state.TemporaryTrafficKind
+			route.SampleSince = state.TemporaryTrafficSince
+			if state.StabilityState == ChannelSmartScheduleStabilityProbing {
+				route.SampleSince = max(route.SampleSince, state.StabilitySince)
+			}
+		}
+		routes[group] = route
+	}
+}
+
 func GetChannelSmartScheduleRuntimeTemporaryRoutes(channelId int, modelName string) (map[string]ChannelSmartScheduleRuntimeTemporaryRoute, error) {
-	selectedModelByGroup, modelNames, err := getChannelSmartScheduleRuntimeAbilityRoutes(channelId, modelName)
+	selectedModelByGroup, modelNames, _, err := getChannelSmartScheduleRuntimeAbilityRoutes(channelId, modelName)
 	if err != nil {
 		return nil, err
 	}

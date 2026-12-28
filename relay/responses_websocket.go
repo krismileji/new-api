@@ -127,6 +127,7 @@ type responsesWSSession struct {
 	lastResponseID  string
 	lockedModel     string
 	lockedChannelID int
+	lockedLogicalID int64
 	lockedGroup     string
 	lockedKey       string
 	lockedKeyIndex  int
@@ -346,7 +347,11 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 		if apiErr = s.restoreConnectionContext(c, modelName); apiErr != nil {
 			return apiErr
 		}
-		if _, pinned, _ := service.GetChannelConstraints(c).ResolvedPin(); !pinned && !s.lockedSkipBind {
+		// Reuse skips selectResponsesWSChannel, but affinity writeback must
+		// still check that the channel supports this protocol at completion.
+		constraints := service.GetChannelConstraints(c)
+		constraints.AddFilter(appdto.ChannelFilter{Kind: appdto.FilterResponsesWebSocket})
+		if _, pinned, _ := constraints.ResolvedPin(); !pinned && !s.lockedSkipBind {
 			// Each generation has a fresh request context. Snapshot the current
 			// binding for conditional writeback without reselecting the socket.
 			group := common.GetContextKeyString(c, appconstant.ContextKeyUsingGroup)
@@ -470,6 +475,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				return types.NewError(err, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
 			}
 			s.lockedModel, s.lockedChannelID, s.lockedGroup = modelName, channel.Id, info.UsingGroup
+			s.lockedLogicalID = service.ChannelRoutingLogicalID(c, channel.Id)
 			s.lockedSkipBind = service.ChannelRoutingSkipsAffinityBinding(c, channel.Id)
 			s.lockedKey, s.lockedKeyIndex = info.ApiKey, info.ChannelMultiKeyIndex
 			s.lockedRoute, _ = connectionOtherSettings(c, channel).AdvancedCustom.MatchPathForModel(c.Request.URL.Path, modelName)
@@ -675,7 +681,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 					info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCompleted) {
 					service.MarkRequestPolicySuccess(c, info.StreamStatus)
 					if reusingConnection {
-						service.RecordLockedChannelAffinity(c, s.lockedChannelID)
+						service.RecordLockedChannelAffinity(c, s.lockedChannelID, s.lockedLogicalID)
 					} else {
 						service.RecordChannelAffinity(c, initialChannelID)
 					}

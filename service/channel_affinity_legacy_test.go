@@ -63,9 +63,6 @@ func TestUnavailableAffinityBindingOnlyBlocksExplicitStrictMode(t *testing.T) {
 func setupFixedOrderSessionAffinity(t *testing.T, primaryState string) *operation_setting.ChannelAffinitySetting {
 	t.Helper()
 	db := setupLogicalAffinityCooldownTest(t)
-	// Initialize dialect-specific column names for uncached channel selection.
-	t.Setenv("LOG_SQL_DSN", "")
-	require.NoError(t, model.InitLogDB())
 	common.OptionMapRWMutex.Lock()
 	common.OptionMap[model.ChannelMonitorSmartScheduleGroupPoliciesOption] = `[{
 		"group":"vip","models":["model-a"],"stability_enabled":true,"immediate_ejection_enabled":true,
@@ -224,6 +221,71 @@ func TestFixedOrderProtectedSelectionsDoNotBindSession(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestClearSessionAffinityRemovesOnlyMatchingBindingsAndVersions(t *testing.T) {
+	server := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	previous := getChannelAffinityCache()
+	setting := operation_setting.GetChannelAffinitySetting()
+	original := *setting
+	t.Cleanup(func() {
+		channelAffinityCache = previous
+		*setting = original
+		require.NoError(t, client.Close())
+	})
+	cache := cachex.NewVersionedIDCache(cachex.HybridCacheConfig[cachex.VersionedID]{
+		Namespace: cachex.Namespace(channelAffinityCacheNamespace), Redis: client,
+	})
+	channelAffinityCache = cache
+	legacy := cachex.NewHybridCache[int](cachex.HybridCacheConfig[int]{
+		Namespace: cachex.Namespace(channelAffinityCacheNamespace), Redis: client, RedisCodec: cachex.IntCodec{},
+	})
+	rule := operation_setting.ChannelAffinityRule{Name: "trace*?[*]", IncludeRuleName: true}
+	other := operation_setting.ChannelAffinityRule{Name: "trace-ab*", IncludeRuleName: true}
+	setting.Rules = []operation_setting.ChannelAffinityRule{rule, other}
+	key := buildChannelAffinityCacheKeySuffix(rule, "model-a", "vip", "current")
+	otherKey := buildChannelAffinityCacheKeySuffix(other, "model-a", "vip", "other")
+	old := cachex.VersionedID{ID: 2293, Version: common.GetUUID(), GroupID: 9800}
+	for _, name := range []string{key, otherKey, rule.Name + "-more:preserved"} {
+		changed, err := cache.CompareAndSwap(name, cachex.VersionedID{}, old, time.Minute)
+		require.NoError(t, err)
+		require.True(t, changed)
+	}
+	require.NoError(t, legacy.SetWithTTL(rule.Name+":legacy", old.ID, time.Minute))
+	deleted, err := ClearChannelAffinityCacheByRuleName(rule.Name)
+	require.NoError(t, err)
+	assert.Equal(t, 2, deleted, "one current and one legacy binding")
+	assert.Len(t, server.Keys(), 4, "two unrelated bindings and their versions remain")
+	kept, found, err := cache.Get(otherKey)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, old, kept)
+
+	// The old writer only sets the integer. It must not revive a stale
+	// revision if it reuses the same channel after administrative clearing.
+	require.NoError(t, legacy.SetWithTTL(key, old.ID, time.Minute))
+	rebound, found, err := cache.Get(key)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, cachex.VersionedID{ID: old.ID}, rebound)
+	changed, err := cache.CompareAndSwap(key, old, cachex.VersionedID{}, 0)
+	require.NoError(t, err)
+	assert.False(t, changed)
+	assert.Equal(t, 3, ClearChannelAffinityCacheAll())
+	assert.Empty(t, server.Keys())
+
+	// An older client can delete just the ID between SCAN and deletion.
+	// Clear its metadata without counting a binding that no longer exists.
+	changed, err = cache.CompareAndSwap(key, cachex.VersionedID{}, old, time.Minute)
+	require.NoError(t, err)
+	require.True(t, changed)
+	_, err = legacy.DeleteMany([]string{key})
+	require.NoError(t, err)
+	result, err := cache.DeleteMany([]string{key, cache.FullKey(key)})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]bool{cache.FullKey(key): false}, result)
+	assert.Empty(t, server.Keys())
 }
 
 func TestSessionAffinityHandoff(t *testing.T) {

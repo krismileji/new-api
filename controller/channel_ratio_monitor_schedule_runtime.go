@@ -650,49 +650,15 @@ func applyChannelSmartScheduleRuntimeFailureWithSource(
 		if message := strings.TrimSpace(err.MaskSensitiveErrorWithStatusCode()); message != "" {
 			reason += "：" + message
 		}
-		var result model.ChannelSmartScheduleRuntimeFailureResult
-		var protectErr error
 		if redisEventSequence > 0 {
 			changedPools[channelSmartScheduleRoutePoolKey{
 				group: matched.configured.Group, model: matched.route.ModelName,
 			}] = struct{}{}
 		}
-		if probing || temporaryTraffic {
-			if redisEventSequence > 0 {
-				result, protectErr = model.ProtectChannelSmartScheduleRouteOnRuntimeFailureFromRedis(
-					channelId, matched.configured.Group, matched.route.ModelName,
-					now+int64(cooldownMinutes)*60, reason,
-					settings.SmartScheduleControlRevision, redisEventSequence,
-				)
-			} else {
-				result, protectErr = model.ProtectChannelSmartScheduleRouteOnRuntimeFailure(
-					channelId, matched.configured.Group, matched.route.ModelName,
-					now+int64(cooldownMinutes)*60, reason, settings.SmartScheduleControlRevision,
-				)
-			}
-		} else if degradedProbe {
-			result, protectErr = model.ProtectChannelSmartScheduleRouteOnRecoveryProbeFailure(
-				channelId,
-				matched.configured.Group,
-				matched.route.ModelName,
-				now+int64(cooldownMinutes)*60,
-				reason,
-				settings.SmartScheduleControlRevision,
-			)
-		} else {
-			if redisEventSequence > 0 {
-				result, protectErr = model.ProtectChannelSmartScheduleRouteOnShortTermFailureFromRedis(
-					channelId, matched.configured.Group, matched.route.ModelName,
-					now+int64(cooldownMinutes)*60, reason,
-					settings.SmartScheduleControlRevision, redisEventSequence,
-				)
-			} else {
-				result, protectErr = model.ProtectChannelSmartScheduleRouteOnShortTermFailure(
-					channelId, matched.configured.Group, matched.route.ModelName,
-					now+int64(cooldownMinutes)*60, reason, settings.SmartScheduleControlRevision,
-				)
-			}
-		}
+		result, protectErr := matched.route.ProtectOnFailure(
+			channelId, matched.configured.Group, now+int64(cooldownMinutes)*60, reason,
+			settings.SmartScheduleControlRevision, degradedProbe, redisEventSequence,
+		)
 		if protectErr != nil {
 			return fmt.Errorf("智能调度运行时错误保护失败: %w", protectErr)
 		}

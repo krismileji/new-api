@@ -1156,16 +1156,15 @@ func TestChannel(c *gin.Context) {
 		requestCtx = c.Request.Context()
 	}
 	requestCtx = withChannelMonitorSchedulingEligibility(requestCtx, recordSample)
+	probeIdentity := captureManualChannelSmartScheduleProbeIdentity(channel, recordSample)
 	result := testChannel(requestCtx, channel, testUserID, testModel, endpointType, isStream)
 	finishedAt := time.Now()
 	durationMs := float64(finishedAt.Sub(tik)) / float64(time.Millisecond)
 	sampleRecorded := false
 	sampleMessage := "已关闭渠道样本记录，本次未计入样本"
 	if recordSample {
-		sampleRecorded, sampleMessage = recordManualChannelSmartScheduleProbeResult(
-			channel,
-			result,
-			durationMs,
+		sampleRecorded, sampleMessage = recordChannelSmartScheduleProbeResult(
+			channel, result, durationMs, "", model.ChannelSmartScheduleSampleSourceManualTest, "", 0, probeIdentity,
 		)
 	}
 	responseData := gin.H{

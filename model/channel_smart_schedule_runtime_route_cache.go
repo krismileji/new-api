@@ -223,6 +223,9 @@ func GetCachedChannelSmartScheduleRuntimeRoutes(
 	if !common.MemoryCacheEnabled {
 		return nil, false
 	}
+	// Read relation, overlay and physical index from one published snapshot.
+	channelSyncLock.RLock()
+	defer channelSyncLock.RUnlock()
 	selected := channelSmartScheduleRuntimeRoutesFromCache(channelId, modelName)
 	routes := make(map[string]ChannelSmartScheduleRuntimeRoute, len(selected))
 	for group, selectedRoute := range selected {
@@ -240,6 +243,10 @@ func GetCachedChannelSmartScheduleRuntimeRoutes(
 			StabilityState:       route.stabilityState,
 			TemporaryTrafficKind: route.temporaryTrafficKind,
 		}
+	}
+	if identity, ok := identityFromRuntimeSnapshot(logicalChannelRuntimeCache, channelId); ok && identity.Revision > 0 &&
+		IsLogicalChannelGroupActive(logicalChannelRuntimeCache.Groups[identity.LogicalChannelID].Status) {
+		applyLogicalSmartScheduleRuntimeRoutes(routes, identity, channelLogicalSmartScheduleRoutingCache)
 	}
 	return routes, true
 }

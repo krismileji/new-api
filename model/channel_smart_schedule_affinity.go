@@ -46,7 +46,7 @@ func ChannelSmartScheduleSameChannelRetryEligibility(
 }
 
 // ChannelSmartScheduleAffinityCandidateEligibilityExcluding checks the
-// logical candidate represented by a cached physical member. Exclusions stay
+// logical candidate represented by the binding. Exclusions stay
 // physical so one Key's cooldown does not invalidate its sibling Keys.
 func ChannelSmartScheduleAffinityCandidateEligibilityExcluding(
 	group string,
@@ -62,11 +62,9 @@ func ChannelSmartScheduleAffinityCandidateEligibilityExcluding(
 	return status
 }
 
-// SelectChannelSmartScheduleAffinityMember keeps affinity at the logical
-// candidate boundary. A cached physical channel identifies the logical group,
-// but the actual Key is selected again by current member availability and the
-// configured logical member weight. Explicit specific_channel_id routing does
-// not call this function and therefore remains physically pinned.
+// SelectChannelSmartScheduleAffinityMember selects an eligible member by
+// weight. Only legacy bindings infer their group from a physical channel.
+// Explicit physical pins do not call this function.
 func SelectChannelSmartScheduleAffinityMember(
 	group string,
 	modelName string,
@@ -132,10 +130,18 @@ func resolveChannelSmartScheduleAffinity(
 		options.Filters = append(slices.Clone(options.Filters), dto.ChannelFilter{Kind: dto.FilterRequestPath, RequestPath: requestPath})
 	}
 	trafficPolicy := currentChannelSmartScheduleTrafficPolicy()
+	boundGroup := options.AffinityLogicalChannelID
+	if !IsLogicalChannelGroupingEnabled() {
+		boundGroup = 0
+		options.AffinityLogicalChannelID = 0
+	}
 	if len(modelNames) > 1 && trafficPolicy.strictFixedModel(group, modelName) {
 		modelNames = modelNames[:1]
 	}
 	if trafficPolicy == nil || !trafficPolicy.managesAnyPool(group, modelNames) {
+		if boundGroup > 0 {
+			return nil, ChannelSmartScheduleAffinityTemporarilyUnavailable, ErrLogicalChannelSelectionNoAvailableMembers
+		}
 		if slices.Contains(options.ExcludedChannelIds, preferredID) {
 			return nil, ChannelSmartScheduleAffinityTemporarilyUnavailable, ErrLogicalChannelSelectionNoAvailableMembers
 		}
@@ -170,13 +176,13 @@ func resolveChannelSmartScheduleAffinity(
 		if channelSmartScheduleRouteCache == nil {
 			return nil, ChannelSmartScheduleAffinityTemporarilyUnavailable, ErrChannelSmartScheduleRouteSnapshotUnavailable
 		}
-		if selectMember && IsLogicalChannelGroupingEnabled() {
+		if selectMember && boundGroup == 0 && IsLogicalChannelGroupingEnabled() {
 			if logicalChannelRuntimeCache == nil && channelSmartScheduleRouteNeedsRuntime(group, modelNames) {
 				return nil, ChannelSmartScheduleAffinityTemporarilyUnavailable, ErrLogicalChannelRuntimeUnavailable
 			}
 			identity, _ = identityFromRuntimeSnapshot(logicalChannelRuntimeCache, preferredID)
 		}
-	} else if selectMember && IsLogicalChannelGroupingEnabled() {
+	} else if selectMember && boundGroup == 0 && IsLogicalChannelGroupingEnabled() {
 		var err error
 		identity, err = ResolveChannelLogicalIdentity(preferredID)
 		if err != nil {
@@ -184,7 +190,7 @@ func resolveChannelSmartScheduleAffinity(
 		}
 	}
 
-	known := identity.Revision > 0 || slices.Contains(options.ExcludedChannelIds, preferredID)
+	known := boundGroup > 0 || identity.Revision > 0 || slices.Contains(options.ExcludedChannelIds, preferredID)
 	for _, poolModel := range modelNames {
 		managed := trafficPolicy.managesPool(group, poolModel)
 		var pool channelAffinityPool
@@ -219,7 +225,13 @@ func resolveChannelSmartScheduleAffinity(
 			return nil, status, nil
 		}
 		for _, route := range pool.routes {
-			if route.logicalChannelID == 0 {
+			if boundGroup > 0 {
+				// Use the current revision of the original group. Its former
+				// physical member may have moved or been deleted entirely.
+				if route.logicalChannelID != boundGroup {
+					continue
+				}
+			} else if route.logicalChannelID == 0 {
 				if route.channelId != preferredID {
 					continue
 				}
@@ -391,6 +403,9 @@ func channelSmartScheduleCandidateAffinityStatus(
 	}
 	if preferred == nil {
 		return ChannelSmartScheduleAffinityInvalid
+	}
+	if options.AffinityLogicalChannelID > 0 && preferred.logicalChannelID != options.AffinityLogicalChannelID {
+		return ChannelSmartScheduleAffinityTemporarilyUnavailable
 	}
 	if !managed {
 		return ChannelSmartScheduleAffinityEligible

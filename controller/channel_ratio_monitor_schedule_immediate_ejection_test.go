@@ -316,9 +316,12 @@ func TestChannelSmartScheduleLogicalStabilityReleaseDatabaseMatrix(t *testing.T)
 				names, 3, 80, 30,
 			)
 			policy.StabilityReleaseMaxPromptTokens = common.GetPointer(2000)
+			policy.RecoverySuccessThreshold = common.GetPointer(2)
+			policy.ImmediateEjectionEnabled = common.GetPointer(false)
 			usePersistedChannelMonitorOptions(t, db, map[string]string{
-				channelMonitorSmartScheduleEnabledOption:       "true",
-				channelMonitorSmartScheduleGroupPoliciesOption: channelSmartScheduleTestGroupPoliciesJSON(t, policy),
+				channelMonitorSmartScheduleEnabledOption:           "true",
+				channelMonitorSmartScheduleGroupPoliciesOption:     channelSmartScheduleTestGroupPoliciesJSON(t, policy),
+				channelMonitorSmartScheduleRateLimitCooldownOption: "0",
 			})
 			for _, id := range []int{9301, 9302} {
 				require.NoError(t, db.Create(&model.Channel{
@@ -386,6 +389,45 @@ func TestChannelSmartScheduleLogicalStabilityReleaseDatabaseMatrix(t *testing.T)
 				assert.Zero(t, route.Priority)
 				assert.Equal(t, uint(10), route.Weight)
 			}
+
+			// Only the logical candidate is probing. A single business failure
+			// must stop the trial even with ordinary immediate ejection disabled.
+			runtime, err := model.GetChannelSmartScheduleRuntimeRoutes(9302, "due")
+			require.NoError(t, err)
+			require.Equal(t, model.ChannelSmartScheduleStabilityProbing, runtime["vip"].StabilityState)
+			assert.GreaterOrEqual(t, runtime["vip"].SampleSince, now)
+			runtimeError := types.NewErrorWithStatusCode(errors.New("上游返回 503"), types.ErrorCodeGetChannelFailed, 503)
+			require.NoError(t, applyChannelSmartScheduleRuntimeFailureWithSource(
+				9302, "due", runtimeError, false, false, true, &channelSmartScheduleRuntimeHealthSnapshot{}, false, now, 1,
+			))
+			runtime, err = model.GetChannelSmartScheduleRuntimeRoutes(9301, "due")
+			require.NoError(t, err)
+			require.Equal(t, model.ChannelSmartScheduleStabilityDegraded, runtime["vip"].StabilityState)
+			var member model.Channel
+			require.NoError(t, db.First(&member, 9301).Error)
+			// A retried status-probe result is one success. The next distinct
+			// manual probe is still required to meet the threshold of two.
+			for range 2 {
+				recorded, reason := recordChannelStatusProbeSmartScheduleResult(&member, testResult{
+					requestDispatched: true, originalModelName: "due",
+				}, 100, "status-probe-1", now)
+				require.True(t, recorded, reason)
+			}
+			runtime, err = model.GetChannelSmartScheduleRuntimeRoutes(9302, "due")
+			require.NoError(t, err)
+			require.Equal(t, model.ChannelSmartScheduleStabilityDegraded, runtime["vip"].StabilityState)
+			recorded, reason := recordManualChannelSmartScheduleProbeResult(&member, testResult{
+				requestDispatched: true, originalModelName: "due",
+			}, 100)
+			require.True(t, recorded, reason)
+			routes, err := model.GetChannelSmartScheduleRoutePool("vip", "due")
+			require.NoError(t, err)
+			routes, err = model.CoalesceChannelSmartScheduleSchedulingRoutes(routes, "")
+			require.NoError(t, err)
+			require.Len(t, routes, 1)
+			assert.Empty(t, routes[0].State.StabilityState)
+			assert.Equal(t, int64(3), routes[0].Priority)
+			assert.Equal(t, uint(100), routes[0].Weight)
 		})
 	}
 }

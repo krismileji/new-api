@@ -1680,7 +1680,7 @@ func ProtectChannelSmartScheduleRouteOnRuntimeFailure(
 	expectedControlRevision string,
 ) (result ChannelSmartScheduleRuntimeFailureResult, err error) {
 	return protectChannelSmartScheduleRouteOnRuntimeFailure(
-		channelId, group, modelName, protectionUntil, reason, expectedControlRevision, false, false, 0,
+		channelId, group, modelName, protectionUntil, reason, expectedControlRevision, false, false, 0, nil,
 	)
 }
 
@@ -1694,7 +1694,7 @@ func ProtectChannelSmartScheduleRouteOnRuntimeFailureFromRedis(
 	eventSequence int64,
 ) (result ChannelSmartScheduleRuntimeFailureResult, err error) {
 	return protectChannelSmartScheduleRouteOnRuntimeFailure(
-		channelId, group, modelName, protectionUntil, reason, expectedControlRevision, false, false, eventSequence,
+		channelId, group, modelName, protectionUntil, reason, expectedControlRevision, false, false, eventSequence, nil,
 	)
 }
 
@@ -1710,7 +1710,7 @@ func ProtectChannelSmartScheduleRouteOnShortTermFailure(
 	expectedControlRevision string,
 ) (result ChannelSmartScheduleRuntimeFailureResult, err error) {
 	return protectChannelSmartScheduleRouteOnRuntimeFailure(
-		channelId, group, modelName, protectionUntil, reason, expectedControlRevision, true, false, 0,
+		channelId, group, modelName, protectionUntil, reason, expectedControlRevision, true, false, 0, nil,
 	)
 }
 
@@ -1724,7 +1724,7 @@ func ProtectChannelSmartScheduleRouteOnShortTermFailureFromRedis(
 	eventSequence int64,
 ) (result ChannelSmartScheduleRuntimeFailureResult, err error) {
 	return protectChannelSmartScheduleRouteOnRuntimeFailure(
-		channelId, group, modelName, protectionUntil, reason, expectedControlRevision, true, false, eventSequence,
+		channelId, group, modelName, protectionUntil, reason, expectedControlRevision, true, false, eventSequence, nil,
 	)
 }
 
@@ -1740,7 +1740,20 @@ func ProtectChannelSmartScheduleRouteOnRecoveryProbeFailure(
 	expectedControlRevision string,
 ) (result ChannelSmartScheduleRuntimeFailureResult, err error) {
 	return protectChannelSmartScheduleRouteOnRuntimeFailure(
-		channelId, group, modelName, protectionUntil, reason, expectedControlRevision, false, true, 0,
+		channelId, group, modelName, protectionUntil, reason, expectedControlRevision, false, true, 0, nil,
+	)
+}
+
+// ProtectOnFailure retains the relation that supplied the runtime health.
+// A membership change must not redirect a failed trial to a different group.
+func (route ChannelSmartScheduleRuntimeRoute) ProtectOnFailure(
+	channelID int, group string, protectionUntil int64, reason, expectedControlRevision string,
+	degradedProbe bool, eventSequence int64,
+) (ChannelSmartScheduleRuntimeFailureResult, error) {
+	temporary := route.StabilityState == ChannelSmartScheduleStabilityProbing || route.TemporaryTrafficKind != ""
+	return protectChannelSmartScheduleRouteOnRuntimeFailure(
+		channelID, group, route.ModelName, protectionUntil, reason, expectedControlRevision,
+		!temporary && !degradedProbe, !temporary && degradedProbe, eventSequence, &route.logicalIdentity,
 	)
 }
 
@@ -1754,6 +1767,7 @@ func protectChannelSmartScheduleRouteOnRuntimeFailure(
 	allowNormalRoute bool,
 	recoveryProbeOnly bool,
 	redisEventSequence int64,
+	snapshot *LogicalChannelIdentity,
 ) (result ChannelSmartScheduleRuntimeFailureResult, err error) {
 	group = strings.TrimSpace(group)
 	modelName = strings.TrimSpace(modelName)
@@ -1776,17 +1790,21 @@ func protectChannelSmartScheduleRouteOnRuntimeFailure(
 	if messageRunes := []rune(reason); len(messageRunes) > 255 {
 		reason = string(messageRunes[:255])
 	}
-	if IsLogicalChannelGroupingEnabled() {
+	if snapshot == nil && IsLogicalChannelGroupingEnabled() {
 		identity, identityErr := ResolveChannelLogicalIdentity(channelId)
 		if identityErr != nil {
 			return result, identityErr
 		}
-		if identity.Revision > 0 {
-			return protectLogicalChannelSmartScheduleRouteOnRuntimeFailure(
-				identity, group, modelName, protectionUntil, reason, expectedControlRevision,
-				allowNormalRoute, recoveryProbeOnly, redisEventSequence,
-			)
+		snapshot = &identity
+	}
+	if snapshot != nil && snapshot.Revision > 0 {
+		if snapshot.ChannelID != channelId || !IsLogicalChannelGroupingEnabled() {
+			return result, ErrChannelLogicalGroupRevisionConflict
 		}
+		return protectLogicalChannelSmartScheduleRouteOnRuntimeFailure(
+			*snapshot, group, modelName, protectionUntil, reason, expectedControlRevision,
+			allowNormalRoute, recoveryProbeOnly, redisEventSequence,
+		)
 	}
 	channelStatusLock.Lock()
 	defer channelStatusLock.Unlock()

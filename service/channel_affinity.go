@@ -204,12 +204,17 @@ func ClearChannelAffinityCacheAll() int {
 		common.SysError(common.LogText("channel affinity cache list keys failed: err=%v", err))
 		keys = nil
 	}
-	if len(keys) > 0 {
-		if _, err := cache.DeleteMany(keys); err != nil {
-			common.SysError(common.LogText("channel affinity cache delete many failed: err=%v", err))
+	deleted, err := cache.DeleteMany(keys)
+	if err != nil {
+		common.SysError(common.LogText("channel affinity cache delete many failed: err=%v", err))
+	}
+	count := 0
+	for _, ok := range deleted {
+		if ok {
+			count++
 		}
 	}
-	return len(keys)
+	return count
 }
 
 func ClearChannelAffinityCacheByRuleName(ruleName string) (int, error) {
@@ -739,6 +744,10 @@ func AppendChannelAffinityAdminInfo(c *gin.Context, other *model.LogOther) {
 }
 
 func RecordChannelAffinity(c *gin.Context, channelID int) {
+	recordChannelAffinity(c, channelID, 0)
+}
+
+func recordChannelAffinity(c *gin.Context, channelID int, lockedLogicalID int64) {
 	if c == nil || channelID <= 0 || c.GetBool(ChannelLocalResponseContextKey) {
 		return
 	}
@@ -759,7 +768,11 @@ func RecordChannelAffinity(c *gin.Context, channelID int) {
 		}
 		channelID = successChannelID
 	}
-	if !setting.SwitchOnSuccess && previous.ID != 0 && previous.ID != channelID {
+	logicalID := lockedLogicalID
+	if logicalID == 0 {
+		logicalID = ChannelRoutingLogicalID(c, channelID)
+	}
+	if !setting.SwitchOnSuccess && previous.ID != 0 && !sameAffinityTarget(c, previous, channelID, logicalID) {
 		return
 	}
 	cacheKey, ttlSeconds, ok := getChannelAffinityContext(c)
@@ -768,7 +781,7 @@ func RecordChannelAffinity(c *gin.Context, channelID int) {
 	}
 	// The selected channel may have entered cooldown or lost its eligibility
 	// during generation. Check the actual member in the group that served it.
-	if !channelAffinityEligibleAtCompletion(c, channelID) {
+	if !channelAffinityEligibleAtCompletion(c, channelID, logicalID) {
 		return
 	}
 	if ttlSeconds <= 0 {
@@ -779,8 +792,8 @@ func RecordChannelAffinity(c *gin.Context, channelID int) {
 	}
 	cache := getChannelAffinityCache()
 	next := previous
-	if previous.ID != channelID {
-		next = cachex.VersionedID{ID: channelID, Version: common.GetUUID()}
+	if previous.ID != channelID || previous.GroupID != logicalID {
+		next = cachex.VersionedID{ID: channelID, Version: common.GetUUID(), GroupID: logicalID}
 	}
 	changed, err := cache.CompareAndSwap(cacheKey, previous, next, time.Duration(ttlSeconds)*time.Second)
 	if err != nil {
