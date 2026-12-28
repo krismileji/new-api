@@ -13,12 +13,23 @@ export function fixedOrderCandidates(
   routes: readonly ChannelMonitorSmartScheduleRoute[],
   group: string,
   model: string,
-  nowSeconds: number
+  nowSeconds: number,
+  models: readonly string[] = []
 ) {
+  const allowed = new Set(models)
+  const logicalByChannel = new Map<number, number>()
   const channels = new Map<number, ChannelMonitorSmartScheduleRoute>()
   const pinned = new Set<number>()
   for (const route of routes) {
+    // A stored ID can represent its group even if a sibling is the only
+    // member serving the selected model. Only offer in-scope routes below.
+    if (route.logical_channel_id) {
+      logicalByChannel.set(route.channel_id, route.logical_channel_id)
+      const listed = route.fixed_order?.rank_channel_id
+      if (listed) logicalByChannel.set(listed, route.logical_channel_id)
+    }
     if (route.group !== group || (model && route.model !== model)) continue
+    if (allowed.size && !allowed.has(route.model)) continue
     if (route.state.manual_primary_until > nowSeconds) {
       pinned.add(route.channel_id)
     }
@@ -37,7 +48,7 @@ export function fixedOrderCandidates(
   const candidates = new Map<string, { id: number; label: string }>()
   for (const route of channels.values()) {
     const id = route.channel_id
-    const logical = route.logical_channel_id
+    const logical = logicalByChannel.get(id)
     const candidate = logical ? `group-${logical}` : `channel-${id}`
     let label = `${route.channel_name} #${id}`
     if (logical) label = `逻辑组 #${logical} · ${label}`
@@ -59,8 +70,13 @@ export function fixedOrderCandidates(
     }
     candidates.set(candidate, { id, label })
   }
+  for (const [id, logical] of logicalByChannel) {
+    if (!names.has(id) && candidates.has(`group-${logical}`)) {
+      names.set(id, `逻辑组 #${logical} · 渠道 #${id}`)
+    }
+  }
   return {
-    channels,
+    logicalByChannel,
     names,
     candidates,
     pinnedIds: pinned.size === 1 ? [...pinned] : [],

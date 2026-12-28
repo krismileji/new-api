@@ -173,7 +173,7 @@ func applyChannelSmartScheduleCachedRuntimeViews(
 			}
 			if _, shared := routings[channelLogicalSmartScheduleRouteKey{
 				logicalID: candidate.logicalChannelID, revision: candidate.logicalRevision,
-				group: pool.group, model: channelSmartScheduleModelName(pool.model),
+				group: pool.group, model: pool.model,
 			}]; shared {
 				continue
 			}
@@ -277,7 +277,7 @@ func applyChannelSmartScheduleCachedRuntimeViews(
 			}
 			_, sharedState := routings[channelLogicalSmartScheduleRouteKey{
 				logicalID: candidate.logicalChannelID, revision: candidate.logicalRevision,
-				group: row.Group, model: channelSmartScheduleModelName(row.Model),
+				group: row.Group, model: row.Model,
 			}]
 			if sharedState || candidate.logicalChannelID == 0 {
 				cached = candidate
@@ -309,6 +309,11 @@ func applyChannelSmartScheduleCachedRuntimeViews(
 			order := policy.fixedOrder(pool)
 			if !decision.Eligible {
 				decision.Rank = order.rank(row.ChannelId, runtime)
+			}
+			// The configured member can be absent from this model's routes.
+			// Resolve its ID against this pool's order, never the editor's draft.
+			if view.LogicalChannelId > 0 && decision.Rank > 0 {
+				decision.RankChannelID = order.ChannelIDs[decision.Rank-1]
 			}
 			if view.DegradedFallback {
 				decision.Active, decision.Eligible, decision.Next = true, true, false
@@ -486,7 +491,7 @@ func loadLogicalSmartScheduleRouteOverlaysWithDB(
 		query = query.Where("group_name = ?", groupName)
 	}
 	if modelName != "" {
-		query = query.Where("model_name = ?", channelSmartScheduleModelName(modelName))
+		query = query.Where("model_name = ?", modelName)
 	}
 	if err := query.Find(&rows).Error; err != nil {
 		return nil, err

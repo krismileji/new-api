@@ -2,8 +2,10 @@ package controller
 
 import (
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -12,7 +14,9 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relay/channel/openai"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
@@ -239,6 +243,96 @@ func TestRelayRetryRoutingSkipsProtectedAffinityBinding(t *testing.T) {
 			bound, found := service.GetPreferredChannelByAffinity(ctx, "model-a", "vip")
 			assert.Equal(t, tc.binding != 0, found)
 			assert.Equal(t, tc.binding, bound)
+		})
+	}
+}
+
+func TestResponsesAffinityRequiresUpstreamCompletion(t *testing.T) {
+	db := setupChannelMonitorControllerTestDB(t)
+	common.RedisEnabled = false
+	affinity := operation_setting.GetChannelAffinitySetting()
+	previous, timeout := *affinity, constant.StreamingTimeout
+	t.Cleanup(func() { *affinity, constant.StreamingTimeout = previous, timeout })
+	constant.StreamingTimeout = 30
+	affinity.Enabled, affinity.SwitchOnSuccess = true, true
+	affinity.Rules = []operation_setting.ChannelAffinityRule{{
+		Name: t.Name(), ModelRegex: []string{"^affinity-model$"}, SessionMode: "prefer", IncludeRuleName: true,
+		KeySources: []operation_setting.ChannelAffinityKeySource{{Type: "request_header", Key: "X-Session"}},
+	}}
+	channel := &model.Channel{Type: constant.ChannelTypeOpenAI, Key: "test", Status: common.ChannelStatusEnabled, Group: "default", Models: "affinity-model"}
+	require.NoError(t, db.Create(channel).Error)
+	require.NoError(t, channel.AddAbilities(db))
+
+	const delta = `data: {"type":"response.output_text.delta","delta":"hello"}` + "\n\n"
+	const done = "data: [DONE]\n\n"
+	const completed = `data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":4,"output_tokens":2}}}` + "\n\n"
+	const cancelled = `data: {"type":"response.done","response":{"status":"canceled","usage":{"input_tokens":4,"output_tokens":2}}}` + "\n\n"
+	const pendingJSON = `{"status":"in_progress","usage":{"input_tokens":4,"output_tokens":2}}`
+	const completeJSON = `{"status":"completed","usage":{"input_tokens":4,"output_tokens":2}}`
+	const chat = `data: {"choices":[{"delta":{"content":"hello"}}],"usage":{"prompt_tokens":4,"completion_tokens":2}}` + "\n\n"
+	for _, tc := range []struct {
+		name, body string
+		handler    func(*gin.Context, *relaycommon.RelayInfo, *http.Response) (*dto.Usage, *types.NewAPIError)
+		format     types.RelayFormat
+		stream     bool
+		bind       bool
+	}{
+		{"native missing terminal", delta + done, openai.OaiResponsesStreamHandler, types.RelayFormatOpenAIResponses, true, false},
+		{"native completed", delta + completed, openai.OaiResponsesStreamHandler, types.RelayFormatOpenAIResponses, true, true},
+		{"native unfinished JSON", pendingJSON, openai.OaiResponsesHandler, types.RelayFormatOpenAIResponses, false, false},
+		{"converted EOF", delta, openai.OaiResponsesToChatStreamHandler, types.RelayFormatOpenAI, true, false},
+		{"converted missing terminal", delta + done, openai.OaiResponsesToChatStreamHandler, types.RelayFormatOpenAI, true, false},
+		{"converted cancelled", delta + cancelled + done, openai.OaiResponsesToChatStreamHandler, types.RelayFormatOpenAI, true, false},
+		{"converted completed", delta + completed, openai.OaiResponsesToChatStreamHandler, types.RelayFormatOpenAI, true, true},
+		{"buffered missing terminal", delta + done, openai.OaiResponsesToChatBufferedStreamHandler, types.RelayFormatOpenAI, false, false},
+		{"buffered completed", delta + completed, openai.OaiResponsesToChatBufferedStreamHandler, types.RelayFormatOpenAI, false, true},
+		{"converted unfinished JSON", pendingJSON, openai.OaiResponsesToChatHandler, types.RelayFormatOpenAI, false, false},
+		{"converted completed JSON", completeJSON, openai.OaiResponsesToChatHandler, types.RelayFormatOpenAI, false, true},
+		{"chat DONE", chat + done, openai.OaiStreamHandler, types.RelayFormatOpenAI, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := "/v1/chat/completions"
+			if tc.format == types.RelayFormatOpenAIResponses {
+				path = "/v1/responses"
+			}
+			engine := gin.New()
+			engine.POST(path, middleware.BodyStorageCleanup(), func(c *gin.Context) {
+				common.SetContextKey(c, constant.ContextKeyUsingGroup, channel.Group)
+			}, middleware.Distribute(), func(c *gin.Context) {
+				service.RequestPolicy(c).BeginAttempt(channel, channel.Group)
+				info := &relaycommon.RelayInfo{
+					ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: channel.Models},
+					IsStream:    tc.stream, RelayFormat: tc.format, DisablePing: true,
+				}
+				resp := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(tc.body))}
+				usage, apiErr := tc.handler(c, info, resp)
+				require.Nil(t, apiErr)
+				require.NotNil(t, usage)
+				if strings.Contains(tc.body, `"usage"`) {
+					assert.Equal(t, 4, usage.PromptTokens)
+					assert.Equal(t, 2, usage.CompletionTokens)
+				}
+				service.MarkRequestPolicySuccess(c, info.StreamStatus)
+			})
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(fmt.Sprintf(`{"model":"affinity-model","stream":%t}`, tc.stream)))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Session", t.Name())
+			recorder := httptest.NewRecorder()
+			engine.ServeHTTP(recorder, req)
+			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+			if strings.HasPrefix(tc.body, "data:") {
+				assert.Contains(t, recorder.Body.String(), "hello")
+			} else {
+				assert.Contains(t, recorder.Body.String(), `"usage"`)
+			}
+			next, _ := gin.CreateTestContext(httptest.NewRecorder())
+			next.Request = req
+			bound, found := service.GetPreferredChannelByAffinity(next, channel.Models, channel.Group)
+			t.Cleanup(func() { service.ClearCurrentChannelAffinityCache(next) })
+			assert.Equal(t, tc.bind, found)
+			if tc.bind {
+				assert.Equal(t, channel.Id, bound)
+			}
 		})
 	}
 }

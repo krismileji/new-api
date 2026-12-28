@@ -298,6 +298,130 @@ func TestChannelSmartScheduleFixedOrderProtectionDatabaseMatrix(t *testing.T) {
 	}
 }
 
+func TestChannelSmartScheduleSingleMemberFailoverDatabaseMatrix(t *testing.T) {
+	holdChannelSmartScheduleAdaptiveRefreshQueue(t)
+	t.Setenv(model.ChannelLogicalGroupGlobalEnableEnv, "true")
+	const exact = "gemini-2.5-pro-thinking-2048"
+	const wildcard = "gemini-2.5-pro-thinking-*"
+	for _, engine := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(engine, func(t *testing.T) {
+			db := setupImmediateEjectionDatabase(t, engine)
+			group := model.ChannelLogicalGroup{Id: 9800, Name: "single", Status: model.ChannelLogicalGroupStatusEnabled, Revision: 2}
+			require.NoError(t, db.Create(&group).Error)
+			models := []string{"model-a", exact, wildcard}
+			policy := channelSmartScheduleTestGroupPolicy(
+				"vip", channelMonitorSmartScheduleStrategyRatio, true, channelMonitorSmartScheduleApplyPriorityWeight,
+				models, 3, 80, 30,
+			)
+			policy.ImmediateEjectionEnabled = common.GetPointer(true)
+			policy.ConsecutiveFailureThreshold = common.GetPointer(2)
+			policy.RecoverySuccessThreshold = common.GetPointer(1)
+			policy.FixedOrder = &model.ChannelSmartScheduleFixedOrder{Mode: "manual", ChannelIDs: []int{9802, 9901}}
+			usePersistedChannelMonitorOptions(t, db, map[string]string{
+				channelMonitorSmartScheduleEnabledOption:           "true",
+				channelMonitorSmartScheduleGroupPoliciesOption:     channelSmartScheduleTestGroupPoliciesJSON(t, policy),
+				channelMonitorSmartScheduleControlRevisionOption:   "single",
+				channelMonitorSmartScheduleRateLimitCooldownOption: "0",
+			})
+			for _, id := range policy.FixedOrder.ChannelIDs {
+				ch := model.Channel{Id: id, Name: "member", Status: common.ChannelStatusEnabled, Group: "vip", Models: strings.Join(models, ",")}
+				if id == 9802 {
+					ch.LogicalChannelID = &group.Id
+				}
+				require.NoError(t, db.Create(&ch).Error)
+				for _, name := range models {
+					require.NoError(t, db.Create(&model.Ability{
+						ChannelId: id, Group: "vip", Model: name, Enabled: true, Priority: common.GetPointer(int64(3)), Weight: 100,
+					}).Error)
+					require.NoError(t, db.Create(&model.ChannelSmartScheduleRouteState{
+						ChannelId: id, GroupName: "vip", ModelName: name, ParticipationSet: true, Revision: 1,
+					}).Error)
+				}
+			}
+			require.NoError(t, db.Create(&model.ChannelLogicalGroupMember{
+				LogicalGroupID: group.Id, ChannelID: 9802, Weight: 100, AddressFingerprint: strings.Repeat("a", 64),
+			}).Error)
+
+			for _, cached := range []bool{false, true} {
+				common.MemoryCacheEnabled = cached
+				if cached {
+					model.InitChannelCache()
+				}
+				now := common.GetTimestamp()
+				health := channelSmartScheduleRuntimeHealthSnapshot{
+					CoverageStart: now - 60,
+					RequestEvents: []channelSmartScheduleRuntimeRequestEvent{{Timestamp: now - 2, Failure: true}, {Timestamp: now - 1, Failure: true}},
+				}
+				failure := types.NewErrorWithStatusCode(errors.New("上游返回 503"), types.ErrorCodeGetChannelFailed, 503)
+				require.NoError(t, applyChannelSmartScheduleRuntimeFailureWithSource(
+					9802, exact, failure, false, false, false, &health, false, now, 0,
+				))
+				selected, err := model.GetRandomSatisfiedChannel("vip", exact, 0, nil)
+				require.NoError(t, err)
+				require.NotNil(t, selected)
+				assert.Equal(t, 9901, selected.Id, "cached=%t", cached)
+				selected, err = model.GetRandomSatisfiedChannel("vip", "gemini-2.5-pro-thinking-4096", 0, nil)
+				require.NoError(t, err)
+				require.NotNil(t, selected)
+				assert.Equal(t, 9802, selected.Id, "wildcard must remain healthy, cached=%t", cached)
+
+				// Even a scheduling run scoped to one route must see the same protection.
+				route, member, found, err := model.LookupChannelSmartScheduleProbeRoute(9802, "vip", exact)
+				require.NoError(t, err)
+				require.True(t, found)
+				routes, err := model.CoalesceChannelSmartScheduleSchedulingRoutes([]model.ChannelSmartScheduleRoute{route}, "single")
+				require.NoError(t, err)
+				require.Len(t, routes, 1)
+				assert.Equal(t, group.Id, routes[0].LogicalChannelId)
+				assert.Equal(t, model.ChannelSmartScheduleStabilityDegraded, routes[0].State.StabilityState)
+				recorded, reason := recordManualChannelSmartScheduleProbeResult(member, testResult{
+					requestDispatched: true, originalModelName: exact,
+				}, 100)
+				require.True(t, recorded, reason)
+				selected, err = model.GetRandomSatisfiedChannel("vip", exact, 0, nil)
+				require.NoError(t, err)
+				require.NotNil(t, selected)
+				assert.Equal(t, 9802, selected.Id, "cached=%t", cached)
+			}
+
+			// A newly grouped, already protected member may be probed before
+			// the first schedule has created the shared route for its revision.
+			policy.RecoverySuccessThreshold = common.GetPointer(2)
+			useChannelMonitorOptionMap(t, map[string]string{
+				channelMonitorSmartScheduleEnabledOption:         "true",
+				channelMonitorSmartScheduleGroupPoliciesOption:   channelSmartScheduleTestGroupPoliciesJSON(t, policy),
+				channelMonitorSmartScheduleControlRevisionOption: "single",
+			})
+			require.NoError(t, db.Model(&model.ChannelSmartScheduleRouteState{}).
+				Where("channel_id = ? AND model_name = ?", 9802, "model-a").Updates(map[string]any{
+				"stability_state": model.ChannelSmartScheduleStabilityDegraded, "stability_until": common.GetTimestamp() + 600,
+				"stability_saved_priority": 3, "stability_saved_weight": 100,
+			}).Error)
+			require.NoError(t, db.Model(&model.Ability{}).Where(&model.Ability{ChannelId: 9802, Group: "vip", Model: "model-a"}).
+				Updates(map[string]any{"priority": 0, "weight": 0}).Error)
+			var member model.Channel
+			require.NoError(t, db.First(&member, 9802).Error)
+			for i, cached := range []bool{false, true} {
+				require.NoError(t, db.Model(&group).Update("revision", 3+i).Error)
+				common.MemoryCacheEnabled = cached
+				if cached {
+					model.InitChannelCache()
+				}
+				for _, expected := range []int{9901, 9802} {
+					recorded, reason := recordManualChannelSmartScheduleProbeResult(&member, testResult{
+						requestDispatched: true, originalModelName: "model-a",
+					}, 100)
+					require.True(t, recorded, reason)
+					selected, err := model.GetRandomSatisfiedChannel("vip", "model-a", 0, nil)
+					require.NoError(t, err)
+					require.NotNil(t, selected)
+					assert.Equal(t, expected, selected.Id, "cached=%t", cached)
+				}
+			}
+		})
+	}
+}
+
 func TestChannelSmartScheduleLogicalStabilityReleaseDatabaseMatrix(t *testing.T) {
 	holdChannelSmartScheduleAdaptiveRefreshQueue(t)
 	for _, engine := range []string{"sqlite", "mysql", "postgres"} {

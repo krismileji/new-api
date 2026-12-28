@@ -368,14 +368,6 @@ export function ChannelMonitorSmartScheduleGroupPolicyFields(
     }
     return { value: model, label }
   })
-  const routes = useMemo(() => {
-    const allowed = new Set(selectedModels)
-    return (props.routes ?? []).filter(
-      (route) =>
-        route.group === props.group &&
-        (!allowed.size || allowed.has(route.model))
-    )
-  }, [props.routes, props.group, selectedModels])
   let sampleModeDescription = '不主动补充样本，样本不足的渠道保持当前路由'
   if (sampleMode === 'traffic') {
     sampleModeDescription =
@@ -448,7 +440,8 @@ export function ChannelMonitorSmartScheduleGroupPolicyFields(
                 key={selectedScope}
                 group={props.group ?? ''}
                 model={selectedScope}
-                routes={routes}
+                routes={props.routes ?? []}
+                models={selectedModels}
                 order={byModel.get(selectedScope)}
                 groupOrder={byModel.get('')}
                 onChange={(order) => {

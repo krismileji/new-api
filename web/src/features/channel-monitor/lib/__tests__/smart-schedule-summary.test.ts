@@ -171,6 +171,51 @@ test('逻辑组仅保留零权重健康成员时，未入选的试放成员不�
   )
 })
 
+test.each(['自动调度', '手动固定'])(
+  '%s下，零权重成员只在组内全零均分时显示为首选',
+  (mode) => {
+    const routes = [1, 2].map((id) => createRoute(id, 'vip', 'model-a', 3, 100))
+    for (const route of routes) {
+      route.logical_channel_id = 8
+      route.routing_candidate_channel_id = 1
+      route.logical_member_ids = [1, 2]
+      route.logical_member_weights = [0, 3]
+      if (mode === '手动固定') {
+        route.fixed_order = {
+          rank: 1,
+          active: true,
+          eligible: true,
+          next: false,
+          reason: '当前主渠道',
+        }
+      }
+    }
+    const placements = placeChannelMonitorSmartScheduleRoutes(routes)
+    const first = channelMonitorSmartScheduleRouteKey(routes[0])
+    const second = channelMonitorSmartScheduleRouteKey(routes[1])
+    expect(placements.get(first)).toMatchObject({
+      estimatedShare: 0,
+      isActualPrimary: false,
+      isActualTopLayer: false,
+    })
+    expect(placements.get(first)?.role).not.toBe('primary')
+    expect(placements.get(second)).toMatchObject({
+      estimatedShare: 1,
+      isActualPrimary: true,
+      isActualTopLayer: true,
+    })
+    for (const route of routes) route.logical_member_weights = [0, 0]
+    const uniform = placeChannelMonitorSmartScheduleRoutes(routes)
+    for (const key of [first, second]) {
+      expect(uniform.get(key)).toMatchObject({
+        estimatedShare: 0.5,
+        isActualPrimary: true,
+        isActualTopLayer: true,
+      })
+    }
+  }
+)
+
 test('逻辑组内一个成员冷却时，仅可用成员分配预计流量', () => {
   const first = createRoute(1, 'vip', 'model-a', 100, 100)
   const second = createRoute(2, 'vip', 'model-a', 100, 100)

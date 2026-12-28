@@ -34,7 +34,12 @@ func applyChannelSmartScheduleRedisRuntimeEffects(
 		if !event.SchedulingEligible {
 			continue
 		}
-		modelName := service.ChannelMonitorRouteHealthModelName(&event)
+		// Redis retains the shared matching-model window, but protection
+		// and recovery belong to the specific pool selected for this request.
+		modelName := event.Routing.MatchedPoolModel()
+		if modelName == "" {
+			modelName = service.ChannelMonitorRouteHealthModelName(&event)
+		}
 		if event.ChannelId <= 0 || modelName == "" {
 			continue
 		}
@@ -96,7 +101,7 @@ func applyChannelSmartScheduleRedisRuntimeEffects(
 		// Redis already contains the whole batch. Evaluate each failure at its own
 		// position, including a threshold crossing followed by a success and a failure.
 		for _, failure := range failures {
-			health := channelSmartScheduleRuntimeHealth(window, failure.OccurredAt, failure.EventSequence)
+			health := channelSmartScheduleRuntimeHealth(window, key.modelName, failure.OccurredAt, failure.EventSequence)
 			if err := applyChannelSmartScheduleRuntimeFailureWithSource(
 				key.channelId,
 				key.modelName,
@@ -213,6 +218,9 @@ func channelSmartScheduleRedisWindowEvents(
 	events := make([]model.ChannelMonitorEvent, 0, len(window.Samples)-first)
 	for _, sample := range window.Samples[first:] {
 		if maxEventSequence > 0 && sample.EventSequence > uint64(maxEventSequence) {
+			continue
+		}
+		if matched := sample.Routing.MatchedPoolModel(); matched != "" && matched != modelName {
 			continue
 		}
 		if !sample.SchedulingEligible ||

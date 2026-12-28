@@ -147,9 +147,6 @@ func GetChannelSmartScheduleRuntimeRoutes(channelId int, modelName string) (map[
 		return routes, nil
 	}
 	identity := LogicalChannelIdentity{ChannelID: channelId, LogicalChannelID: group.Id, Revision: group.Revision}
-	for i, name := range modelNames {
-		modelNames[i] = channelSmartScheduleModelName(name)
-	}
 	var rows []ChannelLogicalSmartScheduleRouteState
 	if err := DB.Where("logical_group_id = ? AND logical_revision = ? AND group_name IN ? AND model_name IN ?",
 		group.Id, group.Revision, groups, modelNames).Find(&rows).Error; err != nil {
@@ -174,7 +171,7 @@ func applyLogicalSmartScheduleRuntimeRoutes(
 		route.logicalIdentity = identity
 		overlay, exists := overlays[channelLogicalSmartScheduleRouteKey{
 			logicalID: identity.LogicalChannelID, revision: identity.Revision,
-			group: group, model: channelSmartScheduleModelName(route.ModelName),
+			group: group, model: route.ModelName,
 		}]
 		if exists {
 			state := &overlay.state

@@ -172,6 +172,12 @@ func (c *VersionedIDCache) DeleteMany(keys []string) (map[string]bool, error) {
 // DeleteByPrefix matches a literal rule name, including any Redis glob
 // characters. SCAN can return a key more than once during a resize.
 func (c *VersionedIDCache) DeleteByPrefix(prefix string) (int, error) {
+	return c.DeleteMatchingPrefix(prefix, nil)
+}
+
+// DeleteMatchingPrefix applies accept to fully qualified keys before deleting
+// the matching bindings and their versions. A nil predicate accepts all keys.
+func (c *VersionedIDCache) DeleteMatchingPrefix(prefix string, accept func(string) bool) (int, error) {
 	full := c.FullKey(prefix)
 	if full == "" {
 		return 0, nil
@@ -190,7 +196,7 @@ func (c *VersionedIDCache) DeleteByPrefix(prefix string) (int, error) {
 	}
 	matches := keys[:0]
 	for _, key := range keys {
-		if strings.HasPrefix(key, full) {
+		if strings.HasPrefix(key, full) && (accept == nil || accept(key)) {
 			matches = append(matches, key)
 		}
 	}

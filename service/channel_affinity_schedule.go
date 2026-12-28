@@ -96,7 +96,7 @@ func sameAffinityTarget(c *gin.Context, previous cachex.VersionedID, channelID i
 // connection. The attempt records its actual group even for auto-group callers.
 func RecordLockedChannelAffinity(c *gin.Context, channelID int, logicalID int64) {
 	bound, observed := common.GetContextKeyType[cachex.VersionedID](c, ginKeyChannelAffinityBinding)
-	if !observed || (bound.ID != 0 && bound.ID != channelID) || (bound.GroupID != 0 && bound.GroupID != logicalID) {
+	if !observed || (bound.ID != 0 && bound.ID != channelID) || (bound.GroupID != 0 && logicalID != 0 && bound.GroupID != logicalID) {
 		return
 	}
 	recordChannelAffinity(c, channelID, logicalID)

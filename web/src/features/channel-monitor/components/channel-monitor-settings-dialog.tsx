@@ -31,6 +31,7 @@ import {
   sideDrawerHeaderClassName,
 } from '@/components/drawer-layout'
 import { JsonEditor } from '@/components/json-editor'
+import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -73,13 +74,11 @@ import {
   ADMIN_PERMISSION_RESOURCES,
   hasPermission,
 } from '@/lib/admin-permissions'
+import { handleServerError } from '@/lib/handle-server-error'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { updateChannelMonitorSettings } from '../api'
-import {
-  handleChannelMonitorMutationError,
-  shouldReloadChannelMonitorSettings,
-} from '../lib/error'
+import { shouldReloadChannelMonitorSettings } from '../lib/error'
 import {
   CHANNEL_MONITOR_SMART_SCHEDULE_EXECUTIONS_QUERY_KEY,
   CHANNEL_MONITOR_TASK_HISTORY_QUERY_KEY,
@@ -785,6 +784,13 @@ function ChannelMonitorSettingsForm(props: ChannelMonitorSettingsFormProps) {
     ADMIN_PERMISSION_ACTIONS.SENSITIVE_WRITE
   )
   const queryClient = useQueryClient()
+  // React Hook Form keeps the opening defaults when the overview refreshes.
+  const [draftRevision] = useState(
+    props.settings.smart_schedule_control_revision
+  )
+  const staleDraft =
+    props.mode === 'schedule' &&
+    draftRevision !== props.settings.smart_schedule_control_revision
   const form = useForm<ChannelMonitorSettingsFormValues>({
     resolver: zodResolver(
       createChannelMonitorSettingsSchema()
@@ -916,7 +922,7 @@ function ChannelMonitorSettingsForm(props: ChannelMonitorSettingsFormProps) {
   const mutation = useMutation({
     mutationFn: updateChannelMonitorSettings,
     onError: (error) => {
-      handleChannelMonitorMutationError(error)
+      handleServerError(error, '渠道监控设置保存失败')
       if (!shouldReloadChannelMonitorSettings(error)) return
       queryClient.invalidateQueries({ queryKey: ['channel-monitor'] })
       queryClient.invalidateQueries({
@@ -960,11 +966,12 @@ function ChannelMonitorSettingsForm(props: ChannelMonitorSettingsFormProps) {
     },
   })
   const handleSubmit = form.handleSubmit((values) => {
+    if (staleDraft || mutation.isPending) return
     mutation.mutate(
       createChannelMonitorSettingsUpdatePayload(
         props.mode,
         values,
-        props.settings.smart_schedule_control_revision
+        draftRevision
       )
     )
   })
@@ -1013,6 +1020,13 @@ function ChannelMonitorSettingsForm(props: ChannelMonitorSettingsFormProps) {
           </Form>
 
           <SheetFooter className={sideDrawerFooterClassName()}>
+            {staleDraft && (
+              <Alert variant='destructive'>
+                <AlertDescription>
+                  调度设置已变更，请关闭后重新编辑
+                </AlertDescription>
+              </Alert>
+            )}
             <SheetClose
               render={
                 <Button variant='outline' disabled={mutation.isPending} />
@@ -1023,7 +1037,7 @@ function ChannelMonitorSettingsForm(props: ChannelMonitorSettingsFormProps) {
             <Button
               form='channel-monitor-smart-schedule-settings-form'
               type='submit'
-              disabled={mutation.isPending}
+              disabled={mutation.isPending || staleDraft}
             >
               {mutation.isPending && <Spinner data-icon='inline-start' />}
               保存

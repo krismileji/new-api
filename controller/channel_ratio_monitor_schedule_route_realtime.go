@@ -113,8 +113,13 @@ func channelSmartScheduleRealtimeRouteMetricViews(
 		traffic := channelSmartScheduleRecentTrafficByRoute(windowRoutes, service.ChannelMonitorRedisRouteHealthWindowBatch{
 			Windows: map[service.ChannelMonitorRedisRouteHealthRouteKey]service.ChannelMonitorRedisRouteHealthWindow{key: window},
 		}, generatedAt)
-		events := channelSmartScheduleRedisWindowEvents(window, key.ChannelID, key.ModelName, starts[key], 0, 0, 0)
+		eventsByModel := make(map[string][]model.ChannelMonitorEvent)
 		for _, route := range windowRoutes {
+			events, exists := eventsByModel[route.Model]
+			if !exists {
+				events = channelSmartScheduleRedisWindowEvents(window, key.ChannelID, route.Model, starts[key], 0, 0, 0)
+				eventsByModel[route.Model] = events
+			}
 			policy := policyByGroup[route.Group]
 			routeKey := channelSmartScheduleRouteKey{channelId: route.ChannelId, group: route.Group, model: route.Model}
 			view := channelSmartScheduleRealtimeRouteMetricViewFromEvents(route, policy, performanceStart, generatedAt,

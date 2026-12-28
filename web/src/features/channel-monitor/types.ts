@@ -1102,6 +1102,7 @@ export type ChannelMonitorSmartScheduleSharedSamples = {
 export type ChannelMonitorSmartScheduleRoute = {
   fixed_order?: {
     rank: number
+    rank_channel_id?: number
     eligible: boolean
     active: boolean
     next: boolean

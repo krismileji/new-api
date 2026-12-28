@@ -131,17 +131,11 @@ func resolveChannelSmartScheduleAffinity(
 	}
 	trafficPolicy := currentChannelSmartScheduleTrafficPolicy()
 	boundGroup := options.AffinityLogicalChannelID
-	if !IsLogicalChannelGroupingEnabled() {
-		boundGroup = 0
-		options.AffinityLogicalChannelID = 0
-	}
+	groupingEnabled := IsLogicalChannelGroupingEnabled()
 	if len(modelNames) > 1 && trafficPolicy.strictFixedModel(group, modelName) {
 		modelNames = modelNames[:1]
 	}
 	if trafficPolicy == nil || !trafficPolicy.managesAnyPool(group, modelNames) {
-		if boundGroup > 0 {
-			return nil, ChannelSmartScheduleAffinityTemporarilyUnavailable, ErrLogicalChannelSelectionNoAvailableMembers
-		}
 		if slices.Contains(options.ExcludedChannelIds, preferredID) {
 			return nil, ChannelSmartScheduleAffinityTemporarilyUnavailable, ErrLogicalChannelSelectionNoAvailableMembers
 		}
@@ -150,6 +144,11 @@ func resolveChannelSmartScheduleAffinity(
 			return nil, ChannelSmartScheduleAffinityTemporarilyUnavailable, ErrLogicalChannelSelectionNoAvailableMembers
 		}
 		channel, err := CacheGetChannel(preferredID)
+		// A pool leaving smart scheduling may still serve the last physical
+		// member, but must not follow it into a different logical group.
+		if boundGroup > 0 && !channelBelongsToAffinityGroup(channel, boundGroup) {
+			return nil, ChannelSmartScheduleAffinityTemporarilyUnavailable, ErrLogicalChannelSelectionNoAvailableMembers
+		}
 		if err != nil || channel == nil || channel.Status != common.ChannelStatusEnabled ||
 			!IsChannelEnabledForGroupModel(group, modelName, preferredID) {
 			return nil, ChannelSmartScheduleAffinityInvalid, ErrLogicalChannelSelectionNoAvailableMembers
@@ -176,13 +175,13 @@ func resolveChannelSmartScheduleAffinity(
 		if channelSmartScheduleRouteCache == nil {
 			return nil, ChannelSmartScheduleAffinityTemporarilyUnavailable, ErrChannelSmartScheduleRouteSnapshotUnavailable
 		}
-		if selectMember && boundGroup == 0 && IsLogicalChannelGroupingEnabled() {
+		if selectMember && boundGroup == 0 && groupingEnabled {
 			if logicalChannelRuntimeCache == nil && channelSmartScheduleRouteNeedsRuntime(group, modelNames) {
 				return nil, ChannelSmartScheduleAffinityTemporarilyUnavailable, ErrLogicalChannelRuntimeUnavailable
 			}
 			identity, _ = identityFromRuntimeSnapshot(logicalChannelRuntimeCache, preferredID)
 		}
-	} else if selectMember && boundGroup == 0 && IsLogicalChannelGroupingEnabled() {
+	} else if selectMember && boundGroup == 0 && groupingEnabled {
 		var err error
 		identity, err = ResolveChannelLogicalIdentity(preferredID)
 		if err != nil {
@@ -214,6 +213,16 @@ func resolveChannelSmartScheduleAffinity(
 		known = known || pool.known
 		if len(pool.routes) == 0 {
 			continue
+		}
+		// A disabled group no longer provides a shared candidate. Keep
+		// every normal route filter and only allow its original member.
+		if boundGroup > 0 && (!managed || !groupingEnabled ||
+			(pool.runtime != nil && pool.runtime.Groups[boundGroup].Status == ChannelLogicalGroupStatusDisabled)) {
+			if !channelBelongsToAffinityGroup(pool.channels[preferredID], boundGroup) {
+				return nil, ChannelSmartScheduleAffinityTemporarilyUnavailable, ErrLogicalChannelSelectionNoAvailableMembers
+			}
+			boundGroup = 0
+			options.AffinityLogicalChannelID = 0
 		}
 		manual := trafficPolicy.fixedOrder(channelSmartScheduleRoutePool{group, poolModel}) != nil
 		if !selectMember {
@@ -255,6 +264,10 @@ func resolveChannelSmartScheduleAffinity(
 		return nil, ChannelSmartScheduleAffinityTemporarilyUnavailable, ErrLogicalChannelSelectionNoAvailableMembers
 	}
 	return nil, ChannelSmartScheduleAffinityInvalid, ErrLogicalChannelSelectionNoAvailableMembers
+}
+
+func channelBelongsToAffinityGroup(channel *Channel, logicalID int64) bool {
+	return channel != nil && channel.LogicalChannelID != nil && *channel.LogicalChannelID == logicalID
 }
 
 func channelSmartScheduleAffinityRoutePaused(

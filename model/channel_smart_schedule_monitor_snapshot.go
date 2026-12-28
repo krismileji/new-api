@@ -62,7 +62,7 @@ func applyChannelLogicalScheduleObservations(
 		if view.LogicalChannelId <= 0 {
 			continue
 		}
-		key := channelLogicalSmartScheduleRouteKey{view.LogicalChannelId, view.LogicalRevision, route.Group, channelSmartScheduleModelName(route.Model)}
+		key := channelLogicalSmartScheduleRouteKey{view.LogicalChannelId, view.LogicalRevision, route.Group, route.Model}
 		route.SharedSamples.ObservationSince = boundaries[key]
 	}
 }

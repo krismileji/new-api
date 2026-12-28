@@ -1378,7 +1378,7 @@ export function ChannelMonitorSmartScheduleBoard(
           target={fixedOrderTarget}
           groupPolicies={props.groupPolicies}
           controlRevision={props.controlRevision}
-          routes={routes}
+          routes={props.result?.routes ?? EMPTY_ROUTES}
           onClose={() => setFixedOrderTarget(null)}
           onSinglePrimary={openSinglePrimary}
           onActionComplete={props.onActionComplete}

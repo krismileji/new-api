@@ -15,11 +15,12 @@ type ChannelSmartScheduleFixedOrder struct {
 }
 
 type ChannelSmartScheduleFixedOrderStatus struct {
-	Rank     int    `json:"rank"`
-	Active   bool   `json:"active"`
-	Next     bool   `json:"next"`
-	Eligible bool   `json:"eligible"`
-	Reason   string `json:"reason"`
+	Rank          int    `json:"rank"`
+	RankChannelID int    `json:"rank_channel_id,omitempty"`
+	Active        bool   `json:"active"`
+	Next          bool   `json:"next"`
+	Eligible      bool   `json:"eligible"`
+	Reason        string `json:"reason"`
 }
 
 func ResolveChannelSmartScheduleFixedOrder(defaultOrder *ChannelSmartScheduleFixedOrder, overrides map[string]ChannelSmartScheduleFixedOrder, modelName string) *ChannelSmartScheduleFixedOrder {
@@ -61,7 +62,7 @@ func (order *ChannelSmartScheduleFixedOrder) rank(channelID int, runtime *Logica
 	if runtime != nil && IsLogicalChannelGroupingEnabled() {
 		identity := runtime.Channels[channelID]
 		group := runtime.Groups[identity.LogicalChannelID]
-		if identity.Revision > 0 && group.Status == ChannelLogicalGroupStatusEnabled && len(group.Members) > 1 {
+		if identity.Revision > 0 && group.Status == ChannelLogicalGroupStatusEnabled {
 			members = group.Members
 		}
 	}
@@ -324,22 +325,24 @@ func applyChannelSmartScheduleFixedOrder(
 				continue
 			}
 			status.Rank, status.Reason = 0, "名单外备用"
-			if best == outside {
-				p, w := channelSmartScheduleCachedRouteRouting(route, true)
-				weight = w
-				if p == fallbackPriority {
-					priority = highest
-					status.Active, status.Reason = w > 0 || fallbackWeight == 0, "自动兜底"
-					if probes > 0 {
-						// Preserve the automatic layer's relative weights, including
-						// all-zero uniform selection, while reserving 1% for trials.
-						share := 1 / float64(fallbackCount)
-						if fallbackWeight > 0 {
-							share = float64(w) / fallbackWeight
-						}
-						weight = uint(share*float64(99000*probes) + 0.5)
+			// Keep the automatic weight for affinity even when a listed
+			// channel serves new requests. Only an all-zero top layer is uniform.
+			p, w := channelSmartScheduleCachedRouteRouting(route, true)
+			weight = w
+			if best == outside && p == fallbackPriority {
+				priority = highest
+				status.Active, status.Reason = w > 0 || fallbackWeight == 0, "自动兜底"
+				if status.Active && probes > 0 {
+					// Preserve relative weights while reserving 1% for trials.
+					share := 1 / float64(fallbackCount)
+					if fallbackWeight > 0 {
+						share = float64(w) / fallbackWeight
 					}
+					weight = max(1, uint(share*float64(99000*probes)+0.5))
 				}
+			}
+			if w == 0 && !status.Active {
+				status.Eligible, status.Reason = false, "名单外渠道权重为 0"
 			}
 		case route.stabilityState == ChannelSmartScheduleStabilityProbing:
 			// Recovery is the only normal business traffic allowed to share
@@ -373,8 +376,18 @@ func (route *channelSmartScheduleCachedRoute) setFixedOrderStatus(statuses map[i
 	if statuses == nil {
 		return
 	}
-	statuses[route.channelId] = status
+	if len(route.logicalMembers) == 0 {
+		statuses[route.channelId] = status
+		return
+	}
+	hasPositiveWeight := slices.ContainsFunc(route.logicalMembers, func(member channelSmartScheduleLogicalMember) bool {
+		return member.weight > 0
+	})
 	for _, member := range route.logicalMembers {
+		if hasPositiveWeight && member.weight == 0 {
+			statuses[member.channelID] = ChannelSmartScheduleFixedOrderStatus{Rank: status.Rank, Reason: "组内权重为 0"}
+			continue
+		}
 		statuses[member.channelID] = status
 	}
 }

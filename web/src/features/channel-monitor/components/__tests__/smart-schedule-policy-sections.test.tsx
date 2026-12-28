@@ -199,6 +199,53 @@ describe('smart schedule policy sections', () => {
     ])
   })
 
+  test('分组首选仅支持其他模型时，模型覆盖识别同组成员并保留原渠道编号', async () => {
+    const user = userEvent.setup()
+    const onSubmit = vi.fn()
+    render(
+      <PolicySectionsForm
+        values={{
+          models: ['model-a'],
+          fixedOrders: [
+            { model: '', order: { mode: 'manual', channel_ids: [12] } },
+          ],
+        }}
+        routes={[
+          createSmartScheduleCellRoute({
+            model: 'model-b',
+            channel_id: 12,
+            logical_channel_id: 6,
+          }),
+          createSmartScheduleCellRoute({
+            channel_id: 14,
+            channel_name: '同组渠道',
+            logical_channel_id: 6,
+          }),
+          createSmartScheduleCellRoute({
+            channel_id: 6,
+            channel_name: '独立备用',
+          }),
+        ]}
+        onSubmit={onSubmit}
+      />
+    )
+    const scope = within(screen.getByRole('group', { name: '渠道顺序' }))
+    await user.click(scope.getByRole('combobox', { name: '渠道顺序适用范围' }))
+    await user.click(await screen.findByRole('option', { name: 'model-a' }))
+    expect(scope.getByText(/继承分组顺序/)).toHaveTextContent('逻辑组 #6')
+    await user.click(scope.getByRole('button', { name: '手动固定' }))
+    await user.click(scope.getByRole('combobox', { name: '添加固定渠道' }))
+    const backup = await screen.findByRole('option', { name: /独立备用/ })
+    expect(screen.queryByRole('option', { name: /同组渠道/ })).toBeNull()
+    await user.click(backup)
+    await user.click(screen.getByRole('button', { name: '保存策略' }))
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledOnce())
+    expect(onSubmit.mock.calls[0][0].fixedOrders).toEqual([
+      { model: '', order: { mode: 'manual', channel_ids: [12] } },
+      { model: 'model-a', order: { mode: 'manual', channel_ids: [12, 6] } },
+    ])
+  })
+
   test('empty manual order blocks saving until a channel is selected or automatic mode is restored', async () => {
     const user = userEvent.setup()
     const onSubmit = vi.fn()

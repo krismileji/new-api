@@ -75,7 +75,6 @@ func coalesceChannelSmartScheduleLogicalRoutesWithRouting(
 	groupIndex := make(map[int64]int)
 	now := common.GetTimestamp()
 	fixedOrder := ChannelSmartScheduleFixedOrderForPool(groupName, modelName)
-	sampleModel := channelSmartScheduleModelName(modelName)
 	for _, route := range routes[firstGrouped:] {
 		if fixedOrder != nil {
 			// A historical single pin must not narrow an ordered logical group
@@ -88,13 +87,14 @@ func coalesceChannelSmartScheduleLogicalRoutesWithRouting(
 			continue
 		}
 		group, ok := runtime.Groups[identity.LogicalChannelID]
-		if !ok || group.Status != ChannelLogicalGroupStatusEnabled || len(group.Members) < 2 {
+		// A group that shrank to one member still owns its sessions and health.
+		if !ok || group.Status != ChannelLogicalGroupStatusEnabled || len(group.Members) == 0 {
 			result = append(result, route)
 			continue
 		}
 		_, sharedState := routingByLogicalKey[channelLogicalSmartScheduleRouteKey{
 			logicalID: identity.LogicalChannelID, revision: identity.Revision,
-			group: groupName, model: sampleModel,
+			group: groupName, model: modelName,
 		}]
 		if !sharedState && route.stabilityState == ChannelSmartScheduleStabilityDegraded &&
 			(len(allowDegradedFallback) == 0 || !allowDegradedFallback[0]) {
@@ -167,7 +167,7 @@ func coalesceChannelSmartScheduleLogicalRoutesWithRouting(
 		})
 		if overlay, exists := routingByLogicalKey[channelLogicalSmartScheduleRouteKey{
 			logicalID: result[index].logicalChannelID, revision: result[index].logicalRevision,
-			group: groupName, model: sampleModel,
+			group: groupName, model: modelName,
 		}]; exists {
 			if result[index].manualPrimaryUntil <= now {
 				result[index].logicalPriority = overlay.routing.priority

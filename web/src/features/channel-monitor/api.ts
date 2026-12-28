@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { api, type ApiRequestConfig } from '@/lib/api'
+import { createServerError } from '@/lib/server-error-message'
 
 import type {
   ChannelProbePolicy,
@@ -785,7 +786,10 @@ export async function updateChannelMonitorSettings(
   const response = await api.put<
     ChannelMonitorApiResponse<ChannelMonitorSettings>
   >('/api/channel_monitor/settings', settings, channelMonitorRequestConfig())
-  return ensureChannelMonitorSuccess(response.data)
+  if (!response.data.success) {
+    throw createServerError(response.data, '渠道监控设置保存失败')
+  }
+  return response.data
 }
 
 export async function previewChannelMonitorNotificationEmail(request: {

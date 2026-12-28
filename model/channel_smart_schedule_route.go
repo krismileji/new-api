@@ -2080,7 +2080,7 @@ func ApplyChannelSmartScheduleRouteResults(results []ChannelSmartScheduleRouteRe
 			}
 			key := channelLogicalSmartScheduleRouteKey{
 				logicalID: result.LogicalChannelId, revision: result.LogicalRevision,
-				group: result.Group, model: channelSmartScheduleModelName(result.Model),
+				group: result.Group, model: result.Model,
 			}
 			if _, exists := logicalRoutes[key]; exists {
 				return errors.New("逻辑智能调度整池结果包含重复路由")
@@ -2217,7 +2217,7 @@ func ApplyChannelSmartScheduleRouteResults(results []ChannelSmartScheduleRouteRe
 			if result.LogicalChannelId > 0 {
 				logicalKey = channelLogicalSmartScheduleRouteKey{
 					logicalID: result.LogicalChannelId, revision: result.LogicalRevision,
-					group: result.Group, model: channelSmartScheduleModelName(result.Model),
+					group: result.Group, model: result.Model,
 				}
 				logicalRoute = logicalRoutes[logicalKey]
 				if logicalRoute == nil {

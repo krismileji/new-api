@@ -729,7 +729,7 @@ export function placeChannelMonitorSmartScheduleRoutes(
       const candidateChannelId =
         channelMonitorSmartScheduleRouteCandidateChannelId(route)
       const routeShare = shares.get(channelMonitorSmartScheduleRouteKey(route))
-      const isActualTopLayer = routeShare != null
+      const isActualTopLayer = routeShare != null && routeShare > 0
       if (!channelMonitorSmartScheduleRouteRuntimeParticipates(route)) {
         role = 'excluded'
         estimatedShare = 0
@@ -746,6 +746,8 @@ export function placeChannelMonitorSmartScheduleRoutes(
         !channelMonitorSmartScheduleRouteIsActive(route)
       ) {
         role = 'unavailable'
+        estimatedShare = 0
+      } else if (routeShare === 0) {
         estimatedShare = 0
       } else if (isActualTopLayer) {
         estimatedShare = routeShare ?? 0

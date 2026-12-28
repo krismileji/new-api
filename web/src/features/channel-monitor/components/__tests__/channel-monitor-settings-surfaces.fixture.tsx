@@ -63,7 +63,7 @@ for (const key of domGlobals) {
 }
 
 const { act } = await import('react')
-const { fireEvent } = await import('@testing-library/react')
+const { fireEvent, within } = await import('@testing-library/react')
 const { createRoot } = await import('react-dom/client')
 const { QueryClient, QueryClientProvider } =
   await import('@tanstack/react-query')
@@ -621,6 +621,33 @@ const policyRows = [
 const newPolicyVisible =
   policyRows.length === 2 &&
   policyRows.some((row) => row.textContent?.includes('default'))
+// The board's successful save can finish refreshing after this sheet opens.
+await act(async () => {
+  scheduleSurface.root.render(
+    <QueryClientProvider client={scheduleSurface.queryClient}>
+      <ChannelMonitorSmartScheduleSettingsSheet
+        settings={{
+          ...settings,
+          smart_schedule_control_revision: 'revision-b',
+          smart_schedule_group_policies: [
+            {
+              ...settings.smart_schedule_group_policies[0],
+              fixed_order: { mode: 'manual', channel_ids: [2, 1] },
+            },
+          ],
+        }}
+        modelOptionsByGroup={new Map([['default', ['model-a']]])}
+        groupOptions={['default', 'vip']}
+        open
+        onOpenChange={() => {}}
+      />
+    </QueryClientProvider>
+  )
+})
+const staleSheet = within(document.body)
+const staleDraftBlocked =
+  staleSheet.getByRole('button', { name: '保存' }).hasAttribute('disabled') &&
+  staleSheet.queryByText(/调度设置已变更/) !== null
 await unmountSettingsSurface(scheduleSurface)
 
 let conflictFormClosed = false
@@ -731,6 +758,7 @@ process.stdout.write(
     scheduleTitle,
     scheduleUsesChannelDrawerLayout,
     scheduleUsesUnifiedTransition,
+    staleDraftBlocked,
   })}\n`
 )
 

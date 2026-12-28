@@ -22,6 +22,7 @@ import { describe, expect, test } from 'vitest'
 
 import {
   createChannelMonitorSmartSchedulePolicySchema,
+  createFixedOrderEditSchema,
   type ChannelMonitorSmartSchedulePolicyFormValues,
 } from '../schema'
 import {
@@ -114,6 +115,43 @@ const defaultPolicy: ChannelMonitorSmartSchedulePolicyFormValues = {
 }
 
 describe('smart schedule group policy', () => {
+  test('达到模型独立配置上限时仅阻止新增，仍能编辑和恢复继承', () => {
+    const [policy] = channelMonitorSmartScheduleGroupPoliciesToApi([
+      createChannelMonitorSmartScheduleGroupPolicy('vip', {
+        ...defaultPolicy,
+        models: [],
+      }),
+    ])
+    policy.model_fixed_orders = Object.fromEntries(
+      Array.from({ length: 100 }, (_, i) => [`model-${i}`, { mode: 'auto' }])
+    )
+    const schema = createFixedOrderEditSchema(policy)
+    const draft = {
+      modelOrder: { mode: 'manual', channel_ids: [5] },
+      confirmed: false,
+      scope: 'model-100',
+    }
+    expect(schema.safeParse(draft).success).toBe(false)
+    expect(schema.safeParse({ ...draft, scope: 'model-0' }).success).toBe(true)
+    expect(
+      schema.safeParse({ scope: 'model-0', confirmed: false }).success
+    ).toBe(true)
+  })
+
+  test('分组默认草稿未完成时可单独保存有效模型，切到分组后仍须补全名单', () => {
+    const [policy] = channelMonitorSmartScheduleGroupPoliciesToApi([
+      createChannelMonitorSmartScheduleGroupPolicy('vip', defaultPolicy),
+    ])
+    const schema = createFixedOrderEditSchema(policy)
+    const draft = {
+      modelOrder: { mode: 'manual', channel_ids: [5] },
+      groupOrder: { mode: 'manual', channel_ids: [] },
+      confirmed: false,
+    }
+    expect(schema.safeParse({ ...draft, scope: 'model-a' }).success).toBe(true)
+    expect(schema.safeParse({ ...draft, scope: '' }).success).toBe(false)
+  })
+
   test('validates failover settings without weakening either protection switch', () => {
     const schema = createChannelMonitorSmartSchedulePolicySchema()
     const order = { mode: 'manual', channel_ids: [7, 11] }

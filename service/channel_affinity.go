@@ -1,6 +1,7 @@
 package service
 
 import (
+	"encoding/base64"
 	"hash/fnv"
 	"maps"
 	"strconv"
@@ -31,6 +32,7 @@ const (
 
 	channelAffinityCacheNamespace           = "new-api:channel_affinity:v1"
 	channelAffinityUsageCacheStatsNamespace = "new-api:channel_affinity_usage_cache_stats:v1"
+	channelAffinityEncodedPrefix            = "~ca1~"
 )
 
 var (
@@ -127,19 +129,13 @@ func GetChannelAffinityCacheStats() ChannelAffinityCacheStats {
 
 	rules := setting.Rules
 	ruleByName := make(map[string]operation_setting.ChannelAffinityRule, len(rules))
+	byRuleName := make(map[string]int, len(rules))
 	for _, r := range rules {
 		name := strings.TrimSpace(r.Name)
-		if name == "" {
+		if name == "" || !r.IncludeRuleName {
 			continue
 		}
-		if !r.IncludeRuleName {
-			continue
-		}
-		ruleByName[name] = r
-	}
-
-	byRuleName := make(map[string]int, len(ruleByName))
-	for name := range ruleByName {
+		ruleByName[channelAffinityRuleSegment(name)] = r
 		byRuleName[name] = 0
 	}
 
@@ -151,40 +147,27 @@ func GetChannelAffinityCacheStats() ChannelAffinityCacheStats {
 	total := len(keys)
 	unknown := 0
 	for _, k := range keys {
-		prefix := channelAffinityCacheNamespace + ":"
-		if !strings.HasPrefix(k, prefix) {
+		rest, ok := strings.CutPrefix(k, channelAffinityCacheNamespace+":")
+		if !ok || legacyAffinityRuleKey(rest, rules) {
 			unknown++
 			continue
 		}
-		rest := strings.TrimPrefix(k, prefix)
-		parts := strings.Split(rest, ":")
-		if len(parts) < 2 {
+		segment, payload, ok := strings.Cut(rest, ":")
+		rule, known := ruleByName[segment]
+		if !ok || !known {
 			unknown++
 			continue
 		}
-		ruleName := parts[0]
-		rule, ok := ruleByName[ruleName]
-		if !ok {
-			unknown++
-			continue
-		}
-		if rule.IncludeModelName {
-			if len(parts) < 3 {
-				unknown++
-				continue
-			}
-		}
-		if rule.IncludeUsingGroup {
-			minParts := 3
+		if !strings.HasPrefix(payload, channelAffinityEncodedPrefix) {
 			if rule.IncludeModelName {
-				minParts = 4
+				_, payload, ok = strings.Cut(payload, ":")
 			}
-			if len(parts) < minParts {
+			if !ok || rule.IncludeUsingGroup && !strings.Contains(payload, ":") {
 				unknown++
 				continue
 			}
 		}
-		byRuleName[ruleName]++
+		byRuleName[strings.TrimSpace(rule.Name)]++
 	}
 
 	return ChannelAffinityCacheStats{
@@ -245,7 +228,9 @@ func ClearChannelAffinityCacheByRuleName(ruleName string) (int, error) {
 	}
 
 	cache := getChannelAffinityCache()
-	deleted, err := cache.DeleteByPrefix(ruleName)
+	deleted, err := cache.DeleteMatchingPrefix(channelAffinityRuleSegment(ruleName), func(key string) bool {
+		return !legacyAffinityRuleKey(strings.TrimPrefix(key, channelAffinityCacheNamespace+":"), setting.Rules)
+	})
 	if err != nil {
 		common.SysError(common.LogText("channel affinity cache delete many failed: err=%v", err))
 		return 0, common.NewMessage("Network connection failed or server not responding")
@@ -342,10 +327,36 @@ func extractChannelAffinityValue(c *gin.Context, src operation_setting.ChannelAf
 	}
 }
 
+// Ordinary names keep their existing keys, including on mixed-version nodes.
+// Encode the reserved prefix too, so a literal name cannot alias an encoded one.
+func channelAffinityRuleSegment(name string) string {
+	if strings.Contains(name, ":") || strings.HasPrefix(name, channelAffinityEncodedPrefix) {
+		return channelAffinityEncodedPrefix + base64.RawURLEncoding.EncodeToString([]byte(name))
+	}
+	return name
+}
+
+// A legacy "trace:backup:id" could belong to "trace:backup" or to "trace"
+// with value "backup:id". Leave it unclaimed until expiry or a full clear.
+func legacyAffinityRuleKey(key string, rules operation_setting.ChannelAffinityRules) bool {
+	for i := range rules {
+		rule := &rules[i]
+		name := strings.TrimSpace(rule.Name)
+		if !rule.IncludeRuleName || !strings.Contains(name, ":") {
+			continue
+		}
+		if tail, ok := strings.CutPrefix(key, name); ok && strings.HasPrefix(tail, ":") {
+			return true
+		}
+	}
+	return false
+}
+
 func buildChannelAffinityCacheKeySuffix(rule operation_setting.ChannelAffinityRule, modelName string, usingGroup string, affinityValue string) string {
 	parts := make([]string, 0, 4)
-	if rule.IncludeRuleName && rule.Name != "" {
-		parts = append(parts, rule.Name)
+	name := strings.TrimSpace(rule.Name)
+	if rule.IncludeRuleName && name != "" {
+		parts = append(parts, channelAffinityRuleSegment(name))
 	}
 	if rule.IncludeModelName && modelName != "" {
 		parts = append(parts, modelName)
@@ -354,7 +365,14 @@ func buildChannelAffinityCacheKeySuffix(rule operation_setting.ChannelAffinityRu
 		parts = append(parts, usingGroup)
 	}
 	parts = append(parts, affinityValue)
-	return strings.Join(parts, ":")
+	key := strings.Join(parts, ":")
+	if rule.IncludeRuleName && name != "" {
+		segment, payload, _ := strings.Cut(key, ":")
+		if strings.HasPrefix(payload, channelAffinityEncodedPrefix) || legacyAffinityRuleKey(key, operation_setting.GetChannelAffinitySetting().Rules) {
+			return segment + ":" + channelAffinityEncodedPrefix + base64.RawURLEncoding.EncodeToString([]byte(payload))
+		}
+	}
+	return key
 }
 
 func setChannelAffinityContext(c *gin.Context, meta channelAffinityMeta) {
@@ -763,7 +781,9 @@ func recordChannelAffinity(c *gin.Context, channelID int, lockedLogicalID int64)
 		return
 	}
 	if successChannelID := c.GetInt("channel_id"); successChannelID > 0 {
-		if !setting.SwitchOnSuccess && successChannelID != channelID {
+		// With no binding, a retry on a different channel must not create
+		// one when handoff is off. Existing bindings are checked by group.
+		if !setting.SwitchOnSuccess && previous.ID == 0 && successChannelID != channelID {
 			return
 		}
 		channelID = successChannelID
@@ -771,6 +791,11 @@ func recordChannelAffinity(c *gin.Context, channelID int, lockedLogicalID int64)
 	logicalID := lockedLogicalID
 	if logicalID == 0 {
 		logicalID = ChannelRoutingLogicalID(c, channelID)
+	}
+	if logicalID == 0 && previous.ID == channelID {
+		// Preserve the original group across physical-only routing. The
+		// completion check below verifies the member still belongs to it.
+		logicalID = previous.GroupID
 	}
 	if !setting.SwitchOnSuccess && previous.ID != 0 && !sameAffinityTarget(c, previous, channelID, logicalID) {
 		return

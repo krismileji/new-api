@@ -228,7 +228,6 @@ func TestLogicalAffinityFollowsOriginalGroupAfterMemberMove(t *testing.T) {
 				Id: destination, Name: "destination", Status: model.ChannelLogicalGroupStatusEnabled, Revision: 1,
 			}).Error)
 			for _, member := range []model.ChannelLogicalGroupMember{
-				{LogicalGroupID: original, ChannelID: 9803},
 				{LogicalGroupID: destination, ChannelID: 9901, Weight: 100},
 				{LogicalGroupID: destination, ChannelID: 9902},
 			} {
@@ -296,6 +295,8 @@ func TestLogicalAffinityFollowsOriginalGroupAfterMemberMove(t *testing.T) {
 			require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", 9801).Update("logical_channel_id", destination).Error)
 			require.NoError(t, db.Model(&model.ChannelLogicalGroupMember{}).Where("channel_id = ?", 9801).
 				Update("logical_group_id", destination).Error)
+			// The original group remains valid with just one member.
+			require.NoError(t, db.Model(&model.ChannelLogicalGroupMember{}).Where("channel_id = ?", 9802).Update("weight", 100).Error)
 			require.NoError(t, db.Model(&model.ChannelLogicalGroup{}).Where("id IN ?", []int64{original, destination}).Update("revision", 2).Error)
 			if cached {
 				model.InitChannelCache()
@@ -306,7 +307,7 @@ func TestLogicalAffinityFollowsOriginalGroupAfterMemberMove(t *testing.T) {
 			_, found, cacheErr = cache.Get(inFlightKey)
 			require.NoError(t, cacheErr)
 			assert.False(t, found)
-			sameGroup, sibling, err := selectMember(t.Name(), 9803)
+			sameGroup, sibling, err := selectMember(t.Name())
 			require.Nil(t, err)
 			require.NotNil(t, sibling)
 			require.Equal(t, 9802, sibling.Id)
@@ -316,12 +317,12 @@ func TestLogicalAffinityFollowsOriginalGroupAfterMemberMove(t *testing.T) {
 			require.True(t, found)
 			assert.Equal(t, original, updated.GroupID)
 			assert.Equal(t, sibling.Id, updated.ID)
-			_, blocked, err := selectMember(t.Name(), 9802, 9803)
+			_, blocked, err := selectMember(t.Name(), 9802)
 			require.Nil(t, blocked)
 			require.NotNil(t, err)
 			assert.Equal(t, http.StatusServiceUnavailable, err.StatusCode)
 			setting.Rules[0].SessionMode = "prefer"
-			next, fallback, err := selectMember(t.Name(), 9801, 9802, 9803)
+			next, fallback, err := selectMember(t.Name(), 9801, 9802)
 			require.Nil(t, err)
 			require.NotNil(t, fallback)
 			assert.Equal(t, 9901, fallback.Id)
@@ -330,6 +331,124 @@ func TestLogicalAffinityFollowsOriginalGroupAfterMemberMove(t *testing.T) {
 			require.NoError(t, cacheErr)
 			require.True(t, found)
 			assert.Equal(t, updated, kept, "switch disabled must preserve the logical group")
+		})
+	}
+}
+
+func TestLogicalAffinityPhysicalFallback(t *testing.T) {
+	for _, mode := range []string{"schedule disabled", "group disabled", "grouping disabled"} {
+		t.Run(mode, func(t *testing.T) {
+			db := setupLogicalAffinityDatabase(t)
+			switch mode {
+			case "schedule disabled":
+				common.OptionMapRWMutex.Lock()
+				common.OptionMap["ChannelMonitorSmartScheduleEnabled"] = "false"
+				common.OptionMapRWMutex.Unlock()
+			case "group disabled":
+				require.NoError(t, db.Model(&model.ChannelLogicalGroup{}).Where("id = ?", 9800).
+					Updates(map[string]any{"status": model.ChannelLogicalGroupStatusDisabled, "revision": 2}).Error)
+			case "grouping disabled":
+				t.Setenv(model.ChannelLogicalGroupGlobalEnableEnv, "false")
+			}
+			for _, cached := range []bool{false, true} {
+				common.MemoryCacheEnabled = cached
+				if cached {
+					model.InitChannelCache()
+				}
+				for _, tc := range []struct {
+					name    string
+					groupID int64
+					exclude bool
+				}{
+					{"reuse original member", 9800, false},
+					{"no sibling if original unavailable", 9800, true},
+					{"do not follow member to another group", 9900, false},
+				} {
+					t.Run(fmt.Sprintf("cache=%t/%s", cached, tc.name), func(t *testing.T) {
+						c, param, key := logicalAffinityRequest(t, "strict", cachex.VersionedID{ID: 9801, GroupID: tc.groupID, Version: "previous"})
+						if tc.exclude {
+							param.SelectionOptions.ExcludedChannelIds = []int{9801}
+						}
+						channel, _, err := SelectChannelForRequest(c, "model-a", param)
+						if tc.exclude || tc.groupID != 9800 {
+							require.NotNil(t, err)
+							assert.Equal(t, http.StatusServiceUnavailable, err.StatusCode)
+							assert.Nil(t, channel)
+							return
+						}
+						require.Nil(t, err)
+						require.NotNil(t, channel)
+						require.Equal(t, 9801, channel.Id)
+						RecordChannelAffinity(c, channel.Id)
+						bound, found, cacheErr := getChannelAffinityCache().Get(key)
+						require.NoError(t, cacheErr)
+						require.True(t, found)
+						assert.Equal(t, tc.groupID, bound.GroupID)
+						assert.Equal(t, channel.Id, bound.ID)
+					})
+				}
+			}
+		})
+	}
+}
+
+func logicalAffinityRequest(t *testing.T, mode string, binding cachex.VersionedID) (*gin.Context, *RetryParam, string) {
+	t.Helper()
+	setting := operation_setting.GetChannelAffinitySetting()
+	previous := *setting
+	t.Cleanup(func() { *setting = previous })
+	rule := operation_setting.ChannelAffinityRule{
+		Name: t.Name(), ModelRegex: []string{"^model-a$"}, SessionMode: mode, IncludeRuleName: true,
+		KeySources: []operation_setting.ChannelAffinityKeySource{{Type: "request_header", Key: "X-Session"}},
+	}
+	setting.Enabled, setting.SwitchOnSuccess, setting.Rules = true, true, []operation_setting.ChannelAffinityRule{rule}
+	key := buildChannelAffinityCacheKeySuffix(rule, "model-a", "vip", t.Name())
+	cache := getChannelAffinityCache()
+	created, err := cache.CompareAndSwap(key, cachex.VersionedID{}, binding, time.Minute)
+	require.NoError(t, err)
+	require.True(t, created)
+	t.Cleanup(func() { _, err := cache.DeleteMany([]string{key}); assert.NoError(t, err) })
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	c.Request.Header.Set("X-Session", t.Name())
+	return c, &RetryParam{
+		Ctx: c, TokenGroup: "vip", ModelName: "model-a", RequestPath: c.Request.URL.Path, SelectionOptions: ChannelSelectionOptionsForRequest(c, 0),
+	}, key
+}
+
+func TestLogicalAffinityRetryRenewsSameGroupWithoutHandoff(t *testing.T) {
+	for _, cached := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cache=%t", cached), func(t *testing.T) {
+			setupLogicalAffinityDatabase(t)
+			common.MemoryCacheEnabled = cached
+			if cached {
+				model.InitChannelCache()
+			}
+			c, param, key := logicalAffinityRequest(t, "prefer", cachex.VersionedID{ID: 9801, GroupID: 9800, Version: "previous"})
+			operation_setting.GetChannelAffinitySetting().SwitchOnSuccess = false
+			first, group, selectionErr := SelectChannelForRequest(c, "model-a", param)
+			require.Nil(t, selectionErr)
+			require.NotNil(t, first)
+			require.Equal(t, 9801, first.Id)
+			c.Set("channel_id", first.Id)
+			RequestPolicy(c).BeginAttempt(first, group)
+			StartChannelRateLimitCooldown(first.Id, "model-a", 120)
+			param.IsRetry = true
+			param.SetRetry(1)
+			actual, group, err := CacheGetRandomSatisfiedChannel(param, model.ChannelSelectionOptions{ExcludedChannelIds: []int{first.Id}})
+			require.NoError(t, err)
+			require.NotNil(t, actual)
+			require.Equal(t, 9802, actual.Id)
+			c.Set("channel_id", actual.Id)
+			RequestPolicy(c).BeginAttempt(actual, group)
+			MarkRequestPolicySuccess(c, nil)
+			RecordChannelAffinity(c, first.Id)
+			bound, found, err := getChannelAffinityCache().Get(key)
+			require.NoError(t, err)
+			require.True(t, found)
+			assert.Equal(t, actual.Id, bound.ID)
+			assert.Equal(t, int64(9800), bound.GroupID)
+			assert.NotEqual(t, "previous", bound.Version)
 		})
 	}
 }

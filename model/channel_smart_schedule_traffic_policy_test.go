@@ -332,6 +332,36 @@ func TestChannelSmartScheduleFixedOrderAffinityHonorsAdmission(t *testing.T) {
 	}
 }
 
+func TestChannelSmartScheduleFixedOrderPreservesFallbackWeightEligibility(t *testing.T) {
+	rows := useSmartScheduleRoutingConsistencyFixture(t)
+	useChannelSmartScheduleTrafficPolicy(t, true, `[{"group":"vip","models":[],"fixed_order":{"mode":"manual","channel_ids":[9453]}}]`)
+	cache := channelSmartScheduleRouteCache["vip"]["model-a"]
+	// 9451 and 9452 have the same fallback priority, but only 9451 has weight.
+	for _, state := range []string{ChannelSmartScheduleStabilityDegraded, "", ChannelSmartScheduleStabilityProbing} {
+		cache[2].stabilityState = state
+		ch, status, err := SelectChannelSmartScheduleAffinity("vip", "model-a", 9452, "", nil, ChannelSelectionOptions{})
+		assert.ErrorIs(t, err, ErrLogicalChannelSelectionNoAvailableMembers)
+		assert.Nil(t, ch)
+		assert.Equal(t, ChannelSmartScheduleAffinityTemporarilyUnavailable, status)
+		assert.Equal(t, ChannelSmartScheduleAffinityEligible, ChannelSmartScheduleAffinityEligibility("vip", "model-a", 9451, ""))
+		views, err := GetChannelSmartScheduleRouteRuntimeViewsWithContext(t.Context(), rows)
+		require.NoError(t, err)
+		zero := views[channelSmartScheduleRouteKey(9452, "vip", "model-a")].FixedOrder
+		require.NotNil(t, zero)
+		assert.False(t, zero.Eligible)
+		assert.False(t, zero.Active)
+	}
+
+	// Scaling the fallback layer for a trial must not round a small weight to zero.
+	cache[0].weight, cache[1].weight = 1_000_000, 1
+	assert.Equal(t, ChannelSmartScheduleAffinityEligible, ChannelSmartScheduleAffinityEligibility("vip", "model-a", 9452, ""))
+
+	// An all-zero fallback layer still distributes traffic uniformly.
+	cache[0].weight, cache[1].weight = 0, 0
+	cache[2].stabilityState = ChannelSmartScheduleStabilityDegraded
+	assert.Equal(t, ChannelSmartScheduleAffinityEligible, ChannelSmartScheduleAffinityEligibility("vip", "model-a", 9452, ""))
+}
+
 func TestChannelSmartScheduleFixedOrderPreservesWarmBackupAcrossRetriesAndEdits(t *testing.T) {
 	useSmartScheduleRoutingConsistencyFixture(t)
 	const config = `[{"group":"vip","models":["model-a"],"fixed_order":{"mode":"manual","channel_ids":[9453,9452,9451],"auto_failback":false}}]`

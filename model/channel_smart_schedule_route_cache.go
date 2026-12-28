@@ -191,7 +191,7 @@ func RefreshChannelSmartScheduleRoutePoolCache(group string, modelName string) e
 		)
 	}
 	for key := range channelLogicalSmartScheduleRoutingCache {
-		if key.group == group && key.model == channelSmartScheduleModelName(modelName) {
+		if key.group == group && key.model == modelName {
 			delete(channelLogicalSmartScheduleRoutingCache, key)
 		}
 	}

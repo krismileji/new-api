@@ -143,6 +143,88 @@ func TestSmartScheduleMonitorFixedOrderFollowsSelectionAndTrafficWindow(t *testi
 	assert.False(t, views[keyOther].FixedOrder.Eligible)
 }
 
+func TestSmartScheduleMonitorFixedOrderFollowsLogicalMemberWeights(t *testing.T) {
+	rows := useSmartScheduleRoutingConsistencyFixture(t)
+	useChannelSmartScheduleTrafficPolicy(t, true, `[{"group":"vip","models":[],"fixed_order":{"mode":"manual","channel_ids":[9453,9451]}}]`)
+	for _, id := range []int{9451, 9452} {
+		logicalChannelRuntimeCache.Channels[id] = LogicalChannelIdentity{ChannelID: id, LogicalChannelID: 9450, Revision: 2}
+	}
+	logicalChannelRuntimeCache.Groups[9450] = LogicalChannelGroupSnapshot{
+		LogicalChannelID: 9450, Revision: 2, Status: ChannelLogicalGroupStatusEnabled,
+		Members: []LogicalChannelMemberSnapshot{{ChannelID: 9451, Weight: 0}, {ChannelID: 9452, Weight: 3}},
+	}
+	cache := channelSmartScheduleRouteCache["vip"]["model-a"]
+	for _, state := range []string{"", ChannelSmartScheduleStabilityDegraded} {
+		cache[2].stabilityState = state
+		views, err := GetChannelSmartScheduleRouteRuntimeViewsWithContext(t.Context(), rows)
+		require.NoError(t, err)
+		zero := views[channelSmartScheduleRouteKey(9451, "vip", "model-a")]
+		positive := views[channelSmartScheduleRouteKey(9452, "vip", "model-a")]
+		require.NotNil(t, zero.FixedOrder)
+		require.NotNil(t, positive.FixedOrder)
+		assert.Equal(t, 2, zero.FixedOrder.Rank)
+		assert.Equal(t, positive.LogicalChannelId, zero.LogicalChannelId)
+		assert.Equal(t, []int{9451, 9452}, zero.LogicalMemberIds)
+		assert.False(t, zero.FixedOrder.Eligible)
+		assert.False(t, zero.FixedOrder.Active)
+		assert.False(t, zero.FixedOrder.Next)
+		assert.True(t, positive.FixedOrder.Eligible)
+		assert.Equal(t, state != "", positive.FixedOrder.Active)
+		assert.Equal(t, state == "", positive.FixedOrder.Next)
+	}
+
+	// Filtering out the only positive member leaves an all-zero group.
+	views, err := GetChannelSmartScheduleRouteRuntimeViewsWithContext(t.Context(), rows, map[string][]int{"model-a": {9452}})
+	require.NoError(t, err)
+	only := views[channelSmartScheduleRouteKey(9451, "vip", "model-a")].FixedOrder
+	require.NotNil(t, only)
+	assert.True(t, only.Eligible)
+	assert.True(t, only.Active)
+}
+
+func TestSmartScheduleMonitorFixedOrderIdentifiesListedMemberAcrossModels(t *testing.T) {
+	rows := useSmartScheduleRoutingConsistencyFixture(t)
+	useChannelSmartScheduleTrafficPolicy(t, true, `[{
+		"group":"vip","models":[],
+		"fixed_order":{"mode":"manual","channel_ids":[9451]},
+		"model_fixed_orders":{"model-b":{"mode":"manual","channel_ids":[9453]}}
+	}]`)
+	for _, id := range []int{9451, 9452, 9453} {
+		logicalChannelRuntimeCache.Channels[id] = LogicalChannelIdentity{ChannelID: id, LogicalChannelID: 9450, Revision: 2}
+	}
+	logicalChannelRuntimeCache.Groups[9450] = LogicalChannelGroupSnapshot{
+		LogicalChannelID: 9450, Revision: 2, Status: ChannelLogicalGroupStatusEnabled,
+		Members: []LogicalChannelMemberSnapshot{{ChannelID: 9451, Weight: 1}, {ChannelID: 9452, Weight: 1}, {ChannelID: 9453, Weight: 1}},
+	}
+	// The group default is paused. The model override names a disabled
+	// member with no route for model-b. Both pools actually serve via 9452.
+	cache := channelSmartScheduleRouteCache["vip"]
+	cache["model-a"][0].trafficPausedUntil = common.GetTimestamp() + 3600
+	channelsIDM[9453].Status = common.ChannelStatusManuallyDisabled
+	cache["model-b"] = []channelSmartScheduleCachedRoute{cache["model-a"][1]}
+	second := rows[1]
+	second.Model, second.State.ModelName = "model-b", "model-b"
+	views, err := GetChannelSmartScheduleRouteRuntimeViewsWithContext(t.Context(), append(rows, second))
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		model  string
+		listed int
+	}{{"model-a", 9451}, {"model-b", 9453}} {
+		view := views[channelSmartScheduleRouteKey(9452, "vip", tc.model)]
+		require.NotNil(t, view.FixedOrder)
+		assert.True(t, view.FixedOrder.Active)
+		assert.Equal(t, 1, view.FixedOrder.Rank)
+		assert.Equal(t, []int{9452}, view.LogicalMemberIds)
+		data, err := common.Marshal(view.FixedOrder)
+		require.NoError(t, err)
+		var order struct {
+			RankChannelID int `json:"rank_channel_id"`
+		}
+		require.NoError(t, common.Unmarshal(data, &order))
+		assert.Equal(t, tc.listed, order.RankChannelID, tc.model)
+	}
+}
+
 func TestSmartScheduleMonitorFixedOrderKeepsBackupAfterRedisReloadWhenFailbackDisabled(t *testing.T) {
 	db, _, _ := setupChannelSmartScheduleRedisSnapshotTest(t)
 	useChannelSmartScheduleTrafficPolicy(t, true, `[{"group":"vip","models":["model-a"],"fixed_order":{"mode":"manual","channel_ids":[9701,9702],"auto_failback":false}}]`)

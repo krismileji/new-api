@@ -15,6 +15,7 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/go-redis/redis/v8"
+	"github.com/samber/hot"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -288,6 +289,82 @@ func TestClearSessionAffinityRemovesOnlyMatchingBindingsAndVersions(t *testing.T
 	assert.Empty(t, server.Keys())
 }
 
+func TestClearSessionAffinityIsolatesColonRulesAndAmbiguousLegacyKeys(t *testing.T) {
+	previous := getChannelAffinityCache()
+	setting := operation_setting.GetChannelAffinitySetting()
+	original := *setting
+	server := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() {
+		channelAffinityCache = previous
+		*setting = original
+		require.NoError(t, client.Close())
+	})
+	plain := operation_setting.ChannelAffinityRule{
+		Name: "trace", IncludeRuleName: true, ModelRegex: []string{"^model-a$"},
+		KeySources: []operation_setting.ChannelAffinityKeySource{{Type: "context_string", Key: "trace"}},
+	}
+	nested := plain
+	nested.Name = "trace:backup"
+	nested.ModelRegex = []string{"^model-b$"}
+	setting.Enabled = true
+	setting.Rules = []operation_setting.ChannelAffinityRule{plain, nested}
+
+	for _, backend := range []string{"memory", "redis"} {
+		t.Run(backend, func(t *testing.T) {
+			cache := cachex.NewVersionedIDCache(cachex.HybridCacheConfig[cachex.VersionedID]{
+				Namespace: cachex.Namespace(channelAffinityCacheNamespace), Redis: client,
+				RedisEnabled: func() bool { return backend == "redis" },
+				Memory: func() *hot.HotCache[string, cachex.VersionedID] {
+					return hot.NewHotCache[string, cachex.VersionedID](hot.LRU, 8).Build()
+				},
+			})
+			channelAffinityCache = cache
+			// The old format could represent either of the two requests below.
+			require.NoError(t, cache.SetWithTTL("trace:backup:current", cachex.VersionedID{ID: 11}, time.Minute))
+			require.NoError(t, cache.SetWithTTL("trace:ordinary", cachex.VersionedID{ID: 12}, time.Minute))
+			for _, tc := range []struct {
+				model, value string
+				id           int
+			}{
+				{"model-a", "backup:current", 21},
+				{"model-b", "current", 22},
+			} {
+				ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+				ctx.Set("trace", tc.value)
+				_, found := GetPreferredChannelByAffinity(ctx, tc.model, "vip")
+				require.False(t, found, "neither rule should reuse the ambiguous legacy ID")
+				key, _, matched := getChannelAffinityContext(ctx)
+				require.True(t, matched)
+				next := cachex.VersionedID{ID: tc.id, Version: common.GetUUID()}
+				changed, err := cache.CompareAndSwap(key, cachex.VersionedID{}, next, time.Minute)
+				require.NoError(t, err)
+				require.True(t, changed)
+				id, found := GetPreferredChannelByAffinity(ctx, tc.model, "vip")
+				require.True(t, found)
+				assert.Equal(t, tc.id, id)
+			}
+			stats := GetChannelAffinityCacheStats()
+			assert.Equal(t, 4, stats.Total)
+			assert.Equal(t, 1, stats.Unknown)
+			assert.Equal(t, map[string]int{plain.Name: 2, nested.Name: 1}, stats.ByRuleName)
+			deleted, err := ClearChannelAffinityCacheByRuleName(plain.Name)
+			require.NoError(t, err)
+			assert.Equal(t, 2, deleted)
+			assert.Equal(t, map[string]int{plain.Name: 0, nested.Name: 1}, GetChannelAffinityCacheStats().ByRuleName)
+			deleted, err = ClearChannelAffinityCacheByRuleName(nested.Name)
+			require.NoError(t, err)
+			assert.Equal(t, 1, deleted)
+			legacy, found, err := cache.Get("trace:backup:current")
+			require.NoError(t, err)
+			require.True(t, found)
+			assert.Equal(t, 11, legacy.ID)
+			assert.Equal(t, 1, ClearChannelAffinityCacheAll())
+			assert.Empty(t, server.Keys(), "no orphaned versions")
+		})
+	}
+}
+
 func TestSessionAffinityHandoff(t *testing.T) {
 	const primary, backup = 2292, 2293
 	setting := setupFixedOrderSessionAffinity(t, "")
@@ -305,6 +382,7 @@ func TestSessionAffinityHandoff(t *testing.T) {
 			Namespace: cachex.Namespace(channelAffinityCacheNamespace), Redis: client, RedisCodec: cachex.IntCodec{},
 		})
 		key := t.Name()
+		t.Cleanup(func() { _, err := shared.DeleteMany([]string{key}); assert.NoError(t, err) })
 		require.NoError(t, legacy.SetWithTTL(key, primary, time.Minute))
 		old, found, err := shared.Get(key)
 		require.NoError(t, err)

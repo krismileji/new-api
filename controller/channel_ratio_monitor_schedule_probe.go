@@ -264,6 +264,12 @@ func runChannelSmartScheduleProbeOnce(
 		if current := requestModelByKey[key]; current == "" || routeModel < current {
 			requestModelByKey[key] = routeModel
 		}
+		if identity.Revision > 0 {
+			// A wildcard pool can use this concrete endpoint, but its
+			// health and the explicitly configured pool are independent.
+			key.model = routeModel
+			requestModelByKey[key] = routeModel
+		}
 	}
 	selectedRoutes := make([]model.ChannelSmartScheduleRoute, 0, len(routes))
 	for _, route := range routes {
@@ -278,24 +284,13 @@ func runChannelSmartScheduleProbeOnce(
 		reportProgress(0, 0)
 		return result, nil
 	}
-	routesForSchedulingSnapshot := selectedRoutes
-	if len(selectedRoutes) == 1 {
-		identity := identityByChannel[selectedRoutes[0].ChannelId]
-		if identity.Revision > 0 {
-			routesForSchedulingSnapshot = append(
-				append([]model.ChannelSmartScheduleRoute(nil), selectedRoutes...),
-				selectedRoutes[0],
-			)
-		}
-	}
-	schedulingRoutes, err := model.CoalesceChannelSmartScheduleSchedulingRoutes(routesForSchedulingSnapshot, settings.SmartScheduleControlRevision)
+	schedulingRoutes, err := model.CoalesceChannelSmartScheduleSchedulingRoutes(selectedRoutes, settings.SmartScheduleControlRevision)
 	if err != nil {
 		return result, err
 	}
 	type probeRouteKey struct {
 		subject probeSubjectKey
 		group   string
-		model   string
 	}
 	lastSampleTimeBySubject := make(map[probeSubjectKey]int64)
 	schedulingRouteByKey := make(map[probeRouteKey]model.ChannelSmartScheduleRoute)
@@ -310,11 +305,11 @@ func runChannelSmartScheduleProbeOnce(
 			logicalRevision:  identity.Revision,
 			model:            ratio_setting.FormatMatchingModelName(strings.TrimSpace(route.Model)),
 		}
+		if identity.Revision > 0 {
+			key.model = route.Model
+		}
 		lastSampleTimeBySubject[key] = max(lastSampleTimeBySubject[key], route.SharedSamples.LastTime)
-		schedulingRouteByKey[probeRouteKey{
-			subject: key, group: route.Group,
-			model: ratio_setting.FormatMatchingModelName(strings.TrimSpace(route.Model)),
-		}] = route
+		schedulingRouteByKey[probeRouteKey{subject: key, group: route.Group}] = route
 	}
 
 	now := common.GetTimestamp()
@@ -333,12 +328,14 @@ func runChannelSmartScheduleProbeOnce(
 	probeOrder := make([]probeSubjectKey, 0)
 	for _, route := range selectedRoutes {
 		routeModel := strings.TrimSpace(route.Model)
-		normalizedModel := ratio_setting.FormatMatchingModelName(routeModel)
 		identity := identityByChannel[route.ChannelId]
 		key := probeSubjectKey{
 			logicalChannelId: identity.LogicalChannelID,
 			logicalRevision:  identity.Revision,
-			model:            normalizedModel,
+			model:            routeModel,
+		}
+		if identity.Revision <= 0 {
+			key.model = ratio_setting.FormatMatchingModelName(routeModel)
 		}
 		probe, exists := probesByModel[key]
 		if !exists {
@@ -376,10 +373,7 @@ func runChannelSmartScheduleProbeOnce(
 		for _, route := range probe.routes {
 			state := route.State
 			if probe.logicalSnapshot != nil {
-				schedulingRoute, exists := schedulingRouteByKey[probeRouteKey{
-					subject: key, group: route.Group,
-					model: ratio_setting.FormatMatchingModelName(strings.TrimSpace(route.Model)),
-				}]
+				schedulingRoute, exists := schedulingRouteByKey[probeRouteKey{subject: key, group: route.Group}]
 				if !exists {
 					continue
 				}
@@ -621,9 +615,13 @@ func runChannelSmartScheduleProbeOnce(
 				route.ChannelId, item.requestModel, probeResult.newAPIError,
 			)
 		} else if !service.ShouldExcludeErrorFromSmartScheduling(probeResult.newAPIError) {
+			recoveryModel := item.requestModel
+			if item.logicalSnapshot != nil {
+				recoveryModel = route.Model
+			}
 			recoveryRequest, recoveryErr := channelSmartScheduleProbeRecoveryRequest(
 				route.ChannelId,
-				item.requestModel,
+				recoveryModel,
 				probeTime,
 				true,
 				message,
@@ -632,7 +630,7 @@ func runChannelSmartScheduleProbeOnce(
 				return result, recoveryErr
 			}
 			sample := model.ChannelSmartScheduleModelSampleResult{
-				ChannelId: route.ChannelId, Model: item.requestModel,
+				ChannelId: route.ChannelId, Model: recoveryModel,
 				Source:      model.ChannelSmartScheduleSampleSourceScheduledProbe,
 				WindowStart: retentionStart, Time: probeTime, Success: succeeded, Error: message,
 				DurationMs:    &probeDurationMs,
@@ -665,12 +663,12 @@ func runChannelSmartScheduleProbeOnce(
 				writeApplied = false
 			}
 			if writeApplied {
-				applyChannelSmartScheduleProbeRecoveryResult(route.ChannelId, item.requestModel, recoveryRequest)
+				applyChannelSmartScheduleProbeRecoveryResult(route.ChannelId, recoveryModel, recoveryRequest)
 			}
 			if writeApplied && !succeeded && probeResult.newAPIError != nil {
 				protectChannelSmartScheduleScheduledProbeFailureAfterRecoveryResult(
 					route.ChannelId,
-					item.requestModel,
+					recoveryModel,
 					probeResult.newAPIError,
 				)
 			}

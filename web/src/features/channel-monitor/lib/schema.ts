@@ -27,6 +27,7 @@ import type {
   ChannelMonitorPolicyAction,
   ChannelMonitorSmartScheduleApplyMode,
   ChannelMonitorSmartScheduleFixedOrder,
+  ChannelMonitorSmartScheduleGroupPolicy,
   ChannelMonitorSmartScheduleSampleMode,
   ChannelMonitorSmartScheduleSamplingOrder,
   ChannelMonitorSmartScheduleStrategy,
@@ -572,28 +573,85 @@ const smartScheduleAdaptiveSamplingComparableChannelsSchema = z.preprocess(
     )
 )
 
-export function fixedOrderError(
-  order?: ChannelMonitorSmartScheduleFixedOrder
+function fixedOrderError(
+  order: ChannelMonitorSmartScheduleFixedOrder,
+  model: string,
+  policy: {
+    models: string[]
+    stabilityEnabled: boolean
+    immediateEjectionEnabled: boolean
+    overrideCount: number
+  }
 ): string | undefined {
-  if (!order) return
+  if (policy.overrideCount > MAX_SMART_SCHEDULE_MODEL_COUNT) {
+    return '单独配置渠道顺序的模型不能超过 100 个'
+  }
+  if (model && policy.models.length && !policy.models.includes(model)) {
+    return '不在参与模型范围内，请恢复该模型或移除其调度设置'
+  }
   const ids = order.channel_ids ?? []
   if (order.mode === 'manual' && !ids.length) return '手动固定至少需要一个渠道'
   if (ids.some((id) => !Number.isSafeInteger(id) || id <= 0)) {
     return '渠道编号必须是正整数'
   }
   if (new Set(ids).size !== ids.length) return '固定渠道不能重复'
+  if (
+    order.mode === 'manual' &&
+    (!policy.stabilityEnabled || !policy.immediateEjectionEnabled)
+  ) {
+    return '手动固定需要同时开启稳定性保护和立即摘除'
+  }
 }
+
+const smartScheduleFixedOrderSchema = z.object({
+  mode: z.enum(['auto', 'manual']),
+  channel_ids: z.array(z.number()).optional(),
+  allow_fallback: z.boolean().optional(),
+  auto_failback: z.boolean().optional(),
+})
+
+export function createFixedOrderEditSchema(
+  policy: ChannelMonitorSmartScheduleGroupPolicy | undefined
+) {
+  const overrides = new Set(Object.keys(policy?.model_fixed_orders ?? {}))
+  return z
+    .object({
+      scope: z.string(),
+      modelOrder: smartScheduleFixedOrderSchema.optional(),
+      groupOrder: smartScheduleFixedOrderSchema.optional(),
+      confirmed: z.boolean(),
+    })
+    .superRefine((values, context) => {
+      // Only the selected scope is submitted. The other draft may be unfinished.
+      const order = values.scope ? values.modelOrder : values.groupOrder
+      if (!policy || !order) return
+      const addingModel = values.scope && !overrides.has(values.scope)
+      const message = fixedOrderError(order, values.scope, {
+        models: policy.models,
+        overrideCount: overrides.size + (addingModel ? 1 : 0),
+        stabilityEnabled: policy.stability_enabled || values.confirmed,
+        immediateEjectionEnabled:
+          policy.immediate_ejection_enabled !== false || values.confirmed,
+      })
+      if (message) {
+        context.addIssue({
+          code: 'custom',
+          path: [values.scope ? 'modelOrder' : 'groupOrder'],
+          message,
+        })
+      }
+    })
+}
+
+export type FixedOrderEdit = z.infer<
+  ReturnType<typeof createFixedOrderEditSchema>
+>
 
 // Keep model names as values so dots in a model name never become form paths.
 const smartScheduleFixedOrdersSchema = z.array(
   z.object({
     model: z.string(),
-    order: z.object({
-      mode: z.enum(['auto', 'manual']),
-      channel_ids: z.array(z.number()).optional(),
-      allow_fallback: z.boolean().optional(),
-      auto_failback: z.boolean().optional(),
-    }),
+    order: smartScheduleFixedOrderSchema,
   })
 )
 
@@ -807,25 +865,16 @@ function validateSmartSchedulePolicy(
   },
   context: z.RefinementCtx
 ) {
-  const overrides = values.fixedOrders?.filter((entry) => entry.model) ?? []
-  if (overrides.length > MAX_SMART_SCHEDULE_MODEL_COUNT) {
-    context.addIssue({
-      code: 'custom',
-      path: ['fixedOrders'],
-      message: '单独配置渠道顺序的模型不能超过 100 个',
-    })
+  const fixedPolicy = {
+    models: values.models,
+    stabilityEnabled: values.stabilityEnabled,
+    immediateEjectionEnabled: values.immediateEjectionEnabled,
+    overrideCount:
+      values.fixedOrders?.filter((entry) => entry.model).length ?? 0,
   }
   for (const { model, order } of values.fixedOrders ?? []) {
     const scope = model || '分组默认'
-    let message = fixedOrderError(order)
-    if (model && values.models.length && !values.models.includes(model)) {
-      message = '不在参与模型范围内，请恢复该模型或移除其调度设置'
-    } else if (
-      order.mode === 'manual' &&
-      (!values.stabilityEnabled || !values.immediateEjectionEnabled)
-    ) {
-      message = '手动固定需要同时开启稳定性保护和立即摘除'
-    }
+    const message = fixedOrderError(order, model, fixedPolicy)
     if (message) {
       context.addIssue({
         code: 'custom',

@@ -23,6 +23,7 @@ import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import type { ReactElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { toast } from 'sonner'
 import { describe, expect, test, vi } from 'vitest'
 
 import { CHANNEL_STATUS } from '@/features/channels/constants'
@@ -673,6 +674,8 @@ function renderBoard(
 }
 
 function createBoardElement(options: {
+  controlRevision?: string
+  onActionComplete?: () => Promise<void>
   result?: ChannelMonitorSmartScheduleRouteResult
   groupRatios?: Readonly<Record<string, number>>
   groupOrder?: readonly string[]
@@ -688,7 +691,7 @@ function createBoardElement(options: {
     <QueryClientProvider client={queryClient}>
       <ChannelMonitorSmartScheduleBoard
         active
-        controlRevision='revision-1'
+        controlRevision={options.controlRevision ?? 'revision-1'}
         result={options.result ?? createResult()}
         channels={
           options.channels ?? [
@@ -788,7 +791,7 @@ function createBoardElement(options: {
         isError={options.isError ?? false}
         onOpenHistory={noop}
         onOpenSettings={noop}
-        onActionComplete={async () => {}}
+        onActionComplete={options.onActionComplete ?? (async () => {})}
         selection={options.selection}
       />
     </QueryClientProvider>
@@ -841,6 +844,221 @@ test('从已有固定主渠道追加备用，保持顺序并带原设置版本�
       )
     )
   } finally {
+    put.mockRestore()
+  }
+})
+
+test('从另一模型打开已在分组顺序中的逻辑组时保留继承', async () => {
+  const user = userEvent.setup()
+  const result = createResult()
+  const [policy] = channelMonitorSmartScheduleGroupPoliciesToApi([
+    createChannelMonitorSmartScheduleGroupPolicy(
+      'vip',
+      CHANNEL_MONITOR_SMART_SCHEDULE_POLICY_TEMPLATE
+    ),
+  ])
+  policy.fixed_order = { mode: 'manual', channel_ids: [1] }
+  result.routes = [
+    createRoute(1, { model: 'model-a', logical_channel_id: 18 }),
+    createRoute(2, {
+      model: 'model-b',
+      logical_channel_id: 18,
+      fixed_order: {
+        rank: 1,
+        active: true,
+        next: false,
+        eligible: true,
+        reason: '当前主渠道',
+      },
+    }),
+  ]
+  render(
+    createBoardElement({
+      result,
+      groupPolicies: [policy],
+      selection: { group: 'vip', model: 'model-b' },
+    })
+  )
+  await user.click(
+    within(screen.getByRole('table')).getByRole('button', {
+      name: '编辑 渠道 2 的固定顺序',
+    })
+  )
+  const dialog = within(screen.getByRole('dialog', { name: '固定渠道顺序' }))
+  expect(dialog.getByText(/继承分组顺序/)).toBeVisible()
+  expect(dialog.getByRole('button', { name: '保存当前模型' })).toBeDisabled()
+  await user.click(dialog.getByRole('tab', { name: '分组默认' }))
+  expect(dialog.getAllByRole('listitem')).toHaveLength(1)
+  expect(dialog.getByRole('button', { name: '保存分组默认' })).toBeDisabled()
+})
+
+test('原成员没有路由时，编辑同组成员保留分组继承，切换手动后不能重复添加', async () => {
+  const user = userEvent.setup()
+  const result = createResult()
+  const [policy] = channelMonitorSmartScheduleGroupPoliciesToApi([
+    createChannelMonitorSmartScheduleGroupPolicy(
+      'vip',
+      CHANNEL_MONITOR_SMART_SCHEDULE_POLICY_TEMPLATE
+    ),
+  ])
+  policy.fixed_order = { mode: 'manual', channel_ids: [1] }
+  policy.model_fixed_orders = {
+    'model-a': { mode: 'manual', channel_ids: [3] },
+  }
+  result.routes = [
+    createRoute(2, {
+      model: 'model-b',
+      logical_channel_id: 18,
+      fixed_order: {
+        rank: 1,
+        rank_channel_id: 1,
+        active: true,
+        next: false,
+        eligible: true,
+        reason: '当前主渠道',
+      },
+    }),
+    createRoute(4, {
+      model: 'model-a',
+      logical_channel_id: 19,
+      fixed_order: {
+        rank: 1,
+        rank_channel_id: 3,
+        active: true,
+        next: false,
+        eligible: true,
+        reason: '当前主渠道',
+      },
+    }),
+    createRoute(4, {
+      model: 'model-b',
+      logical_channel_id: 19,
+      fixed_order: {
+        rank: 0,
+        active: false,
+        next: false,
+        eligible: true,
+        reason: '名单外备用',
+      },
+    }),
+  ]
+  render(
+    createBoardElement({
+      result,
+      groupPolicies: [policy],
+      selection: { group: 'vip', model: 'model-b' },
+    })
+  )
+  await user.click(
+    within(screen.getByRole('table')).getByRole('button', {
+      name: '编辑 渠道 2 的固定顺序',
+    })
+  )
+  const dialog = within(screen.getByRole('dialog', { name: '固定渠道顺序' }))
+  expect(dialog.getByRole('button', { name: '保存当前模型' })).toBeDisabled()
+  expect(dialog.getByText(/继承分组顺序/)).toHaveTextContent('逻辑组 #18')
+  await user.click(dialog.getByRole('button', { name: '手动固定' }))
+  await user.click(dialog.getByRole('combobox', { name: '添加固定渠道' }))
+  expect(
+    await screen.findByRole('option', { name: /逻辑组 #19/ })
+  ).toBeVisible()
+  expect(screen.queryByRole('option', { name: /逻辑组 #18/ })).toBeNull()
+})
+
+test('弹窗编辑期间刷新到新版本时阻止旧草稿保存', async () => {
+  const user = userEvent.setup()
+  const view = render(createBoardElement({}))
+  await user.click(
+    screen.getAllByRole('button', { name: '设置 备用渠道 的固定顺序' })[0]
+  )
+  const save = screen.getByRole('button', { name: '保存当前模型' })
+  expect(save).toBeEnabled()
+  view.rerender(createBoardElement({ controlRevision: 'revision-2' }))
+  expect(screen.getByText(/调度设置已变更/)).toBeVisible()
+  expect(save).toBeDisabled()
+})
+
+test('键盘调整顺位后保存失败保留草稿，重试时发送调整后的顺序', async () => {
+  const user = userEvent.setup()
+  const result = createResult()
+  result.routes[0].state.manual_primary_until = 2 ** 52
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValueOnce({
+      data: { success: false, message: '暂时无法写入' },
+    })
+    .mockResolvedValueOnce({ data: { success: true, data: {} } })
+  const error = vi.spyOn(toast, 'error')
+  try {
+    render(createBoardElement({ result }))
+    await user.click(
+      screen.getAllByRole('button', { name: '设置 备用渠道 的固定顺序' })[0]
+    )
+    const dialog = within(screen.getByRole('dialog', { name: '固定渠道顺序' }))
+    const handle = dialog.getByRole('button', { name: /拖动排序 备用渠道/ })
+    handle.focus()
+    await user.keyboard('{ArrowUp}')
+    const save = dialog.getByRole('button', { name: '保存当前模型' })
+    await user.click(save)
+    await waitFor(() => expect(error).toHaveBeenCalledWith('暂时无法写入'))
+    expect(error).toHaveBeenCalledTimes(1)
+    expect(dialog.getAllByRole('listitem')[0]).toHaveTextContent('首选备用渠道')
+    await user.click(save)
+    await waitFor(() => expect(put).toHaveBeenCalledTimes(2))
+    expect(put.mock.calls[1][1]).toMatchObject({
+      smart_schedule_control_revision: 'revision-1',
+      smart_schedule_group_policies: [
+        { model_fixed_orders: { 'model-fast': { channel_ids: [3, 1] } } },
+        { group: 'default' },
+      ],
+    })
+  } finally {
+    error.mockRestore()
+    put.mockRestore()
+  }
+})
+
+test('固定顺序保存遇到版本冲突时关闭弹窗并重新加载设置', async () => {
+  const user = userEvent.setup()
+  const refresh = vi.fn(async () => {})
+  const put = vi.spyOn(api, 'put').mockRejectedValue({
+    isAxiosError: true,
+    response: { status: 409, data: { message: '设置已被其他请求修改' } },
+  })
+  try {
+    render(createBoardElement({ onActionComplete: refresh }))
+    await user.click(
+      screen.getAllByRole('button', { name: '设置 备用渠道 的固定顺序' })[0]
+    )
+    await user.click(screen.getByRole('button', { name: '保存当前模型' }))
+    await waitFor(() => expect(refresh).toHaveBeenCalledTimes(1))
+    expect(screen.queryByRole('dialog', { name: '固定渠道顺序' })).toBeNull()
+  } finally {
+    put.mockRestore()
+  }
+})
+
+test('取消保存请求时不提示失败，仍可重试', async () => {
+  const user = userEvent.setup()
+  const put = vi
+    .spyOn(api, 'put')
+    .mockRejectedValueOnce(new DOMException('操作已取消', 'AbortError'))
+    .mockResolvedValueOnce({ data: { success: true, data: {} } })
+  const error = vi.spyOn(toast, 'error')
+  try {
+    render(createBoardElement({}))
+    await user.click(
+      screen.getAllByRole('button', { name: '设置 备用渠道 的固定顺序' })[0]
+    )
+    const save = screen.getByRole('button', { name: '保存当前模型' })
+    await user.click(save)
+    await waitFor(() => expect(put).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(save).toBeEnabled())
+    await user.click(save)
+    await waitFor(() => expect(put).toHaveBeenCalledTimes(2))
+    expect(error).not.toHaveBeenCalled()
+  } finally {
+    error.mockRestore()
     put.mockRestore()
   }
 })

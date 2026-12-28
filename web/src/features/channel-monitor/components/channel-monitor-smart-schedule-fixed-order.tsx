@@ -25,6 +25,7 @@ import type {
 type FixedOrderProps = {
   group: string
   model: string
+  models?: readonly string[]
   routes: readonly ChannelMonitorSmartScheduleRoute[]
   order?: FixedOrder
   groupOrder?: FixedOrder
@@ -76,20 +77,21 @@ export function ChannelMonitorSmartScheduleFixedOrder(props: FixedOrderProps) {
         props.routes,
         props.group,
         props.model,
-        Date.now() / 1000
+        Date.now() / 1000,
+        props.models
       ),
-    [props.routes, props.group, props.model]
+    [props.routes, props.group, props.model, props.models]
   )
   const mode = props.order?.mode ?? (props.model ? 'inherit' : 'auto')
   const order = props.order ?? props.groupOrder
   const ids = order?.channel_ids ?? []
   const automatic = order?.auto_failback ?? true
   const selectedGroups = new Set(
-    ids.map((id) => scope.channels.get(id)?.logical_channel_id)
+    ids.map((id) => scope.logicalByChannel.get(id))
   )
   const options = [...scope.candidates.values()]
     .filter(({ id }) => {
-      const logical = scope.channels.get(id)?.logical_channel_id
+      const logical = scope.logicalByChannel.get(id)
       return !ids.includes(id) && (!logical || !selectedGroups.has(logical))
     })
     .map(({ id, label }) => ({ value: String(id), label }))

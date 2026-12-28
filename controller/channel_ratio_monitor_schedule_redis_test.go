@@ -217,6 +217,58 @@ func TestChannelSmartScheduleRedisEjectionUsesDistinctRequestsAtEachFailure(t *t
 	}
 }
 
+func TestChannelSmartScheduleRedisProtectsOnlyMatchedLogicalModel(t *testing.T) {
+	db, _ := setupChannelSmartScheduleLogicalProbeTest(t, nil)
+	const exact = "gemini-2.5-pro-thinking-2048"
+	const wildcard = "gemini-2.5-pro-thinking-*"
+	models := []string{exact, wildcard}
+	policy := channelSmartScheduleTestGroupPolicy("vip", channelMonitorSmartScheduleStrategyRatio,
+		true, channelMonitorSmartScheduleApplyPriorityWeight, models, 3, 90, 30)
+	policy.ConsecutiveFailureThreshold = common.GetPointer(2)
+	useChannelMonitorOptionMap(t, map[string]string{
+		channelMonitorSmartScheduleEnabledOption:           "true",
+		channelMonitorSmartScheduleGroupPoliciesOption:     channelSmartScheduleTestGroupPoliciesJSON(t, policy),
+		channelMonitorSmartScheduleRateLimitCooldownOption: "0",
+	})
+	for _, name := range models {
+		require.NoError(t, db.Create(&model.Ability{ChannelId: 1442, Group: "vip", Model: name,
+			Enabled: true, Priority: common.GetPointer(int64(80)), Weight: 50}).Error)
+		require.NoError(t, db.Create(&model.ChannelSmartScheduleRouteState{
+			ChannelId: 1442, GroupName: "vip", ModelName: name, ParticipationSet: true, Revision: 1,
+		}).Error)
+	}
+	now := common.GetTimestamp()
+	projection, err := service.NewChannelMonitorRedisRouteHealthProjectionForClient(common.RDB)
+	require.NoError(t, err)
+	var events []model.ChannelMonitorEvent
+	for i, name := range []string{exact, wildcard, exact} {
+		event := model.NewChannelMonitorEvent(1442, model.ChannelMonitorEventSourceBusiness, model.ChannelMonitorEventOutcomeFailure, now)
+		event.ModelName = exact
+		event.Routing = &model.ChannelRoutingDecision{Model: name, Group: "vip", Source: "smart_schedule"}
+		event.EventSequence, event.RequestId = uint64(i+1), fmt.Sprintf("request-%d", i)
+		event.RequestDispatched, event.RuntimeProtectionEligible = true, true
+		event.StatusCode = common.GetPointer(http.StatusServiceUnavailable)
+		events = append(events, event)
+	}
+	require.NoError(t, projection.HandleChannelMonitorEvents(t.Context(), events))
+	require.NoError(t, applyChannelSmartScheduleRedisRuntimeEffects(t.Context(), events))
+	for _, name := range models {
+		routes, err := model.GetChannelSmartScheduleRoutePool("vip", name)
+		require.NoError(t, err)
+		routes, err = model.CoalesceChannelSmartScheduleSchedulingRoutes(routes, "")
+		require.NoError(t, err)
+		require.Len(t, routes, 1)
+		state := routes[0].State
+		if name == exact {
+			assert.Equal(t, model.ChannelSmartScheduleStabilityDegraded, state.StabilityState)
+			assert.Equal(t, int64(2), state.RollingStabilitySampleCount)
+		} else {
+			assert.Empty(t, state.StabilityState)
+			assert.Equal(t, int64(1), state.RollingStabilitySampleCount)
+		}
+	}
+}
+
 func TestRedisAdaptiveRefreshPropagatesCooldownReadError(t *testing.T) {
 	db := setupChannelMonitorControllerTestDB(t)
 	priority := int64(10)

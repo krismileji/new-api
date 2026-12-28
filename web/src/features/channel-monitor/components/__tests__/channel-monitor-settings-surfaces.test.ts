@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import assert from 'node:assert/strict'
 
-import { test } from 'vitest'
+import { expect, test } from 'vitest'
 
 import { runBunFixture } from '@/test-utils/run-bun-fixture'
 
@@ -64,6 +64,7 @@ type SettingsSurfaceResult = {
   scheduleTitle: string
   scheduleUsesChannelDrawerLayout: boolean
   scheduleUsesUnifiedTransition: boolean
+  staleDraftBlocked: boolean
 }
 
 function runSettingsSurfaceFixture() {
@@ -129,6 +130,14 @@ test(
     assert.equal(result.policyDialogHasGroupSettingHelp, true)
     assert.equal(result.policyListAvoidsHorizontalOverflow, true)
     assert.equal(result.newPolicyVisible, true)
+  }
+)
+
+test(
+  '调度设置打开后概览更新时提示重新编辑并禁用旧草稿的保存按钮',
+  { timeout: 15_000 },
+  () => {
+    expect(runSettingsSurfaceFixture().staleDraftBlocked).toBe(true)
   }
 )
 

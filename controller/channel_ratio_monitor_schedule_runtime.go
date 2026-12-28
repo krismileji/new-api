@@ -15,7 +15,6 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
-	"github.com/QuantumNous/new-api/setting/ratio_setting"
 )
 
 const maxChannelSmartScheduleRuntimeRequestEvents = 1000
@@ -69,10 +68,6 @@ func init() {
 			enqueueChannelSmartScheduleAdaptiveRefresh(channelId, modelName)
 		},
 	)
-}
-
-func channelSmartScheduleRuntimeHealthModelName(modelName string) string {
-	return ratio_setting.FormatMatchingModelName(strings.TrimSpace(modelName))
 }
 
 func channelSmartScheduleProbeRecoveryRequest(
@@ -267,7 +262,7 @@ func getChannelSmartScheduleRuntimeHealth(
 	_ int,
 	_ string,
 ) channelSmartScheduleRuntimeHealthSnapshot {
-	modelName = channelSmartScheduleRuntimeHealthModelName(modelName)
+	modelName = strings.TrimSpace(modelName)
 	if channelId <= 0 || modelName == "" {
 		return channelSmartScheduleRuntimeHealthSnapshot{}
 	}
@@ -283,13 +278,14 @@ func getChannelSmartScheduleRuntimeHealth(
 			CoverageStart: service.ChannelMonitorRedisRouteHealthCoverageStart(),
 		}
 	}
-	return channelSmartScheduleRuntimeHealth(window, now, 0)
+	return channelSmartScheduleRuntimeHealth(window, modelName, now, 0)
 }
 
 // The projection is ordered by timestamp then sequence. Only hard protection
 // collapses retries; scoring and attempt statistics retain the original samples.
 func channelSmartScheduleRuntimeHealth(
 	window service.ChannelMonitorRedisRouteHealthWindow,
+	modelName string,
 	now int64,
 	throughSequence uint64,
 ) channelSmartScheduleRuntimeHealthSnapshot {
@@ -300,6 +296,9 @@ func channelSmartScheduleRuntimeHealth(
 		sample := &window.Samples[i]
 		if sample.OccurredAt < windowStart {
 			break
+		}
+		if matched := sample.Routing.MatchedPoolModel(); matched != "" && matched != modelName {
+			continue
 		}
 		if sample.OccurredAt > now || (throughSequence > 0 && sample.EventSequence > throughSequence) ||
 			sample.Source != model.ChannelMonitorEventSourceBusiness || !sample.SchedulingEligible ||
@@ -700,7 +699,7 @@ func applyChannelSmartScheduleRuntimeFailureWithSource(
 }
 
 func enqueueChannelSmartScheduleAdaptiveRefresh(channelId int, modelName string) {
-	modelName = channelSmartScheduleRuntimeHealthModelName(modelName)
+	modelName = strings.TrimSpace(modelName)
 	if channelId <= 0 || modelName == "" {
 		return
 	}
@@ -711,7 +710,7 @@ func enqueueChannelSmartScheduleAdaptiveRefresh(channelId int, modelName string)
 
 func enqueueChannelSmartScheduleAdaptivePoolRefresh(group string, modelName string) {
 	group = strings.TrimSpace(group)
-	modelName = channelSmartScheduleRuntimeHealthModelName(modelName)
+	modelName = strings.TrimSpace(modelName)
 	if group == "" || modelName == "" {
 		return
 	}

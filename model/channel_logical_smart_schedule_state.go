@@ -66,7 +66,9 @@ type channelLogicalSmartScheduleRouting struct {
 
 func normalizeLogicalSmartScheduleIdentity(identity LogicalChannelIdentity, groupName, modelName string) (string, string, error) {
 	groupName = strings.TrimSpace(groupName)
-	modelName = channelSmartScheduleModelName(modelName)
+	// The ability has already been matched. A separately configured exact
+	// model must never inherit a wildcard pool's protection or observations.
+	modelName = strings.TrimSpace(modelName)
 	if identity.ChannelID <= 0 || identity.LogicalChannelID <= 0 || identity.Revision <= 0 ||
 		groupName == "" || modelName == "" {
 		return "", "", errors.New("逻辑智能调度身份缺少逻辑组、修订号、分组或模型")
@@ -347,6 +349,28 @@ func decodeLogicalSmartScheduleRouteState(raw ChannelSmartScheduleSamplesJSON) (
 	return payload.State, err
 }
 
+// The caller has already locked the membership revision and the control revision.
+func seedLogicalSmartScheduleRouteTx(
+	tx *gorm.DB, key ChannelLogicalSmartScheduleRouteState,
+	seed ChannelSmartScheduleRouteState, priority int64, weight uint,
+) (ChannelLogicalSmartScheduleRouteState, error) {
+	seed.Id, seed.ChannelId = 0, 0
+	seed.GroupName, seed.ModelName = key.GroupName, key.ModelName
+	seed.Revision = max(seed.Revision, 1)
+	raw, err := encodeLogicalSmartScheduleRouteStateWithRouting(seed, priority, weight)
+	if err != nil {
+		return ChannelLogicalSmartScheduleRouteState{}, err
+	}
+	row := key
+	row.StateRevision, row.StateJSON, row.UpdatedAt = seed.Revision, raw, common.GetTimestamp()
+	if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row).Error; err != nil {
+		return ChannelLogicalSmartScheduleRouteState{}, err
+	}
+	var stored ChannelLogicalSmartScheduleRouteState
+	err = lockForUpdate(tx).Where(&key).First(&stored).Error
+	return stored, err
+}
+
 func loadOrCreateLogicalSmartScheduleRouteState(
 	identity LogicalChannelIdentity,
 	groupName, modelName string,
@@ -382,28 +406,9 @@ func loadOrCreateLogicalSmartScheduleRouteState(
 		var stored ChannelLogicalSmartScheduleRouteState
 		findErr := lockForUpdate(tx).Where(&conditions).First(&stored).Error
 		if errors.Is(findErr, gorm.ErrRecordNotFound) {
-			seed.Id = 0
-			seed.ChannelId = 0
-			seed.GroupName = groupName
-			seed.ModelName = modelName
-			if seed.Revision <= 0 {
-				seed.Revision = 1
-			}
-			raw, err := encodeLogicalSmartScheduleRouteStateWithRouting(seed, seedPriority, seedWeight)
-			if err != nil {
-				return err
-			}
-			stored = conditions
-			stored.StateRevision = seed.Revision
-			stored.StateJSON = raw
-			stored.UpdatedAt = common.GetTimestamp()
-			if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&stored).Error; err != nil {
-				return err
-			}
-			if err := lockForUpdate(tx).Where(&conditions).First(&stored).Error; err != nil {
-				return err
-			}
-		} else if findErr != nil {
+			stored, findErr = seedLogicalSmartScheduleRouteTx(tx, conditions, seed, seedPriority, seedWeight)
+		}
+		if findErr != nil {
 			return findErr
 		}
 		sampleConditions := ChannelLogicalSmartScheduleSampleState{
@@ -485,7 +490,7 @@ func protectLogicalChannelSmartScheduleRouteOnRuntimeFailure(
 			memberIDs = append(memberIDs, member.ChannelID)
 			memberSet[member.ChannelID] = struct{}{}
 		}
-		if len(memberIDs) < 2 {
+		if len(memberIDs) == 0 {
 			return ErrChannelLogicalGroupRevisionConflict
 		}
 		pool := channelSmartScheduleRoutePool{group: groupName, model: modelName}
@@ -525,27 +530,10 @@ func protectLogicalChannelSmartScheduleRouteOnRuntimeFailure(
 		var stored ChannelLogicalSmartScheduleRouteState
 		findErr := lockForUpdate(tx).Where(&conditions).First(&stored).Error
 		if errors.Is(findErr, gorm.ErrRecordNotFound) {
-			seed := *triggerState
-			seed.Id = 0
-			seed.ChannelId = 0
-			seed.GroupName = groupName
-			seed.ModelName = modelName
 			priority, weight := channelSmartScheduleAbilityRouting(*triggerAbility)
-			raw, err := encodeLogicalSmartScheduleRouteStateWithRouting(seed, priority, weight)
-			if err != nil {
-				return err
-			}
-			stored = conditions
-			stored.StateRevision = max(seed.Revision, 1)
-			stored.StateJSON = raw
-			stored.UpdatedAt = now
-			if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&stored).Error; err != nil {
-				return err
-			}
-			if err := lockForUpdate(tx).Where(&conditions).First(&stored).Error; err != nil {
-				return err
-			}
-		} else if findErr != nil {
+			stored, findErr = seedLogicalSmartScheduleRouteTx(tx, conditions, *triggerState, priority, weight)
+		}
+		if findErr != nil {
 			return findErr
 		}
 		payload, err := decodeLogicalSmartScheduleRoutePayload(stored.StateJSON)
@@ -664,7 +652,7 @@ func ApplyLogicalChannelSmartScheduleProbeRecovery(
 	var spec *ChannelSmartScheduleProbeRecoveryRoute
 	for index := range request.Routes {
 		route := request.Routes[index]
-		if strings.TrimSpace(route.Group) != groupName || channelSmartScheduleModelName(route.Model) != modelName {
+		if strings.TrimSpace(route.Group) != groupName || strings.TrimSpace(route.Model) != modelName {
 			continue
 		}
 		if route.RecoverySuccessThreshold <= 0 {
@@ -699,11 +687,47 @@ func ApplyLogicalChannelSmartScheduleProbeRecovery(
 		}).First(&sampleState).Error; err != nil {
 			return err
 		}
-		var stored ChannelLogicalSmartScheduleRouteState
-		if err := lockForUpdate(tx).Where(&ChannelLogicalSmartScheduleRouteState{
+		conditions := ChannelLogicalSmartScheduleRouteState{
 			LogicalGroupID: identity.LogicalChannelID, LogicalRevision: identity.Revision,
 			GroupName: groupName, ModelName: modelName,
-		}).First(&stored).Error; err != nil {
+		}
+		var stored ChannelLogicalSmartScheduleRouteState
+		err = lockForUpdate(tx).Where(&conditions).First(&stored).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			// A probe can finish before the first schedule for a new revision.
+			// Only seed from a still-active, protected physical route.
+			var channel Channel
+			if err := lockForUpdate(tx).Select("id", "status", "logical_channel_id").
+				Where("id = ?", identity.ChannelID).First(&channel).Error; err != nil {
+				return err
+			}
+			if channel.Status != common.ChannelStatusEnabled || channel.LogicalChannelID == nil ||
+				*channel.LogicalChannelID != identity.LogicalChannelID {
+				return nil
+			}
+			var seed ChannelSmartScheduleRouteState
+			if err := lockForUpdate(tx).Where(&ChannelSmartScheduleRouteState{
+				ChannelId: identity.ChannelID, GroupName: groupName, ModelName: modelName,
+			}).First(&seed).Error; err != nil {
+				return err
+			}
+			if !seed.Participates() || (seed.StabilityState != ChannelSmartScheduleStabilityDegraded &&
+				seed.StabilityState != ChannelSmartScheduleStabilityProbing) {
+				return nil
+			}
+			var ability Ability
+			if err := lockForUpdate(tx).Where(&Ability{
+				ChannelId: identity.ChannelID, Group: groupName, Model: modelName,
+			}).First(&ability).Error; err != nil {
+				return err
+			}
+			if !ability.Enabled {
+				return nil
+			}
+			priority, weight := channelSmartScheduleAbilityRouting(ability)
+			stored, err = seedLogicalSmartScheduleRouteTx(tx, conditions, seed, priority, weight)
+		}
+		if err != nil {
 			return err
 		}
 		payload, err := decodeLogicalSmartScheduleRoutePayload(stored.StateJSON)
@@ -831,7 +855,7 @@ func CoalesceChannelSmartScheduleSchedulingRoutes(
 	routes []ChannelSmartScheduleRoute,
 	expectedControlRevision string,
 ) ([]ChannelSmartScheduleRoute, error) {
-	if len(routes) < 2 || !IsLogicalChannelGroupingEnabled() {
+	if len(routes) == 0 || !IsLogicalChannelGroupingEnabled() {
 		return routes, nil
 	}
 	channelIDs := make([]int, 0, len(routes))
@@ -857,7 +881,7 @@ func CoalesceChannelSmartScheduleSchedulingRoutes(
 			result = append(result, route)
 			continue
 		}
-		key := logicalRouteKey{identity.LogicalChannelID, identity.Revision, route.Group, channelSmartScheduleModelName(route.Model)}
+		key := logicalRouteKey{identity.LogicalChannelID, identity.Revision, route.Group, route.Model}
 		index, found := indexes[key]
 		if !found {
 			index = len(result)
