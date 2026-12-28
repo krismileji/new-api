@@ -1,8 +1,10 @@
 package model
 
 import (
+	"context"
 	"errors"
 	"math"
+	"strconv"
 
 	"github.com/QuantumNous/new-api/common"
 
@@ -10,6 +12,7 @@ import (
 )
 
 const channelMonitorStatusRevisionKey = "channel_monitor_status_revision"
+const channelMonitorManualRefreshKey = "channel_monitor_manual_refresh"
 const ChannelMonitorStatusReasonCodeKey = "channel_monitor_reason_code"
 const ChannelMonitorReasonUpdateFailure = "upstream_update_failed"
 const ChannelMonitorReasonLowBalance = "low_balance"
@@ -26,6 +29,9 @@ type ChannelMonitorStatusSnapshot struct {
 type ChannelMonitorRecoveryMetrics struct {
 	Ratio   float64
 	Balance *float64
+	// An update-failure recovery also consumes the failure streak. Recheck
+	// successful metrics under the same lock as the status transition.
+	UpdateFailure bool
 }
 
 func CaptureChannelMonitorStatus(channel *Channel) ChannelMonitorStatusSnapshot {
@@ -55,7 +61,55 @@ func markChannelStatusTransition(channel *Channel) {
 	info := channel.GetOtherInfo()
 	info[channelMonitorStatusRevisionKey] = common.GetUUID()
 	delete(info, ChannelMonitorStatusReasonCodeKey)
+	delete(info, channelMonitorManualRefreshKey)
 	channel.SetOtherInfo(info)
+}
+
+// RecordChannelMonitorManualRefresh pairs successful row actions for the same
+// disable event and upstream configuration. Metric timestamps only have second
+// precision and can also describe a success in the round that disabled us.
+func RecordChannelMonitorManualRefresh(ctx context.Context, channel *Channel, revision int64, ratio bool) (complete bool, err error) {
+	expected := CaptureChannelMonitorStatus(channel)
+	if expected.Status != common.ChannelStatusAutoDisabled {
+		return false, nil
+	}
+	err = DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var locked Channel
+		if err := lockForUpdate(tx).Select("id", "status", "other_info").First(&locked, channel.Id).Error; err != nil {
+			return err
+		}
+		if CaptureChannelMonitorStatus(&locked) != expected {
+			return nil
+		}
+		var monitor ChannelRatioMonitor
+		if err := lockForUpdate(tx).Select("upstream_revision").Where("channel_id = ?", channel.Id).First(&monitor).Error; err != nil {
+			return err
+		}
+		if monitor.UpstreamRevision != revision {
+			return nil
+		}
+		info := locked.GetOtherInfo()
+		prefix := expected.Revision + "/" + strconv.FormatInt(revision, 10) + "/"
+		metric, other := "balance", "ratio"
+		if ratio {
+			metric, other = other, metric
+		}
+		previous, _ := info[channelMonitorManualRefreshKey].(string)
+		complete = previous == prefix+other || previous == prefix+"both"
+		if complete {
+			metric = "both"
+		}
+		if previous == prefix+metric {
+			return nil
+		}
+		info[channelMonitorManualRefreshKey] = prefix + metric
+		raw, err := common.Marshal(info)
+		if err != nil {
+			return err
+		}
+		return tx.Model(&locked).Update("other_info", string(raw)).Error
+	})
+	return complete, err
 }
 
 func updateChannelStatusesByTag(tag string, status int) error {
@@ -78,6 +132,7 @@ func updateChannelStatusesByTag(tag string, status int) error {
 			}
 			info := channel.GetOtherInfo()
 			info["status_reason"] = "管理员标签批量操作"
+			delete(info, channelMonitorManualRefreshKey)
 			delete(info, ChannelMonitorStatusReasonCodeKey)
 			info["status_time"] = common.GetTimestamp()
 			info[channelMonitorStatusRevisionKey] = common.GetUUID()
@@ -193,7 +248,8 @@ func updateChannelMonitorStatusIfCurrent(
 		if expectedRevision != nil {
 			var monitor ChannelRatioMonitor
 			findErr = lockForUpdate(tx).
-				Select("channel_id", "upstream_revision", "ratio", "upstream_balance").
+				Select("channel_id", "upstream_revision", "ratio", "upstream_balance", "upstream_ratio_sync_disabled",
+					"last_fetch_status", "last_fetch_error", "last_balance_error").
 				Where("channel_id = ?", channelId).
 				First(&monitor).Error
 			if errors.Is(findErr, gorm.ErrRecordNotFound) {
@@ -213,6 +269,14 @@ func updateChannelMonitorStatusIfCurrent(
 				}
 				if metrics.Balance != nil && (monitor.UpstreamBalance == nil || *monitor.UpstreamBalance != *metrics.Balance) {
 					return nil
+				}
+				if metrics.UpdateFailure {
+					if !monitor.UpstreamRatioSyncDisabled && (monitor.LastFetchStatus != ChannelRatioFetchStatusSucceeded || monitor.LastFetchError != "") {
+						return nil
+					}
+					if metrics.Balance != nil && monitor.LastBalanceError != "" {
+						return nil
+					}
 				}
 			}
 		}
@@ -238,6 +302,7 @@ func updateChannelMonitorStatusIfCurrent(
 
 		info := channel.GetOtherInfo()
 		info["status_reason"] = reason
+		delete(info, channelMonitorManualRefreshKey)
 		delete(info, ChannelMonitorStatusReasonCodeKey)
 		if status == common.ChannelStatusAutoDisabled && len(reasonCode) > 0 {
 			info[ChannelMonitorStatusReasonCodeKey] = reasonCode[0]
@@ -264,6 +329,14 @@ func updateChannelMonitorStatusIfCurrent(
 		}
 		if err := reapplyChannelSmartScheduleRoutePrimariesTx(tx, pools); err != nil {
 			return err
+		}
+		if metrics := expected.RecoveryMetrics; metrics != nil && metrics.UpdateFailure && status == common.ChannelStatusEnabled {
+			// A successful manual refresh must not carry three old failures
+			// into the next scheduled update.
+			if err := tx.Model(&ChannelRatioMonitor{}).Where("channel_id = ? AND sync_failure_rounds > 0", channelId).
+				Update("sync_failure_rounds", 0).Error; err != nil {
+				return err
+			}
 		}
 		channel.Status = status
 		channel.OtherInfo = string(encodedInfo)

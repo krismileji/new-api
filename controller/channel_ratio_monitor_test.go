@@ -3861,6 +3861,164 @@ func TestFetchChannelMonitorUpstreamBalanceRecordsSnapshotAndAutoDisables(t *tes
 	assert.False(t, ability.Enabled)
 }
 
+func TestChannelMonitorManualUpdateRecovery(t *testing.T) {
+	const groupRatios = `{"vip":1}`
+	useChannelMonitorOptionMap(t, map[string]string{
+		"GroupRatio": groupRatios, channelMonitorAutoDisableOnUpdateFailureOption: "true",
+	})
+	originalRatios := ratio_setting.GroupRatio2JSONString()
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(groupRatios))
+	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(originalRatios)) })
+	disableChannelMonitorSSRFProtection(t)
+
+	for _, engine := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(engine, func(t *testing.T) {
+			db := setupChannelMonitorBalanceSafetyDB(t, engine)
+			for index, test := range []struct {
+				name         string
+				updates      []string
+				manual       bool
+				otherReason  bool
+				noEstimate   bool
+				lowBalance   bool
+				overCost     bool
+				lastGroup    bool
+				sameSecond   bool
+				newConfig    bool
+				wantRecovery bool
+			}{
+				{name: "failed balance needs refresh", updates: []string{"ratio", "balance"}, wantRecovery: true},
+				{name: "ratio predates disable", updates: []string{"balance", "ratio"}, wantRecovery: true},
+				{name: "previous success shares disable timestamp", updates: []string{"balance", "ratio"}, sameSecond: true, wantRecovery: true},
+				{name: "both refreshed under new configuration", updates: []string{"balance", "ratio"}, newConfig: true, wantRecovery: true},
+				{name: "ratio only", updates: []string{"ratio"}, wantRecovery: true},
+				{name: "balance only", updates: []string{"balance"}, wantRecovery: true},
+				{name: "manual disable", updates: []string{"ratio"}, manual: true},
+				{name: "unrelated system disable", updates: []string{"balance"}, otherReason: true},
+				{name: "balance estimate unavailable", updates: []string{"balance"}, noEstimate: true},
+				{name: "balance below threshold", updates: []string{"balance"}, lowBalance: true},
+				{name: "cost policy blocks recovery", updates: []string{"ratio"}, overCost: true},
+				{name: "cannot remove last group", updates: []string{"ratio"}, lastGroup: true},
+			} {
+				t.Run(test.name, func(t *testing.T) {
+					if test.noEstimate {
+						previous := common.RedisEnabled
+						common.RedisEnabled = false
+						t.Cleanup(func() { common.RedisEnabled = previous })
+					}
+					var ratioRequests, balanceRequests atomic.Int32
+					server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						w.Header().Set("Content-Type", "application/json")
+						switch r.URL.Path {
+						case "/api/user/self/groups":
+							ratioRequests.Add(1)
+							_, _ = w.Write([]byte(`{"success":true,"data":{"vip":{"ratio":1.25}}}`))
+						case "/api/user/self":
+							balanceRequests.Add(1)
+							_, _ = w.Write([]byte(`{"success":true,"data":{"quota":500}}`))
+						case "/api/status":
+							_, _ = w.Write([]byte(`{"success":true,"data":{"quota_per_unit":100}}`))
+						default:
+							http.NotFound(w, r)
+						}
+					}))
+					defer server.Close()
+
+					id := index + 1
+					disabledAt := common.GetTimestamp() - 60
+					channel := model.Channel{Id: id, Name: test.name, Group: "vip", Models: "model-a", Status: common.ChannelStatusAutoDisabled}
+					reason := channelMonitorUpdateFailureDisableReason
+					if test.manual {
+						channel.Status = common.ChannelStatusManuallyDisabled
+						reason = "管理员手动禁用"
+					} else if test.otherReason {
+						reason = "其他系统禁用原因"
+					}
+					channel.SetOtherInfo(map[string]any{"status_reason": reason, "status_time": disabledAt})
+					require.NoError(t, db.Create(&channel).Error)
+					require.NoError(t, db.Create(&model.Ability{ChannelId: id, Group: "vip", Model: "model-a", Enabled: false}).Error)
+					monitor := model.ChannelRatioMonitor{
+						ChannelId: id, UpstreamType: service.NewAPIUpstreamType, UpstreamBaseURL: server.URL,
+						UpstreamGroup: "vip", UpstreamAuthType: service.NewAPIUpstreamAuthUser,
+						UpstreamUserId: 42, UpstreamAccessToken: "dashboard-token",
+						UpstreamRevision: 1, SyncFailureRoundsRevision: 1, SyncFailureRounds: 3,
+						Ratio: 0.8, UpdatedTime: disabledAt - 1, LastFetchTime: disabledAt - 1,
+						LastFetchStatus: model.ChannelRatioFetchStatusSucceeded,
+						UpstreamBalance: common.GetPointer(8.0), LastBalanceTime: disabledAt - 1,
+						LastBalanceError: "余额更新超时", BalanceConsecutiveFailures: 3,
+						BalanceAutoDisableThreshold: common.GetPointer(5.0),
+						UpstreamRatioSyncDisabled:   len(test.updates) == 1 && test.updates[0] == "balance",
+						UpstreamBalanceSyncDisabled: len(test.updates) == 1 && test.updates[0] == "ratio",
+					}
+					if test.lowBalance {
+						monitor.BalanceAutoDisableThreshold = common.GetPointer(6.0)
+					}
+					if test.overCost {
+						monitor.SingleChannelAction = channelMonitorPolicyActionDisableChannel
+						monitor.MultipleChannelsAction = channelMonitorPolicyActionDisableChannel
+					}
+					if test.lastGroup {
+						require.NoError(t, db.Create(&model.Channel{Id: 9000, Name: "peer", Group: "vip", Status: common.ChannelStatusEnabled}).Error)
+						monitor.MultipleChannelsAction = channelMonitorPolicyActionRemoveFromGroup
+					}
+					if test.sameSecond {
+						monitor.LastFetchTime = disabledAt
+						monitor.UpdatedTime = disabledAt
+					}
+					if test.newConfig {
+						monitor.UpstreamRevision++
+					}
+					require.NoError(t, db.Create(&monitor).Error)
+
+					var wantRatio, wantBalance int32
+					for step, metric := range test.updates {
+						path := fmt.Sprintf("/api/channel_monitor/channel/%d/upstream", id)
+						handler := FetchChannelMonitorUpstreamRatio
+						if metric == "balance" {
+							path += "/balance"
+							handler = FetchChannelMonitorUpstreamBalance
+							wantBalance++
+						} else {
+							wantRatio++
+						}
+						ctx, recorder := newChannelMonitorControllerContext(t, http.MethodPost, path+"/fetch", nil)
+						ctx.Params = gin.Params{{Key: "id", Value: fmt.Sprint(id)}}
+						handler(ctx)
+						require.Equal(t, http.StatusOK, recorder.Code)
+						var response struct{ Success bool }
+						require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+						require.True(t, response.Success, recorder.Body.String())
+						assert.Equal(t, wantRatio, ratioRequests.Load())
+						assert.Equal(t, wantBalance, balanceRequests.Load())
+
+						stored, err := model.GetChannelById(id, true)
+						require.NoError(t, err)
+						latest, err := model.GetChannelRatioMonitor(id)
+						require.NoError(t, err)
+						var ability model.Ability
+						require.NoError(t, db.First(&ability, "channel_id = ?", id).Error)
+						recovered := test.wantRecovery && step == len(test.updates)-1
+						assert.Equal(t, recovered, ability.Enabled)
+						if recovered {
+							assert.Equal(t, common.ChannelStatusEnabled, stored.Status)
+							assert.Empty(t, stored.GetOtherInfo()["status_reason"])
+							assert.Zero(t, latest.SyncFailureRounds)
+						} else {
+							assert.Equal(t, channel.Status, stored.Status)
+							if !test.overCost {
+								assert.Equal(t, reason, stored.GetOtherInfo()["status_reason"])
+							}
+							if step < len(test.updates)-1 {
+								assert.Equal(t, 3, latest.SyncFailureRounds)
+							}
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestFetchChannelMonitorUpstreamRatioSkipsSeparateBalanceRequest(t *testing.T) {
 	db := setupChannelMonitorControllerTestDB(t)
 	useChannelMonitorOptionMap(t, map[string]string{})

@@ -1837,6 +1837,10 @@ func FetchChannelMonitorUpstreamRatio(c *gin.Context) {
 		common.ApiError(c, fmt.Errorf("上游倍率已更新，但分组策略执行失败: %w", err))
 		return
 	}
+	if err := recoverChannelMonitorAfterManualRefresh(c.Request.Context(), channel, monitor, outcome.RatioRecorded, outcome.BalanceRecorded); err != nil {
+		common.ApiError(c, fmt.Errorf("上游倍率已更新，但自动恢复渠道失败: %w", err))
+		return
+	}
 	_ = requestChannelSmartScheduleRun(c.Request.Context())
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -1950,6 +1954,10 @@ func FetchChannelMonitorUpstreamBalance(c *gin.Context) {
 			common.ApiError(c, fmt.Errorf("上游倍率已更新，但分组策略执行失败: %w", err))
 			return
 		}
+	}
+	if err := recoverChannelMonitorAfterManualRefresh(c.Request.Context(), channel, monitor, ratioRefreshed, true); err != nil {
+		common.ApiError(c, fmt.Errorf("上游余额已更新，但自动恢复渠道失败: %w", err))
+		return
 	}
 	common.ApiSuccess(c, result)
 }

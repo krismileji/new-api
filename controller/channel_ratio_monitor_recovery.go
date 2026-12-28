@@ -8,6 +8,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
 )
 
 const (
@@ -16,6 +17,113 @@ const (
 	channelMonitorBalancePolicyDisableReasonPrefix    = "渠道监控：上游余额 "
 	channelMonitorBalancePolicyDisableThresholdMarker = " 低于自动禁用阈值 "
 )
+
+func channelMonitorSupportsBalance(monitor model.ChannelRatioMonitor) bool {
+	return monitor.UpstreamType != service.NewAPIUpstreamType ||
+		monitor.UpstreamAuthType == service.NewAPIUpstreamAuthUser || monitor.UpstreamAccountID > 0
+}
+
+// Use the status observed before fetching. A later disable, even for the
+// same reason, must not be undone by this response.
+func tryRecoverChannelMonitorUpdateFailure(
+	ctx context.Context, channel *model.Channel, monitor model.ChannelRatioMonitor,
+	ratioUpdated bool, recordedBalance *float64, evaluation *channelMonitorBalanceEvaluation,
+) (bool, string, error) {
+	if !channelMonitorAutoDisabledForReason(channel, channelMonitorUpdateFailureDisableReason) {
+		return false, "", nil
+	}
+	if !monitor.UpstreamRatioSyncDisabled && !ratioUpdated {
+		return false, "未取得有效倍率", nil
+	}
+	if !monitor.UpstreamBalanceSyncDisabled && channelMonitorSupportsBalance(monitor) {
+		if recordedBalance == nil || monitor.UpstreamBalance == nil || *monitor.UpstreamBalance != *recordedBalance {
+			return false, "未取得本轮余额或余额已变更", nil
+		}
+		if monitor.BalanceAutoDisableThreshold != nil {
+			// A transient read failure or a pending reservation may have
+			// resolved since the balance was saved. Never fall back to raw funds.
+			if evaluation == nil || !evaluation.Complete {
+				current, err := evaluateChannelMonitorBalance(ctx, monitor, *recordedBalance)
+				if err != nil {
+					return false, "余额预估不可用", nil
+				}
+				evaluation = &current
+			}
+			if !evaluation.Complete {
+				reason := "余额预估不完整"
+				if evaluation.Estimate != nil && evaluation.Estimate.Reason != "" {
+					reason += "，" + evaluation.Estimate.Reason
+				}
+				return false, reason, nil
+			}
+			if !channelMonitorUpdateFailureRecovered(monitor, channel, &evaluation.EffectiveBalance) {
+				return false, "有效余额低于自动禁用阈值", nil
+			}
+		}
+	} else {
+		recordedBalance = nil
+	}
+	snapshot := model.CaptureChannelMonitorStatus(channel)
+	snapshot.RecoveryMetrics = &model.ChannelMonitorRecoveryMetrics{
+		Ratio: monitor.Ratio, Balance: recordedBalance, UpdateFailure: true,
+	}
+	changed, current, _, err := model.UpdateChannelMonitorStatusIfSnapshotRevision(
+		channel.Id, monitor.UpstreamRevision, snapshot, common.ChannelStatusEnabled, "",
+	)
+	if err != nil {
+		return false, "渠道状态更新失败", err
+	}
+	if !current || !changed {
+		return false, "渠道状态、配置或同步结果已变更", nil
+	}
+	return true, "", nil
+}
+
+// Manual refreshes query only the selected metric. A second successful
+// refresh can complete the pair, but an old value from before the failure
+// cannot be used as proof that the other endpoint has recovered.
+func recoverChannelMonitorAfterManualRefresh(ctx context.Context, channel *model.Channel, monitor model.ChannelRatioMonitor, ratioUpdated, balanceUpdated bool) error {
+	if !channelMonitorAutoDisabledForReason(channel, channelMonitorUpdateFailureDisableReason) {
+		return nil
+	}
+	needRatio := !monitor.UpstreamRatioSyncDisabled
+	needBalance := !monitor.UpstreamBalanceSyncDisabled && channelMonitorSupportsBalance(monitor)
+	if !(needRatio && ratioUpdated || needBalance && balanceUpdated) {
+		return nil
+	}
+	if needRatio && needBalance && !(ratioUpdated && balanceUpdated) {
+		complete, err := model.RecordChannelMonitorManualRefresh(ctx, channel, monitor.UpstreamRevision, ratioUpdated)
+		if err != nil || !complete {
+			return err
+		}
+	}
+	current, err := model.GetChannelRatioMonitorWithContext(ctx, channel.Id)
+	if err != nil || current.UpstreamRevision != monitor.UpstreamRevision {
+		return err
+	}
+	if needRatio && (current.LastFetchStatus != model.ChannelRatioFetchStatusSucceeded || current.LastFetchError != "") ||
+		needBalance && (current.UpstreamBalance == nil || current.LastBalanceError != "") {
+		return nil
+	}
+	// Unlike the bulk task, a manual refresh does not run a second policy
+	// pass over newly enabled channels.
+	if needRatio {
+		plan, err := channelMonitorSingleUpdatePlan(ctx, current, true)
+		if err != nil {
+			return err
+		}
+		if plan != nil && (len(plan.DisableChannelIds) > 0 || len(plan.GroupMembershipRemovals) > 0) {
+			return nil
+		}
+	}
+	enabled, _, err := tryRecoverChannelMonitorUpdateFailure(ctx, channel, current, needRatio, current.UpstreamBalance, nil)
+	if enabled {
+		service.ResetProxyClientCache()
+		model.NotifyChannelStatusProbeOverviewChanged()
+		_ = requestChannelSmartScheduleRun(ctx)
+	}
+	return err
+}
 
 func channelMonitorUpdateFailureRecovered(
 	monitor model.ChannelRatioMonitor,

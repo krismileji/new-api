@@ -732,24 +732,30 @@ func collectChannelRatioMonitorRound(ctx context.Context, reportProgress func(pr
 			taskErr = err
 		}
 	}
+	var firstRecoveryErr error
 	var monitorWorkers sync.WaitGroup
 	for _, monitor := range configured {
 		monitorWorkers.Go(func() {
 			if monitor.UpstreamAccountID > 0 {
 				defer round.finishChannel(upstreamAccountRoundKey(monitor))
 			}
-			if taskID > 0 && monitor.LastSyncRoundTaskID >= taskID {
-				reportChannelProgress()
-				return
-			}
 			if errors.Is(context.Cause(ctx), context.Canceled) {
 				recordTaskError(context.Cause(ctx))
 				return
 			}
-			if monitor.UpstreamRatioSyncDisabled && monitor.UpstreamBalanceSyncDisabled {
+			var skipReason string
+			switch {
+			case taskID > 0 && monitor.LastSyncRoundTaskID > taskID:
+				skipReason = fmt.Sprintf("任务编号回退，本轮编号 %d 小于已处理的编号 %d", taskID, monitor.LastSyncRoundTaskID)
+			case taskID > 0 && monitor.LastSyncRoundTaskID == taskID:
+				skipReason = fmt.Sprintf("任务编号 %d 已处理，跳过重复同步", taskID)
+			case monitor.UpstreamRatioSyncDisabled && monitor.UpstreamBalanceSyncDisabled:
+				skipReason = "倍率和余额同步均已禁用"
+			}
+			if skipReason != "" {
 				channelName := ""
 				channelRemark := ""
-				if channel, lookupErr := model.GetChannelById(monitor.ChannelId, true); lookupErr == nil {
+				if channel, lookupErr := model.GetChannelForMonitorWithContext(ctx, monitor.ChannelId); lookupErr == nil {
 					channelName = channel.Name
 					if channel.Remark != nil {
 						channelRemark = strings.TrimSpace(*channel.Remark)
@@ -761,7 +767,7 @@ func collectChannelRatioMonitorRound(ctx context.Context, reportProgress func(pr
 					ChannelId:     monitor.ChannelId,
 					ChannelName:   channelName,
 					ChannelRemark: channelRemark,
-					Reason:        "倍率和余额同步均已禁用",
+					Reason:        skipReason,
 				})
 				stateMu.Unlock()
 				reportChannelProgress()
@@ -769,9 +775,7 @@ func collectChannelRatioMonitorRound(ctx context.Context, reportProgress func(pr
 			}
 			ratioAutoFetchEnabled := !monitor.UpstreamRatioSyncDisabled &&
 				!channelRatioMonitorFailureLimitReached(monitor.ConsecutiveFailures, failureStopLimit)
-			balanceSupported := monitor.UpstreamType != service.NewAPIUpstreamType ||
-				monitor.UpstreamAuthType == service.NewAPIUpstreamAuthUser || monitor.UpstreamAccountID > 0
-			balanceAutoFetchEnabled := balanceSupported && !monitor.UpstreamBalanceSyncDisabled &&
+			balanceAutoFetchEnabled := channelMonitorSupportsBalance(monitor) && !monitor.UpstreamBalanceSyncDisabled &&
 				!channelRatioMonitorFailureLimitReached(monitor.BalanceConsecutiveFailures, failureStopLimit)
 			stoppedSyncFailureType, stoppedSyncFailure := channelRatioMonitorStoppedSyncFailure(
 				monitor,
@@ -879,7 +883,6 @@ func collectChannelRatioMonitorRound(ctx context.Context, reportProgress func(pr
 			previousRatio := monitor.Ratio
 			var recordedBalance *float64
 			var balanceEvaluation *channelMonitorBalanceEvaluation
-			var effectiveBalanceForRecovery *float64
 			var balanceFetchFailure error
 			balanceBelowAutoDisableThreshold := false
 			balanceEstimateIncomplete := false
@@ -1107,7 +1110,6 @@ func collectChannelRatioMonitorRound(ctx context.Context, reportProgress func(pr
 					estimatedConsumption = balanceEvaluation.EstimatedConsumption
 					balanceEstimateIncomplete = !balanceEvaluation.Complete
 				}
-				effectiveBalanceForRecovery = &effectiveBalance
 				balanceBelowAutoDisableThreshold = monitor.BalanceAutoDisableThreshold != nil &&
 					effectiveBalance < *monitor.BalanceAutoDisableThreshold
 				balanceWarning := monitor.BalanceWarningThreshold != nil &&
@@ -1218,34 +1220,42 @@ func collectChannelRatioMonitorRound(ctx context.Context, reportProgress func(pr
 					summary.RecoveredAfterRetry++
 				}
 				stateMu.Unlock()
-				syncRecovered := balanceFetchFailure == nil && (monitor.UpstreamRatioSyncDisabled || ratioUpdated) &&
-					(!balanceSupported || monitor.UpstreamBalanceSyncDisabled || recordedBalance != nil)
-				if syncRecovered && !balanceEstimateIncomplete && channelMonitorUpdateFailureRecovered(monitor, channel, effectiveBalanceForRecovery) {
-					recoveryChannel, recoveryErr := model.GetChannelById(channel.Id, true)
-					if recoveryErr != nil {
-						logger.LogWarn(ctx, fmt.Sprintf("channel ratio monitor: channel_id=%d recovery status lookup failed: %v", channel.Id, recoveryErr))
-					} else if channelMonitorUpdateFailureRecovered(monitor, recoveryChannel, effectiveBalanceForRecovery) {
-						enabled, revisionCurrent, _, enableErr := model.UpdateChannelMonitorStatusIfSnapshotRevision(
-							channel.Id,
-							monitor.UpstreamRevision,
-							model.CaptureChannelMonitorStatus(recoveryChannel),
-							common.ChannelStatusEnabled,
-							"",
+				if balanceFetchFailure == nil && channelMonitorAutoDisabledForReason(channel, channelMonitorUpdateFailureDisableReason) {
+					var enabled bool
+					var reason string
+					var recoveryErr error
+					switch {
+					case recordErr != nil:
+						reason = "本轮同步结果写入失败"
+					case !roundRecorded:
+						reason = "配置已变更或本轮同步结果已过期"
+					default:
+						enabled, reason, recoveryErr = tryRecoverChannelMonitorUpdateFailure(
+							ctx, channel, latestMonitor, ratioUpdated, recordedBalance, balanceEvaluation,
 						)
-						if enableErr != nil {
-							logger.LogWarn(ctx, fmt.Sprintf("channel ratio monitor: channel_id=%d automatic recovery failed: %v", channel.Id, enableErr))
-						}
-						if !revisionCurrent {
-							enabled = false
-						}
-						if enabled {
-							channel.Status = common.ChannelStatusEnabled
-							stateMu.Lock()
-							summary.ChannelsEnabled++
-							channelStatusChanged = true
-							stateMu.Unlock()
+					}
+					if recoveryErr != nil {
+						logger.LogWarn(ctx, fmt.Sprintf("channel ratio monitor: channel_id=%d automatic recovery failed: %v", channel.Id, recoveryErr))
+						if reason == "" {
+							reason = "渠道状态更新失败"
 						}
 					}
+					stateMu.Lock()
+					if recoveryErr != nil && firstRecoveryErr == nil {
+						firstRecoveryErr = fmt.Errorf("渠道 %d 自动恢复失败：%w", channel.Id, recoveryErr)
+					}
+					if enabled && recoveryErr == nil {
+						channel.Status = common.ChannelStatusEnabled
+						summary.ChannelsEnabled++
+						channelStatusChanged = true
+					} else if reason != "" {
+						summary.Skipped++
+						summary.recordSkippedChannel(channelRatioMonitorTaskSkipped{
+							ChannelId: channel.Id, ChannelName: channel.Name, ChannelRemark: channelRemark,
+							Reason: "已同步，跳过恢复：" + reason,
+						})
+					}
+					stateMu.Unlock()
 				}
 				var recoveryMetrics *model.ChannelMonitorRecoveryMetrics
 				if monitor.UpstreamAccountID > 0 {
@@ -1358,6 +1368,15 @@ func collectChannelRatioMonitorRound(ctx context.Context, reportProgress func(pr
 		})
 	}
 	monitorWorkers.Wait()
+	// Never use a newly restored concurrency registry to infer that this
+	// round was idle. The next query must observe both lease boundaries.
+	if common.RedisEnabled && ctx.Err() == nil && slices.ContainsFunc(configured, func(m model.ChannelRatioMonitor) bool {
+		return !m.UpstreamBalanceSyncDisabled && m.BalanceAutoDisableThreshold != nil
+	}) {
+		if err := service.EnsureChannelBalanceConcurrencyReady(ctx); err != nil {
+			logger.LogWarn(ctx, fmt.Sprintf("channel ratio monitor: cannot initialize balance coverage: %v", err))
+		}
+	}
 	roundTimedOut := errors.Is(context.Cause(ctx), context.DeadlineExceeded)
 	if taskErr != nil && !roundTimedOut {
 		return summary, taskErr
@@ -1365,6 +1384,8 @@ func collectChannelRatioMonitorRound(ctx context.Context, reportProgress func(pr
 	if err := ctx.Err(); err != nil && !roundTimedOut {
 		return summary, err
 	}
+	// A failed recovery must not prevent policy checks for the other channels.
+	taskErr = errors.Join(taskErr, firstRecoveryErr)
 	// Give fresh-ratio policies a grace period beyond the round deadline,
 	// including when the deadline expires during policy writes.
 	policyTimeout := 5 * time.Second

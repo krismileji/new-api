@@ -302,6 +302,24 @@ func GetChannelBalanceEstimate(ctx context.Context, config ChannelBalanceConfig)
 	return decodeChannelBalanceEstimate(raw)
 }
 
+// EnsureChannelBalanceConcurrencyReady lets an idle installation recover after
+// a Redis restart without waiting for a user request to load the limits.
+// The balance sync still checks live leases on both sides of the request.
+func EnsureChannelBalanceConcurrencyReady(ctx context.Context) error {
+	client := common.RedisMonitorWriteClient()
+	if !common.RedisEnabled || client == nil || common.RDB == nil {
+		return ErrChannelBalanceUnavailable
+	}
+	loaded, err := client.HGet(ctx, channelConcurrencyRedisConfigKey, channelConcurrencyRedisLoadedField).Result()
+	if err != nil && !errors.Is(err, redis.Nil) {
+		return err
+	}
+	if loaded == "1" {
+		return nil
+	}
+	return ReloadChannelConcurrencyLimits(ctx)
+}
+
 // After lost Redis state, only a confirmed idle interval can establish that
 // no older, untracked transport remains. Do not infer this from a missing key
 // alone: the existing concurrency runtime must also have initialized.

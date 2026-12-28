@@ -659,3 +659,86 @@ func TestCostRatioRecoverySkipsStaleMonitorRevision(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, common.ChannelStatusAutoDisabled, storedChannel.Status)
 }
+
+func TestChannelRatioMonitorRoundReportsSkippedRecovery(t *testing.T) {
+	for _, engine := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(engine, func(t *testing.T) {
+			db := setupChannelMonitorBalanceSafetyDB(t, engine)
+			useChannelMonitorOptionMap(t, map[string]string{channelMonitorAutoDisableOnUpdateFailureOption: "true"})
+			disableChannelMonitorSSRFProtection(t)
+			channel := model.Channel{Id: 17, Name: "恢复检查", Status: common.ChannelStatusAutoDisabled}
+			channel.SetOtherInfo(map[string]any{
+				model.ChannelMonitorStatusReasonCodeKey: model.ChannelMonitorReasonUpdateFailure,
+				"status_reason":                         channelMonitorUpdateFailureDisableReason,
+			})
+			require.NoError(t, db.Create(&channel).Error)
+			custom, err := service.MarshalChannelMonitorCustomUpstreamConfig(service.ChannelMonitorCustomUpstreamConfig{
+				Ratio:   service.ChannelMonitorCustomMetricConfig{Source: service.ChannelMonitorCustomSourceFixed, FixedValue: common.GetPointer(1.0)},
+				Balance: service.ChannelMonitorCustomMetricConfig{Source: service.ChannelMonitorCustomSourceFixed, FixedValue: common.GetPointer(5.0)},
+			})
+			require.NoError(t, err)
+			monitor := model.ChannelRatioMonitor{
+				ChannelId: channel.Id, LastSyncRoundTaskID: 10, SyncFailureRounds: 3,
+				UpstreamType: service.CustomUpstreamType, UpstreamBaseURL: "https://custom.example",
+				UpstreamAuthType: service.CustomUpstreamAuthType, CustomUpstreamConfig: custom,
+				UpstreamRatioSyncDisabled: true, BalanceAutoDisableThreshold: common.GetPointer(5.0),
+			}
+			require.NoError(t, db.Create(&monitor).Error)
+			for _, test := range []struct {
+				id     int64
+				reason string
+			}{{9, "任务编号回退"}, {10, "跳过重复同步"}} {
+				summary, err := collectChannelRatioMonitorRound(t.Context(), nil, test.id)
+				require.NoError(t, err)
+				assert.Zero(t, summary.BalanceUpdated)
+				assert.Equal(t, 1, summary.Skipped)
+				require.Len(t, summary.SkippedChannels, 1)
+				assert.Equal(t, channel.Name, summary.SkippedChannels[0].ChannelName)
+				assert.Contains(t, summary.SkippedChannels[0].Reason, test.reason)
+			}
+			previous, err := model.GetChannelRatioMonitor(channel.Id)
+			require.NoError(t, err)
+			assert.Equal(t, 3, previous.SyncFailureRounds)
+			assert.Nil(t, previous.UpstreamBalance)
+
+			// Lost Redis state is not proof of an idle channel. Only a new
+			// balance query after initialization can establish coverage.
+			require.NoError(t, common.RDB.HDel(t.Context(), "channelConcurrency:v1:limits", "__loaded").Err())
+			require.False(t, service.ChannelBalanceHasIdleRequestCoverage(t.Context(), channel.Id))
+			summary, err := collectChannelRatioMonitorRound(t.Context(), nil, 11)
+			require.NoError(t, err)
+			assert.Equal(t, 1, summary.BalanceUpdated)
+			assert.Zero(t, summary.ChannelsEnabled)
+			assert.Equal(t, 1, summary.Skipped)
+			require.Len(t, summary.SkippedChannels, 1)
+			assert.Contains(t, summary.SkippedChannels[0].Reason, "已同步，跳过恢复：余额预估不完整")
+			assert.Contains(t, summary.SkippedChannels[0].Reason, "请求覆盖不完整")
+			lease, err := service.AcquireChannelBalanceProbeLease(t.Context(), channel.Id)
+			require.NoError(t, err)
+			require.NotNil(t, lease)
+			t.Cleanup(lease.Release)
+			summary, err = collectChannelRatioMonitorRound(t.Context(), nil, 12)
+			require.NoError(t, err)
+			assert.Zero(t, summary.ChannelsEnabled)
+			require.Len(t, summary.SkippedChannels, 1)
+			assert.Contains(t, summary.SkippedChannels[0].Reason, "请求覆盖不完整")
+			lease.Release()
+			require.True(t, service.ChannelBalanceHasIdleRequestCoverage(t.Context(), channel.Id))
+
+			require.NoError(t, db.Model(&monitor).Updates(map[string]any{"balance_auto_disable_threshold": 6.0, "upstream_revision": 1}).Error)
+			summary, err = collectChannelRatioMonitorRound(t.Context(), nil, 13)
+			require.NoError(t, err)
+			assert.Zero(t, summary.ChannelsEnabled)
+			require.Len(t, summary.SkippedChannels, 1)
+			assert.Contains(t, summary.SkippedChannels[0].Reason, "已同步，跳过恢复：有效余额低于自动禁用阈值")
+			require.NoError(t, db.Model(&monitor).Updates(map[string]any{"balance_auto_disable_threshold": 5.0, "upstream_revision": 2}).Error)
+			summary, err = collectChannelRatioMonitorRound(t.Context(), nil, 14)
+			require.NoError(t, err)
+			assert.Equal(t, 1, summary.ChannelsEnabled)
+			assert.Empty(t, summary.SkippedChannels)
+			stored, err := model.GetChannelById(channel.Id, true)
+			require.NoError(t, err)
+			assert.Equal(t, common.ChannelStatusEnabled, stored.Status)
+		})
+	}
+}

@@ -100,19 +100,38 @@ func collectChannelMonitorPolicyMembers(
 // stored ratios may be stale, while the planner still has enough channel
 // status and membership information to evaluate disable/remove actions.
 func applyChannelMonitorRatioPolicy(ctx context.Context, monitor model.ChannelRatioMonitor) error {
+	plan, err := channelMonitorSingleUpdatePlan(ctx, monitor, false)
+	if err != nil || plan == nil {
+		return err
+	}
+	_, _, _, _, err = applyChannelMonitorPolicyPlan(ctx, *plan)
+	return err
+}
+
+// Include the disabled channel in a recovery preview so that the same
+// single-channel, multi-channel and last-group rules apply before re-enabling.
+func channelMonitorSingleUpdatePlan(ctx context.Context, monitor model.ChannelRatioMonitor, recovering bool) (*channelMonitorPolicyPlan, error) {
 	if monitor.UpdatedTime <= 0 ||
 		(normalizeChannelMonitorPolicyAction(monitor.SingleChannelAction) == channelMonitorPolicyActionNone &&
 			normalizeChannelMonitorPolicyAction(monitor.MultipleChannelsAction) == channelMonitorPolicyActionNone) {
-		return nil
+		return nil, nil
 	}
 
 	costRatio, _, err := channelMonitorCostRatioFromModel(monitor, monitor.Ratio)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	channels, err := model.GetAllChannelsForMonitor()
+	channels, err := model.GetAllChannelsForMonitorWithContext(ctx)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	if recovering {
+		for _, candidate := range channels {
+			if candidate.Id == monitor.ChannelId {
+				candidate.Status = common.ChannelStatusEnabled
+				break
+			}
+		}
 	}
 	plan := planChannelMonitorPolicyActions(
 		channels,
@@ -127,8 +146,7 @@ func applyChannelMonitorRatioPolicy(ctx context.Context, monitor model.ChannelRa
 		ratio_setting.GetGroupRatioCopy(),
 		getChannelMonitorGroupCoefficients(),
 	)
-	_, _, _, _, err = applyChannelMonitorPolicyPlan(ctx, plan)
-	return err
+	return &plan, nil
 }
 
 func planChannelMonitorPolicyActions(
