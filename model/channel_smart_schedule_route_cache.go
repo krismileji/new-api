@@ -384,9 +384,10 @@ func getRandomSatisfiedChannelByAbilityWithTrafficPolicy(
 	}
 	selectionModelName := modelName
 	managedPool := trafficPolicy != nil && trafficPolicy.managesPool(group, selectionModelName)
+	selectedOptions := options.forPool(selectionModelName)
 	routes := prepareChannelSmartScheduleCachedRoutes(
 		channelSmartScheduleRouteCache[group][selectionModelName], group, selectionModelName,
-		modelName, requestPath, options, trafficPolicy, retry > 0, managedPool,
+		modelName, requestPath, selectedOptions, trafficPolicy, retry > 0, managedPool,
 	)
 	if len(routes) == 0 {
 		normalizedModel := ratio_setting.RoutingMatchModelName(modelName)
@@ -394,9 +395,10 @@ func getRandomSatisfiedChannelByAbilityWithTrafficPolicy(
 		if normalizedModel != "" && normalizedModel != modelName && !trafficPolicy.strictFixedModel(group, modelName) {
 			selectionModelName = normalizedModel
 			managedPool = trafficPolicy.managesPool(group, selectionModelName)
+			selectedOptions = options.forPool(selectionModelName)
 			routes = prepareChannelSmartScheduleCachedRoutes(
 				channelSmartScheduleRouteCache[group][selectionModelName], group, selectionModelName,
-				modelName, requestPath, options, trafficPolicy, retry > 0, managedPool,
+				modelName, requestPath, selectedOptions, trafficPolicy, retry > 0, managedPool,
 			)
 		}
 		if len(routes) == 0 && retry <= 0 && !options.smartScheduleDegradedFallback && (exactManaged || managedPool) {
@@ -458,7 +460,7 @@ func getRandomSatisfiedChannelByAbilityWithTrafficPolicy(
 	if managedPool {
 		source = "smart_schedule"
 	}
-	recordChannelRoutingDecision(options, *selectedRoute, channelId, group, selectionModelName, source, true, nil)
+	recordChannelRoutingDecision(selectedOptions, *selectedRoute, channelId, group, selectionModelName, source, true, nil)
 	return channel, true, nil
 }
 

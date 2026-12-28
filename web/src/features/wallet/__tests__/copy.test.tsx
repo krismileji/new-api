@@ -23,6 +23,11 @@ import { beforeEach, expect, it, vi } from 'vitest'
 
 import { BillingHistoryDialog } from '@/features/wallet/components/dialogs/billing-history-dialog'
 import en from '@/i18n/locales/en.json'
+import fr from '@/i18n/locales/fr.json'
+import ja from '@/i18n/locales/ja.json'
+import ru from '@/i18n/locales/ru.json'
+import viLocale from '@/i18n/locales/vi.json'
+import zhTW from '@/i18n/locales/zh-TW.json'
 import zh from '@/i18n/locales/zh.json'
 import { api } from '@/lib/api'
 import {
@@ -30,6 +35,7 @@ import {
   useSystemConfigStore,
 } from '@/stores/system-config-store'
 
+import { PaymentConfirmDialog } from '../components/dialogs/payment-confirm-dialog'
 import { RechargeFormCard } from '../components/recharge-form-card'
 
 const i18n = createInstance()
@@ -39,7 +45,7 @@ beforeEach(async () => {
     lng: 'zh',
     fallbackLng: false,
     nsSeparator: false,
-    resources: { en, zh },
+    resources: { en, zh, zhCN: zh, zhTW, fr, ru, ja, vi: viLocale },
     interpolation: { escapeValue: false },
   })
 })
@@ -116,6 +122,49 @@ it('shows the credited token quantity after the conversion rate changes', async 
   )
   await screen.findByText('fractional-order')
   expect(screen.getByText('750000')).toBeVisible()
+})
+
+it('keeps the requested token quantity separate from the Stripe charge across languages', async ({
+  onTestFinished,
+}) => {
+  const previous = useSystemConfigStore.getState().config
+  onTestFinished(() => useSystemConfigStore.getState().setConfig(previous))
+  useSystemConfigStore.getState().setConfig({
+    currency: {
+      ...DEFAULT_CURRENCY_CONFIG,
+      quotaDisplayType: 'TOKENS',
+      usdExchangeRate: 7.3,
+    },
+  })
+  render(
+    <I18nextProvider i18n={i18n}>
+      <PaymentConfirmDialog
+        open
+        onOpenChange={vi.fn()}
+        onConfirm={vi.fn()}
+        topupAmount={750000}
+        paymentAmount={1.5}
+        usdExchangeRate={7.3}
+        paymentMethod={{ type: 'stripe', name: 'Stripe' }}
+        calculating={false}
+        processing={false}
+      />
+    </I18nextProvider>
+  )
+  for (const [language, unit] of [
+    ['zhCN', 'token'],
+    ['zhTW', 'token'],
+    ['fr', 'jetons'],
+    ['ru', 'токенов'],
+    ['ja', 'トークン'],
+    ['vi', 'token'],
+    ['en', 'tokens'],
+    ['invalid_locale', 'tokens'],
+  ]) {
+    await act(() => i18n.changeLanguage(language))
+    expect(screen.getByText(`750000 ${unit}`)).toBeVisible()
+  }
+  expect(screen.getByText('1.5')).toBeVisible()
 })
 
 it.each([

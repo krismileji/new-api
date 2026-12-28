@@ -329,7 +329,12 @@ func startChannelRateLimitCooldownUntilIfControlRevision(
 	requireRedis bool,
 	stabilityBridge bool,
 ) (accepted bool, resultErr error) {
-	modelName = ratio_setting.FormatMatchingModelName(strings.TrimSpace(modelName))
+	// A bridge covers the pool whose protection is propagating. Only a
+	// provider 429 is shared by every budget variant of the same model.
+	modelName = strings.TrimSpace(modelName)
+	if !stabilityBridge {
+		modelName = ratio_setting.FormatMatchingModelName(modelName)
+	}
 	expectedControlRevision = strings.TrimSpace(expectedControlRevision)
 	if channelId <= 0 || modelName == "" || requestedUntil <= 0 || eventSequence < 0 {
 		return false, nil
@@ -742,7 +747,8 @@ func ChannelRateLimitCooldownUntil(channelId int, modelName string) int64 {
 }
 
 func channelRateLimitCooldownUntil(channelId int, modelName string, includeStabilityBridge bool) int64 {
-	modelName = ratio_setting.FormatMatchingModelName(strings.TrimSpace(modelName))
+	poolModel := strings.TrimSpace(modelName)
+	modelName = ratio_setting.FormatMatchingModelName(poolModel)
 	if channelId <= 0 || modelName == "" {
 		return 0
 	}
@@ -753,6 +759,7 @@ func channelRateLimitCooldownUntil(channelId int, modelName string, includeStabi
 	snapshot := loadChannelRateLimitCooldownSnapshot()
 	entry := snapshot.untilByRoute[key]
 	if includeStabilityBridge {
+		key.modelName = poolModel
 		key.stabilityBridge = true
 		bridge := snapshot.untilByRoute[key]
 		if bridge.revision == controlRevision && (entry.revision != controlRevision || bridge.until > entry.until) {
@@ -856,6 +863,9 @@ func (snapshot ChannelRateLimitMonitorSnapshot) CooldownExclusions(routes []mode
 		var ids []int
 		for id, windows := range snapshot.cooldowns {
 			cooling := slices.ContainsFunc(windows, func(window channelRateLimitWindow) bool {
+				if window.key.stabilityBridge {
+					return window.key.modelName == route.Model
+				}
 				return channelRateLimitCooldownModelMatches(modelName, window.key.modelName)
 			})
 			if cooling && snapshot.bypassUntil(id, modelName) == 0 {
@@ -883,7 +893,8 @@ func (snapshot ChannelRateLimitMonitorSnapshot) RouteTimes(channelID int, modelN
 }
 
 func channelRateLimitCooldownUntilMatching(channelId int, modelName string, includeStabilityBridge bool) int64 {
-	modelName = ratio_setting.FormatMatchingModelName(strings.TrimSpace(modelName))
+	poolModel := strings.TrimSpace(modelName)
+	modelName = ratio_setting.FormatMatchingModelName(poolModel)
 	if channelId <= 0 || modelName == "" {
 		return 0
 	}
@@ -902,16 +913,15 @@ func channelRateLimitCooldownUntilMatching(channelId int, modelName string, incl
 		return 0
 	}
 	if !strings.HasSuffix(modelName, "*") {
-		return channelRateLimitCooldownUntil(channelId, modelName, includeStabilityBridge)
+		return channelRateLimitCooldownUntil(channelId, poolModel, includeStabilityBridge)
 	}
 	ensureChannelRateLimitCooldownRedisSync()
-	prefix := strings.TrimSuffix(modelName, "*")
 	now := common.GetTimestamp()
 	controlRevision := channelRateLimitCooldownControlRevision()
 	latestUntil := int64(0)
 	for key, entry := range loadChannelRateLimitCooldownSnapshot().untilByRoute {
-		if key.channelId != channelId || entry.revision != controlRevision || entry.until <= now ||
-			!strings.HasPrefix(key.modelName, prefix) || (key.stabilityBridge && !includeStabilityBridge) {
+		if entry.revision != controlRevision || entry.until <= now || (key.stabilityBridge && !includeStabilityBridge) ||
+			!key.matchesCooldownQuery(channelId, poolModel, modelName) {
 			continue
 		}
 		latestUntil = max(latestUntil, entry.until)
@@ -927,7 +937,8 @@ func ChannelRateLimitCooldownUntilMatchingFromRedis(
 	channelId int,
 	modelName string,
 ) (int64, error) {
-	modelName = ratio_setting.FormatMatchingModelName(strings.TrimSpace(modelName))
+	poolModel := strings.TrimSpace(modelName)
+	modelName = ratio_setting.FormatMatchingModelName(poolModel)
 	if channelId <= 0 || modelName == "" {
 		return 0, nil
 	}
@@ -1004,18 +1015,11 @@ func ChannelRateLimitCooldownUntilMatchingFromRedis(
 	if activeErr := activeCommand.Err(); activeErr != nil && !errors.Is(activeErr, redis.Nil) {
 		return 0, fmt.Errorf("读取 Redis 429 冷却路由失败: %w", activeErr)
 	}
-	prefix := strings.TrimSuffix(modelName, "*")
 	latestUntil := int64(0)
 	for _, item := range activeCommand.Val() {
 		key, ok := parseChannelRateLimitCooldownRedisMember(item.Member)
 		until := int64(item.Score)
-		if !ok || key.channelId != channelId || until <= now {
-			continue
-		}
-		if wildcard && !strings.HasPrefix(key.modelName, prefix) {
-			continue
-		}
-		if !wildcard && key.modelName != modelName {
+		if !ok || until <= now || !key.matchesCooldownQuery(channelId, poolModel, modelName) {
 			continue
 		}
 		latestUntil = max(latestUntil, until)
@@ -1023,27 +1027,61 @@ func ChannelRateLimitCooldownUntilMatchingFromRedis(
 	return latestUntil, nil
 }
 
-func channelRateLimitCooldownChannelIds(modelName string, now int64) []int {
-	modelName = ratio_setting.FormatMatchingModelName(strings.TrimSpace(modelName))
+// Wildcard queries can aggregate individual upstream cooldowns. An explicit
+// pool with its own normalized alias is not part of the alias's bridge.
+func (key channelRateLimitCooldownKey) matchesCooldownQuery(channelID int, poolModel, rateLimitModel string) bool {
+	if !key.stabilityBridge {
+		return channelRateLimitCooldownRouteMatches(channelID, rateLimitModel, key)
+	}
+	if key.modelName != poolModel && ratio_setting.RoutingMatchModelName(key.modelName) != key.modelName {
+		return false
+	}
+	return channelRateLimitCooldownRouteMatches(channelID, poolModel, key)
+}
+
+type channelCooldownExclusions struct {
+	shared []int
+	byPool map[string][]int
+}
+
+func channelCooldownsForRequest(poolModel string, now int64) channelCooldownExclusions {
+	var exclusions channelCooldownExclusions
+	modelName := ratio_setting.FormatMatchingModelName(poolModel)
 	if modelName == "" {
-		return nil
+		return exclusions
 	}
 
 	ensureChannelRateLimitCooldownRedisSync()
 	controlRevision := channelRateLimitCooldownControlRevision()
 	snapshot := loadChannelRateLimitCooldownSnapshot()
+	if len(snapshot.untilByRoute) == 0 {
+		return exclusions
+	}
+	fallback := ratio_setting.RoutingMatchModelName(poolModel)
+	// Resolve both passes from the same snapshot and one Redis bypass read.
 	seenChannelIds := make(map[int]struct{})
+	var shared map[int]bool
 	for key, entry := range snapshot.untilByRoute {
-		if entry.revision == controlRevision && entry.until > now &&
-			channelRateLimitCooldownModelMatches(modelName, key.modelName) {
-			if _, seen := seenChannelIds[key.channelId]; seen {
+		if entry.revision != controlRevision || entry.until <= now {
+			continue
+		}
+		if key.stabilityBridge {
+			if key.modelName != poolModel && key.modelName != fallback {
 				continue
 			}
-			seenChannelIds[key.channelId] = struct{}{}
+		} else if !channelRateLimitCooldownModelMatches(modelName, key.modelName) {
+			continue
+		}
+		seenChannelIds[key.channelId] = struct{}{}
+		if !key.stabilityBridge {
+			if shared == nil {
+				shared = make(map[int]bool)
+			}
+			shared[key.channelId] = true
 		}
 	}
 	if len(seenChannelIds) == 0 {
-		return nil
+		return exclusions
 	}
 
 	bypassedChannelIds := make(map[int]struct{})
@@ -1056,7 +1094,7 @@ func channelRateLimitCooldownChannelIds(modelName string, now int64) []int {
 			logChannelRateLimitBypassRedisError(err)
 			// A shared bypass may be active but unreadable. Do not apply any
 			// cooldown until the authoritative state can be checked.
-			return nil
+			return exclusions
 		}
 	} else {
 		for channelId := range seenChannelIds {
@@ -1066,14 +1104,30 @@ func channelRateLimitCooldownChannelIds(modelName string, now int64) []int {
 		}
 	}
 
-	channelIds := make([]int, 0, len(seenChannelIds))
+	exclusions.shared = make([]int, 0, len(seenChannelIds))
 	for channelId := range seenChannelIds {
-		if _, bypassed := bypassedChannelIds[channelId]; !bypassed {
-			channelIds = append(channelIds, channelId)
+		if _, bypassed := bypassedChannelIds[channelId]; bypassed {
+			continue
+		}
+		if shared[channelId] || fallback == "" || fallback == poolModel {
+			exclusions.shared = append(exclusions.shared, channelId)
+			continue
+		}
+		if exclusions.byPool == nil {
+			exclusions.byPool = make(map[string][]int, 2)
+		}
+		for _, name := range []string{poolModel, fallback} {
+			key := channelRateLimitCooldownKey{channelId: channelId, modelName: name, stabilityBridge: true}
+			if entry := snapshot.untilByRoute[key]; entry.revision == controlRevision && entry.until > now {
+				exclusions.byPool[name] = append(exclusions.byPool[name], channelId)
+			}
 		}
 	}
-	sort.Ints(channelIds)
-	return channelIds
+	slices.Sort(exclusions.shared)
+	for _, ids := range exclusions.byPool {
+		slices.Sort(ids)
+	}
+	return exclusions
 }
 
 func channelRateLimitCooldownRouteMatches(
@@ -1139,7 +1193,9 @@ func applyChannelRateLimitCooldowns(
 	modelName string,
 	options model.ChannelSelectionOptions,
 ) model.ChannelSelectionOptions {
-	cooldownChannelIds := channelRateLimitCooldownChannelIds(modelName, common.GetTimestamp())
+	exclusions := channelCooldownsForRequest(strings.TrimSpace(modelName), common.GetTimestamp())
+	options.PoolCooldowns = exclusions.byPool
+	cooldownChannelIds := exclusions.shared
 	options.CooldownChannelIDs = cooldownChannelIds
 	if len(cooldownChannelIds) == 0 {
 		return options
@@ -1176,7 +1232,7 @@ func getRandomSatisfiedChannelWithRateLimitFallback(
 	for _, channelId := range optionsWithoutRateLimitCooldown.ExcludedChannelIds {
 		hardExcluded[channelId] = struct{}{}
 	}
-	hasFallbackCandidate := false
+	hasFallbackCandidate := len(options.PoolCooldowns) > 0
 	for _, channelId := range options.ExcludedChannelIds {
 		if _, alreadyExcluded := hardExcluded[channelId]; !alreadyExcluded {
 			hasFallbackCandidate = true
@@ -1191,7 +1247,9 @@ func getRandomSatisfiedChannelWithRateLimitFallback(
 	// must not create a binding that the next request cannot reuse.
 	if observe := optionsWithoutRateLimitCooldown.ObserveRouting; observe != nil {
 		optionsWithoutRateLimitCooldown.ObserveRouting = func(decision model.ChannelRoutingDecision) {
-			if _, cooled := slices.BinarySearch(options.CooldownChannelIDs, decision.ChannelID); cooled {
+			_, shared := slices.BinarySearch(options.CooldownChannelIDs, decision.ChannelID)
+			_, bridged := slices.BinarySearch(options.PoolCooldowns[decision.Model], decision.ChannelID)
+			if shared || bridged {
 				decision.RateLimitFallback = true
 				decision.SkipAffinityBinding = true
 			}

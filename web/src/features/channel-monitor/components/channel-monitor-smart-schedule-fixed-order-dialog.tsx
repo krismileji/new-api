@@ -1,7 +1,7 @@
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useMutation } from '@tanstack/react-query'
 import { useState } from 'react'
-import { useForm } from 'react-hook-form'
+import { useForm, useWatch } from 'react-hook-form'
 import { toast } from 'sonner'
 
 import { Dialog } from '@/components/dialog'
@@ -99,17 +99,24 @@ export function ChannelMonitorSmartScheduleFixedOrderDialog(props: Props) {
       }
     },
   })
-  const values = form.watch()
-  const scope = values.scope
+  const [scope, modelOrder, groupOrder, confirmed] = useWatch({
+    control: form.control,
+    name: ['scope', 'modelOrder', 'groupOrder', 'confirmed'],
+  })
   const field = scope ? 'modelOrder' : 'groupOrder'
-  const draft = values[field]
+  const draft = scope ? modelOrder : groupOrder
   const saved = scope ? overrides.get(scope) : policy?.fixed_order
   const needsProtection =
     draft?.mode === 'manual' &&
     (!policy?.stability_enabled || policy.immediate_ejection_enabled === false)
   const unchanged = JSON.stringify(saved) === JSON.stringify(draft)
   const stale = !policy || props.controlRevision !== revision
-  const validation = schema.safeParse(values)
+  const validation = schema.safeParse({
+    scope,
+    modelOrder,
+    groupOrder,
+    confirmed,
+  })
   const error = stale
     ? '调度设置已变更，请关闭后重新编辑'
     : validation.error?.issues[0]?.message
@@ -118,10 +125,11 @@ export function ChannelMonitorSmartScheduleFixedOrderDialog(props: Props) {
     const order = submitted[field]
     const next = { ...policy }
     if (scope) {
-      if (order) overrides.set(scope, order)
-      else overrides.delete(scope)
-      next.model_fixed_orders = overrides.size
-        ? Object.fromEntries(overrides)
+      const updated = new Map(overrides)
+      if (order) updated.set(scope, order)
+      else updated.delete(scope)
+      next.model_fixed_orders = updated.size
+        ? Object.fromEntries(updated)
         : undefined
     } else {
       next.fixed_order = order
@@ -202,7 +210,7 @@ export function ChannelMonitorSmartScheduleFixedOrderDialog(props: Props) {
             <Field orientation='horizontal'>
               <Checkbox
                 id='fixed-order-protection'
-                checked={values.confirmed}
+                checked={confirmed}
                 onCheckedChange={(value) => form.setValue('confirmed', value)}
               />
               <FieldLabel htmlFor='fixed-order-protection'>

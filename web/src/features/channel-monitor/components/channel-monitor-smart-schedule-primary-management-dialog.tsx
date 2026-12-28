@@ -177,11 +177,6 @@ function PrimaryManagementSession(props: Props) {
     [query.data]
   )
   const normalizedSearch = search.trim().toLowerCase()
-  const filteredOrders = orders.filter(
-    (entry) =>
-      (!group || entry.group === group) &&
-      entry.search.includes(normalizedSearch)
-  )
   const filtered = useMemo(
     () =>
       entries.filter(
@@ -208,6 +203,11 @@ function PrimaryManagementSession(props: Props) {
           ].some((value) => value.toLowerCase().includes(normalizedSearch))
       ),
     [entries, kind, group, status, normalizedSearch]
+  )
+  const filteredOrders = orders.filter(
+    (entry) =>
+      (!group || entry.group === group) &&
+      entry.search.includes(normalizedSearch)
   )
   const groups = [
     ...new Set([

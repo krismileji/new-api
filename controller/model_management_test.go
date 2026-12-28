@@ -1591,6 +1591,64 @@ func TestPerCallPricingKeepsSharedUsageUnits(t *testing.T) {
 	}
 }
 
+func TestPricingSharedPluginRelayGroups(t *testing.T) {
+	for _, dialect := range []struct{ kind, env string }{{"sqlite", ""}, {"mysql", "TEST_MYSQL_DSN"}, {"postgres", "TEST_POSTGRES_DSN"}} {
+		t.Run(dialect.kind, func(t *testing.T) {
+			if dialect.env != "" && os.Getenv(dialect.env) == "" {
+				t.Skip("set " + dialect.env + " to run this database")
+			}
+			db := modelManagementDB(t, dialect.kind, os.Getenv(dialect.env))
+			t.Cleanup(model.InvalidatePricingCache)
+			const name = "pricing-shared"
+			require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+				"billing_setting.billing_mode":          `{"pricing-shared":"tiered_expr"}`,
+				"billing_setting.billing_expr":          `{"pricing-shared":"tier(\"tokens\", p * 2)"}`,
+				billing_setting.PluginBillingExprOption: `{"pricing-dual::pricing-shared":"0.2","pricing-task::pricing-shared":"0.3"}`,
+			}))
+			const routes = `relay:[{incoming_path:"/v1/models",upstream_path:"/models"},{incoming_path:"/v1/chat/completions",upstream_path:"/chat"}]`
+			for _, source := range []string{
+				taskPluginControllerModelSource("pricing-task", "1.0.0", name),
+				strings.Replace(taskPluginControllerModelSource("pricing-dual", "1.0.0", name), "fetchMode:", routes+",fetchMode:", 1),
+				`export const meta = {apiVersion:1, key:"pricing-relay", name:"Relay", version:"1.0.0", author:{name:"Test"}, ` + routes + `};`,
+			} {
+				plugin, err := jsplugin.DefaultRegistry.Register(source, jsplugin.Options{})
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = jsplugin.DefaultRegistry.Unregister(plugin.Meta.Key) })
+			}
+			// The channel cache may lag behind a newly enabled relay.
+			common.MemoryCacheEnabled = true
+			model.InitChannelCache()
+			for _, key := range []string{"pricing-dual", "pricing-relay"} {
+				channel := model.Channel{Name: key, Group: key, Type: constant.ChannelTypeTaskPlugin, Status: common.ChannelStatusEnabled, Models: name}
+				channel.SetSetting(dto.ChannelSettings{TaskPluginKey: key})
+				if key == "pricing-dual" {
+					channel.SetOtherSettings(dto.ChannelOtherSettings{PluginRoutes: map[string]bool{"/v1/chat/completions": false}})
+				}
+				require.NoError(t, db.Create(&channel).Error)
+				require.NoError(t, db.Create(&model.Ability{ChannelId: channel.Id, Model: name, Group: key, Enabled: true}).Error)
+			}
+			for _, cached := range []bool{true, false} {
+				common.MemoryCacheEnabled = cached
+				model.InvalidatePricingCache()
+				prices := model.GetPricing()
+				relay := filterPricingByUsableGroups(prices, map[string]string{"pricing-relay": ""})
+				require.Len(t, relay, 1)
+				assert.True(t, relay[0].OrdinaryPricing)
+				assert.False(t, relay[0].PriceUnavailable)
+				assert.Equal(t, `tier("tokens", p * 2)`, relay[0].BillingExpr)
+				task := filterPricingByUsableGroups(prices, map[string]string{"pricing-dual": ""})
+				require.Len(t, task, 1)
+				assert.False(t, task[0].OrdinaryPricing)
+				require.Len(t, task[0].BillingPluginVariants, 1)
+				assert.Equal(t, "pricing-dual", task[0].BillingPluginVariants[0].PluginKey)
+			}
+			require.NoError(t, db.Model(&model.Ability{}).Where(map[string]any{"group": "pricing-relay"}).Update("enabled", false).Error)
+			model.InvalidatePricingCache()
+			assert.False(t, model.GetPricing()[0].OrdinaryPricing)
+		})
+	}
+}
+
 func TestVisibleOrdinaryPriceSurvivesProviderFiltering(t *testing.T) {
 	for _, price := range []float64{0, 0.25} {
 		item := model.Pricing{

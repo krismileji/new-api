@@ -38,6 +38,7 @@ type channelSmartScheduleRouteResponse struct {
 	DegradedFallback          bool                                    `json:"degraded_fallback"`
 	RoutingCandidateChannelId int                                     `json:"routing_candidate_channel_id"`
 	LogicalChannelId          int64                                   `json:"logical_channel_id,omitempty"`
+	OrderLogicalChannelId     int64                                   `json:"order_logical_channel_id,omitempty"`
 	LogicalRevision           int64                                   `json:"logical_revision,omitempty"`
 	LogicalMemberIds          []int                                   `json:"logical_member_ids,omitempty"`
 	LogicalMemberWeights      []uint                                  `json:"logical_member_weights,omitempty"`
@@ -120,6 +121,7 @@ func channelSmartScheduleRouteResponses(
 			FixedOrder:                runtimeView.FixedOrder,
 			RoutingCandidateChannelId: runtimeView.CandidateChannelId,
 			LogicalChannelId:          runtimeView.LogicalChannelId,
+			OrderLogicalChannelId:     runtimeView.OrderLogicalChannelId,
 			LogicalRevision:           runtimeView.LogicalRevision,
 			LogicalMemberIds:          append([]int(nil), runtimeView.LogicalMemberIds...),
 			LogicalMemberWeights:      append([]uint(nil), runtimeView.LogicalMemberWeights...),

@@ -1232,6 +1232,88 @@ func TestRunChannelSmartScheduleProbeRecoversLogicalGroup(t *testing.T) {
 	}
 }
 
+func TestRunChannelSmartScheduleProbeSharesLogicalResultAcrossGroups(t *testing.T) {
+	holdChannelSmartScheduleAdaptiveRefreshQueue(t)
+	const name = "gpt-4o-mini"
+	for _, tc := range []struct {
+		name     string
+		separate bool
+	}{
+		{"same members", false},
+		{"different participating members", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int32
+			db, _ := setupChannelSmartScheduleLogicalProbeTest(t, func(*http.Request) {
+				requests.Add(1)
+			})
+			vip := channelSmartScheduleTestGroupPolicy(
+				"vip", channelMonitorSmartScheduleStrategyFirstToken, true,
+				channelMonitorSmartScheduleApplyPriorityWeight, []string{name}, 2, 80, 30,
+			)
+			vip.DegradedProbeEnabled = common.GetPointer(true)
+			vip.RecoverySuccessThreshold = common.GetPointer(1)
+			regular := vip
+			regular.Group = "default"
+			regular.SampleMode = common.GetPointer(channelMonitorSmartScheduleSampleProbe)
+			regular.RecoverySuccessThreshold = common.GetPointer(2)
+			useChannelMonitorOptionMap(t, map[string]string{
+				channelMonitorSmartScheduleEnabledOption:       "true",
+				channelMonitorSmartScheduleGroupPoliciesOption: channelSmartScheduleTestGroupPoliciesJSON(t, regular, vip),
+			})
+			for _, id := range []int{1441, 1442} {
+				require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", id).Update("group", "default,vip").Error)
+				require.NoError(t, db.Create(&model.Ability{
+					ChannelId: id, Group: "default", Model: name, Enabled: true, Priority: common.GetPointer(int64(80)), Weight: 50,
+				}).Error)
+				require.NoError(t, db.Create(&model.ChannelSmartScheduleRouteState{
+					ChannelId: id, GroupName: "default", ModelName: name, ParticipationSet: true, Excluded: tc.separate && id == 1441,
+				}).Error)
+			}
+			if tc.separate {
+				require.NoError(t, db.Model(&model.ChannelSmartScheduleRouteState{}).
+					Where("channel_id = ? AND group_name = ?", 1442, "vip").Update("excluded", true).Error)
+				protected, err := model.ProtectChannelSmartScheduleRouteOnShortTermFailure(
+					1442, "default", name, common.GetTimestamp()+600, "失败", "",
+				)
+				require.NoError(t, err)
+				require.True(t, protected.Handled)
+			}
+			protected, err := model.ProtectChannelSmartScheduleRouteOnShortTermFailure(
+				1441, "vip", name, common.GetTimestamp()+600, "失败", "",
+			)
+			require.NoError(t, err)
+			require.True(t, protected.Handled)
+
+			result, err := runChannelSmartScheduleProbeOnce(t.Context(), nil)
+			require.NoError(t, err)
+			assert.Equal(t, 1, result.Succeeded)
+			assert.Equal(t, int32(1), requests.Load())
+			var samples []model.ChannelLogicalSmartScheduleSampleState
+			require.NoError(t, db.Order("group_name").Find(&samples).Error)
+			require.Len(t, samples, 2)
+			assert.Equal(t, "default", samples[0].GroupName)
+			assert.Equal(t, "vip", samples[1].GroupName)
+			for _, sample := range samples {
+				var events []map[string]any
+				require.NoError(t, common.UnmarshalJsonStr(string(sample.SamplesJSON), &events))
+				require.Len(t, events, 1, sample.GroupName)
+				assert.Equal(t, float64(1442), events[0]["physical_channel_id"])
+			}
+			runtime, err := model.GetChannelSmartScheduleRuntimeRoutes(1441, name)
+			require.NoError(t, err)
+			require.Contains(t, runtime, "vip")
+			assert.Empty(t, runtime["vip"].StabilityState)
+			if tc.separate {
+				runtime, err = model.GetChannelSmartScheduleRuntimeRoutes(1442, name)
+				require.NoError(t, err)
+				assert.Equal(t, model.ChannelSmartScheduleStabilityDegraded, runtime["default"].StabilityState)
+				assert.Equal(t, 1, samples[0].RecoverySuccessCount)
+			}
+		})
+	}
+}
+
 func TestRunChannelSmartScheduleProbeDiscardsStaleLogicalRevisionWithoutPhysicalFallback(t *testing.T) {
 	var db *gorm.DB
 	var logicalGroup model.ChannelLogicalGroup
@@ -1274,10 +1356,11 @@ func TestRunChannelSmartScheduleProbeDiscardsStaleLogicalRevisionWithoutPhysical
 	assert.Empty(t, physicalSamples)
 }
 
-func TestRunChannelSmartScheduleProbeUsesLogicalStateInsteadOfPhysicalMemberState(t *testing.T) {
+func TestRunChannelSmartScheduleProbeSkipsExcludedLogicalMembers(t *testing.T) {
 	requestCount := 0
-	db, _ := setupChannelSmartScheduleLogicalProbeTest(t, func(*http.Request) {
+	db, _ := setupChannelSmartScheduleLogicalProbeTest(t, func(r *http.Request) {
 		requestCount++
+		assert.Equal(t, "Bearer sk-zero-weight", r.Header.Get("Authorization"))
 	})
 	routes, err := model.GetChannelSmartScheduleRoutes()
 	require.NoError(t, err)
@@ -1287,8 +1370,13 @@ func TestRunChannelSmartScheduleProbeUsesLogicalStateInsteadOfPhysicalMemberStat
 		"channel_id IN ?", []int{1441, 1442},
 	).Updates(map[string]any{"participation_set": true, "excluded": true}).Error)
 
-	result, err := runChannelSmartScheduleProbeOnce(context.Background(), nil)
+	result, err := runChannelSmartScheduleProbeOnce(t.Context(), nil)
+	require.NoError(t, err)
+	assert.Equal(t, 1, result.Skipped)
+	assert.Zero(t, requestCount)
 
+	require.NoError(t, db.Model(&model.ChannelSmartScheduleRouteState{}).Where("channel_id = ?", 1441).Update("excluded", false).Error)
+	result, err = runChannelSmartScheduleProbeOnce(t.Context(), nil)
 	require.NoError(t, err)
 	assert.Equal(t, 1, result.Total)
 	assert.Equal(t, 1, result.Probed)

@@ -470,10 +470,46 @@ func TestApplyResponsesUsagePreservesBillingSnapshotAcrossPartialUpdates(t *test
 	assert.NotSame(t, src.BillingUsage, dst.BillingUsage)
 }
 
+func TestResponsesConvertedToolUsage(t *testing.T) {
+	const model = "gpt-4o"
+	const input = `{"value":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}`
+	const converted = input + "lookup"
+	item := dto.ResponsesOutput{Type: dto.BuildInCallFunctionCall, Name: "lookup", Arguments: []byte(input)}
+	for _, tc := range []struct {
+		name  string
+		usage *dto.Usage
+		want  int
+	}{
+		{"tokenize long input and tool name once", nil, tokenkit.Count(model, converted)},
+		{"input-only report estimates actual arguments", &dto.Usage{InputTokens: 8}, tokenkit.Count(model, input)},
+		{"keep reported output", &dto.Usage{InputTokens: 8, OutputTokens: 3}, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: model}}
+			acc := NewResponsesUsageAccumulator(info)
+			acc.Observe(&dto.ResponsesStreamResponse{Type: dto.ResponsesOutputTypeItemDone, Item: &item}, nil)
+			acc.Observe(&dto.ResponsesStreamResponse{Type: "response.completed", Response: &dto.OpenAIResponsesResponse{
+				Output: []dto.ResponsesOutput{item}, Usage: tc.usage,
+			}}, nil)
+			usage := acc.FinishConverted(converted)
+			assert.Equal(t, tc.want, usage.CompletionTokens)
+			assert.Equal(t, tc.usage == nil || tc.usage.OutputTokens == 0, acc.OutputEstimated)
+		})
+	}
+}
+
 func TestResponsesUsageAccumulatorMissingUsageEstimation(t *testing.T) {
 	const model = "gpt-4o"
 	const summary = "Inspect the repository before editing."
 	const arguments = `{"command":["bash","-lc","ls"]}`
+	const customInput = "list files modified during the last week"
+	function := dto.ResponsesOutput{ID: "fc", Type: dto.BuildInCallFunctionCall, Name: "shell", Arguments: []byte(arguments)}
+	anonymous := function
+	anonymous.ID = ""
+	second := function
+	second.ID = "fc2"
+	custom := dto.ResponsesOutput{ID: "cc", Type: "custom_tool_call", Name: "inspect", Input: []byte(`"` + customInput + `"`)}
+	fullInput := customInput
 	inProgress := &dto.OpenAIResponsesResponse{Status: []byte(`"in_progress"`)}
 	for _, tc := range []struct {
 		name           string
@@ -491,6 +527,65 @@ func TestResponsesUsageAccumulatorMissingUsageEstimation(t *testing.T) {
 			},
 			wantPrompt:     100,
 			wantCompletion: tokenkit.Count(model, summary+arguments),
+		},
+		{
+			name: "tool input deltas and final snapshots only count once",
+			events: []dto.ResponsesStreamResponse{
+				{Type: "response.output_text.delta", Delta: summary},
+				{Type: "response.function_call_arguments.delta", ItemID: "fc", Delta: arguments},
+				{Type: "response.custom_tool_call_input.delta", ItemID: "cc", Delta: "list files"},
+				{Type: "response.custom_tool_call_input.done", ItemID: "cc", Input: &fullInput},
+				{Type: dto.ResponsesOutputTypeItemDone, Item: &custom},
+				{Type: "response.completed", Response: &dto.OpenAIResponsesResponse{Output: []dto.ResponsesOutput{function, custom}}},
+			},
+			wantPrompt:     100,
+			wantCompletion: tokenkit.Count(model, summary+arguments+customInput),
+		},
+		{
+			name: "arguments only in output item and custom input only in terminal",
+			events: []dto.ResponsesStreamResponse{
+				{Type: dto.ResponsesOutputTypeItemDone, Item: &function},
+				{Type: "response.completed", Response: &dto.OpenAIResponsesResponse{Output: []dto.ResponsesOutput{function, custom}}},
+			},
+			wantPrompt:     100,
+			wantCompletion: tokenkit.Count(model, arguments+customInput),
+		},
+		{
+			name: "anonymous tool replayed with a terminal ID",
+			events: []dto.ResponsesStreamResponse{
+				{Type: dto.ResponsesOutputTypeItemDone, Item: &anonymous},
+				{Type: "response.completed", Response: &dto.OpenAIResponsesResponse{Output: []dto.ResponsesOutput{function}}},
+			},
+			wantPrompt:     100,
+			wantCompletion: tokenkit.Count(model, arguments),
+		},
+		{
+			name: "anonymous and identified tools with identical inputs",
+			events: []dto.ResponsesStreamResponse{
+				{Type: dto.ResponsesOutputTypeItemDone, Item: &anonymous},
+				{Type: dto.ResponsesOutputTypeItemDone, Item: &function},
+				{Type: "response.completed", Response: &dto.OpenAIResponsesResponse{Output: []dto.ResponsesOutput{function, second}}},
+			},
+			wantPrompt:     100,
+			wantCompletion: tokenkit.Count(model, arguments+arguments),
+		},
+		{
+			name: "anonymous delta and done before disconnect",
+			events: []dto.ResponsesStreamResponse{
+				{Type: "response.custom_tool_call_input.delta", Delta: "list files"},
+				{Type: "response.custom_tool_call_input.done", Input: &fullInput},
+			},
+			wantPrompt:     100,
+			wantCompletion: tokenkit.Count(model, customInput),
+		},
+		{
+			name: "reported output wins over tool input estimate",
+			events: []dto.ResponsesStreamResponse{
+				{Type: "response.custom_tool_call_input.delta", ItemID: "cc", Delta: customInput},
+				{Type: "response.completed", Response: &dto.OpenAIResponsesResponse{Usage: &dto.Usage{InputTokens: 25, OutputTokens: 3}}},
+			},
+			wantPrompt:     25,
+			wantCompletion: 3,
 		},
 		{
 			name: "created only then disconnect bills the prompt",

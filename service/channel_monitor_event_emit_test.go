@@ -138,6 +138,7 @@ func TestChannelMonitorSettledStreamOutcome(t *testing.T) {
 		want     model.ChannelMonitorEventOutcome
 	}{
 		{"failure after partial output", "response.failed", relaycommon.StreamEndReasonEOF, false, model.ChannelMonitorEventOutcomeFailure},
+		{"failed JSON with usage", "failed", "", false, model.ChannelMonitorEventOutcomeFailure},
 		{"upstream timeout", "", relaycommon.StreamEndReasonTimeout, false, model.ChannelMonitorEventOutcomeFailure},
 		{"missing terminal", "", relaycommon.StreamEndReasonEOF, false, model.ChannelMonitorEventOutcomeFailure},
 		{"protocol cancellation", "response.cancelled", relaycommon.StreamEndReasonEOF, false, model.ChannelMonitorEventOutcomeCanceled},
@@ -154,26 +155,38 @@ func TestChannelMonitorSettledStreamOutcome(t *testing.T) {
 			defer cancel()
 			ctx.Request = httptest.NewRequestWithContext(requestCtx, http.MethodPost, "/v1/responses", nil)
 			info := &relaycommon.RelayInfo{
-				ChannelMeta: &relaycommon.ChannelMeta{ChannelId: 7}, IsStream: true,
-				StreamStatus: relaycommon.NewStreamStatus(), StartTime: time.Now(),
+				ChannelMeta: &relaycommon.ChannelMeta{ChannelId: 7}, StartTime: time.Now(),
 				OriginModelName: "model-a", RelayMode: relayconstant.RelayModeResponses,
 			}
-			info.StreamStatus.RequireTerminal()
-			if tc.terminal == "max_output_tokens" {
-				info.StreamStatus.MarkIncomplete(tc.terminal)
-			} else if tc.terminal != "" {
-				ObserveResponsesOutcome(info, &dto.ResponsesStreamResponse{Type: tc.terminal})
+			if tc.terminal == "failed" {
+				ObserveResponsesJSON(info, &dto.OpenAIResponsesResponse{
+					Status: []byte(`"failed"`), Error: map[string]any{"code": "server_error"},
+					Usage: &dto.Usage{InputTokens: 10, OutputTokens: 7},
+				}, nil)
+			} else {
+				info.IsStream = true
+				info.StreamStatus = relaycommon.NewStreamStatus()
+				info.StreamStatus.RequireTerminal()
+				if tc.terminal == "max_output_tokens" {
+					info.StreamStatus.MarkIncomplete(tc.terminal)
+				} else if tc.terminal != "" {
+					ObserveResponsesOutcome(info, &dto.ResponsesStreamResponse{Type: tc.terminal})
+				}
+				info.StreamStatus.SetEndReason(tc.end, nil)
 			}
 			if tc.cancel {
 				cancel()
 			}
-			info.StreamStatus.SetEndReason(tc.end, nil)
 			status := EmitChannelMonitorSuccessEvent(ctx, info, ChannelMonitorSuccessEventInput{CompletionTokens: 7})
 			require.Equal(t, ChannelMonitorEventPublishStatusQueued, status)
 			require.Len(t, writer.queue, 1)
 			event := (<-writer.queue).event
 			require.NoError(t, event.Validate())
 			assert.Equal(t, tc.want, event.Outcome)
+			if !info.IsStream {
+				assert.False(t, event.IsStream)
+				assert.Equal(t, "server_error", event.ErrorCode)
+			}
 			assert.True(t, event.IsFinalAttempt)
 			require.NotNil(t, event.CompletionTokens)
 			assert.Equal(t, int64(7), *event.CompletionTokens)

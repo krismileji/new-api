@@ -892,6 +892,54 @@ test('从另一模型打开已在分组顺序中的逻辑组时保留继承', as
   expect(dialog.getByRole('button', { name: '保存分组默认' })).toBeDisabled()
 })
 
+test('暂停的跨模型成员沿用分组顺位，不生成覆盖或重复候选', async () => {
+  const user = userEvent.setup()
+  const result = createResult()
+  const [policy] = channelMonitorSmartScheduleGroupPoliciesToApi([
+    createChannelMonitorSmartScheduleGroupPolicy(
+      'vip',
+      CHANNEL_MONITOR_SMART_SCHEDULE_POLICY_TEMPLATE
+    ),
+  ])
+  policy.fixed_order = { mode: 'manual', channel_ids: [1] }
+  result.routes = [
+    createRoute(1, { model: 'model-a', logical_channel_id: 18 }),
+    createRoute(2, {
+      model: 'model-b',
+      traffic_paused_until: 4_000_000_000,
+      order_logical_channel_id: 18,
+      fixed_order: {
+        rank: 1,
+        rank_channel_id: 1,
+        active: false,
+        next: false,
+        eligible: false,
+        reason: '流量已暂停',
+      },
+    }),
+    createRoute(3, { model: 'model-b' }),
+  ]
+  render(
+    createBoardElement({
+      result,
+      groupPolicies: [policy],
+      selection: { group: 'vip', model: 'model-b' },
+    })
+  )
+  await user.click(
+    within(screen.getByRole('table')).getByRole('button', {
+      name: '编辑 渠道 2 的固定顺序',
+    })
+  )
+  const dialog = within(screen.getByRole('dialog', { name: '固定渠道顺序' }))
+  expect(dialog.getByRole('button', { name: '保存当前模型' })).toBeDisabled()
+  expect(dialog.getByText(/继承分组顺序/)).toHaveTextContent('逻辑组 #18')
+  await user.click(dialog.getByRole('button', { name: '手动固定' }))
+  await user.click(dialog.getByRole('combobox', { name: '添加固定渠道' }))
+  expect(await screen.findByRole('option', { name: /渠道 3/ })).toBeVisible()
+  expect(screen.queryByRole('option', { name: /渠道 2/ })).toBeNull()
+})
+
 test('原成员没有路由时，编辑同组成员保留分组继承，切换手动后不能重复添加', async () => {
   const user = userEvent.setup()
   const result = createResult()

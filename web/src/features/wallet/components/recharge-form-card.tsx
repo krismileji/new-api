@@ -44,6 +44,7 @@ import {
   getPaymentIcon,
   getLowestTopupAmount,
   getPaymentMinimum,
+  getStandardPaymentMethods,
   calculatePresetPricing,
 } from '../lib'
 import type {
@@ -130,8 +131,8 @@ export function RechargeFormCard({
     enableWaffoTopup ||
     enableWaffoPancakeTopup
   const hasAnyTopup = hasConfigurableTopup || enableCreemTopup
-  const hasStandardPaymentMethods =
-    Array.isArray(topupInfo?.pay_methods) && topupInfo.pay_methods.length > 0
+  const standardPaymentMethods = getStandardPaymentMethods(topupInfo)
+  const hasStandardPaymentMethods = standardPaymentMethods.length > 0
   const hasWaffoPaymentMethods =
     Array.isArray(waffoPayMethods) && waffoPayMethods.length > 0
   const minTopup = getLowestTopupAmount(topupInfo)
@@ -324,7 +325,7 @@ export function RechargeFormCard({
                 </Label>
                 {hasStandardPaymentMethods ? (
                   <div className='grid grid-cols-2 gap-1.5 sm:gap-3 lg:grid-cols-3'>
-                    {topupInfo?.pay_methods?.map((method) => {
+                    {standardPaymentMethods.map((method) => {
                       const minTopup = getPaymentMinimum(topupInfo, method)
                       const disabled = minTopup > topupAmount
                       const disabledReason = disabled

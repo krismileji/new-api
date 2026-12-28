@@ -327,11 +327,11 @@ func legacyAffinityRuleKey(key string, rules operation_setting.ChannelAffinityRu
 }
 
 func buildChannelAffinityCacheKeySuffix(rule operation_setting.ChannelAffinityRule, modelName string, usingGroup string, affinityValue string) string {
-	parts := make([]string, 0, 4)
-	name := strings.TrimSpace(rule.Name)
-	if rule.IncludeRuleName && name != "" {
-		parts = append(parts, channelAffinityRuleSegment(name))
+	prefix := ""
+	if name := strings.TrimSpace(rule.Name); rule.IncludeRuleName && name != "" {
+		prefix = channelAffinityRuleSegment(name) + ":"
 	}
+	parts := make([]string, 0, 3)
 	if rule.IncludeModelName && modelName != "" {
 		parts = append(parts, modelName)
 	}
@@ -339,14 +339,19 @@ func buildChannelAffinityCacheKeySuffix(rule operation_setting.ChannelAffinityRu
 		parts = append(parts, usingGroup)
 	}
 	parts = append(parts, affinityValue)
-	key := strings.Join(parts, ":")
-	if rule.IncludeRuleName && name != "" {
-		segment, payload, _ := strings.Cut(key, ":")
-		if strings.HasPrefix(payload, channelAffinityEncodedPrefix) || legacyAffinityRuleKey(key, operation_setting.GetChannelAffinitySetting().Rules) {
-			return segment + ":" + channelAffinityEncodedPrefix + base64.RawURLEncoding.EncodeToString([]byte(payload))
+	payload := strings.Join(parts, ":")
+	if len(parts) > 1 && strings.Count(payload, ":") >= len(parts) {
+		// An embedded colon makes the old field boundaries ambiguous. A dot
+		// separates encoded fields and cannot appear in a legacy base64 value.
+		for i, part := range parts {
+			parts[i] = base64.RawURLEncoding.EncodeToString([]byte(part))
 		}
+		return prefix + channelAffinityEncodedPrefix + strings.Join(parts, ".")
 	}
-	return key
+	if strings.HasPrefix(payload, channelAffinityEncodedPrefix) || prefix != "" && legacyAffinityRuleKey(prefix+payload, operation_setting.GetChannelAffinitySetting().Rules) {
+		payload = channelAffinityEncodedPrefix + base64.RawURLEncoding.EncodeToString([]byte(payload))
+	}
+	return prefix + payload
 }
 
 func setChannelAffinityContext(c *gin.Context, meta channelAffinityMeta) {

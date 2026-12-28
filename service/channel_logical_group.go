@@ -321,9 +321,15 @@ func DeleteLogicalChannelGroup(id, expectedRevision int64) error {
 		if err := model.CheckChannelLogicalGroupRevision(group.Revision, expectedRevision); err != nil {
 			return err
 		}
-		// Delete the parent with the revision predicate first. This closes the
-		// read/check/delete race with a concurrent member replacement; all
-		// relation cleanup below remains part of the same transaction.
+		// Lock channels before the group, as for replacement and scheduling.
+		// The revision predicate rejects a concurrent membership edit.
+		var channelIDs []int
+		if err := tx.Model(&model.Channel{}).Where("logical_channel_id = ?", id).Pluck("id", &channelIDs).Error; err != nil {
+			return err
+		}
+		if _, err := model.LockChannelsForLogicalGroupMembership(tx, channelIDs); err != nil {
+			return err
+		}
 		deleted := tx.Where("id = ? AND revision = ?", id, expectedRevision).Delete(&model.ChannelLogicalGroup{})
 		if deleted.Error != nil {
 			return deleted.Error
@@ -334,10 +340,8 @@ func DeleteLogicalChannelGroup(id, expectedRevision int64) error {
 		if err := tx.Where("logical_group_id = ?", id).Delete(&model.ChannelLogicalGroupMember{}).Error; err != nil {
 			return err
 		}
-		if err := tx.Model(&model.Channel{}).Where("logical_channel_id = ?", id).Update("logical_channel_id", nil).Error; err != nil {
-			return err
-		}
-		return nil
+		return tx.Model(&model.Channel{}).Where("id IN ? AND logical_channel_id = ?", channelIDs, id).
+			Update("logical_channel_id", nil).Error
 	})
 	if err != nil {
 		return err

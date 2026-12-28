@@ -567,7 +567,7 @@ func applyChannelSmartScheduleRuntimeFailureWithSource(
 		health.ConsecutiveFailures = channelSmartScheduleRuntimeConsecutiveFailures(health.RequestEvents)
 	}
 	routingChanged := false
-	protectionApplied := false
+	protectedModels := make(map[string]struct{})
 	changedPools := make(map[channelSmartScheduleRoutePoolKey]struct{})
 	for _, matched := range matchingPolicies {
 		policy := matched.configured.policy()
@@ -661,7 +661,9 @@ func applyChannelSmartScheduleRuntimeFailureWithSource(
 		if protectErr != nil {
 			return fmt.Errorf("智能调度运行时错误保护失败: %w", protectErr)
 		}
-		protectionApplied = protectionApplied || result.Handled
+		if result.Handled {
+			protectedModels[matched.route.ModelName] = struct{}{}
+		}
 		routingChanged = routingChanged || result.RoutingChanged
 		if result.RoutingChanged {
 			changedPools[channelSmartScheduleRoutePoolKey{
@@ -672,19 +674,21 @@ func applyChannelSmartScheduleRuntimeFailureWithSource(
 	// A zero cooldown setting disables all route-level rate-limit cooldowns,
 	// including the short bridge cooldown used after stability protection.
 	// The stability protection state itself is still persisted above.
-	if protectionApplied && settings.SmartScheduleRateLimitCooldownSeconds > 0 {
+	if len(protectedModels) > 0 && settings.SmartScheduleRateLimitCooldownSeconds > 0 {
 		bridgeSeconds := common.SyncFrequency + 5
 		if common.SyncFrequency <= 0 {
 			bridgeSeconds = 65
 		}
-		if _, err := service.StartChannelStabilityBridgeCooldownUntilIfControlRevision(
-			context.Background(), channelId, requestModelName, now+int64(bridgeSeconds),
-			settings.SmartScheduleControlRevision, redisEventSequence,
-		); err != nil {
-			if redisEventSequence > 0 {
-				return err
+		for poolModel := range protectedModels {
+			if _, err := service.StartChannelStabilityBridgeCooldownUntilIfControlRevision(
+				context.Background(), channelId, poolModel, now+int64(bridgeSeconds),
+				settings.SmartScheduleControlRevision, redisEventSequence,
+			); err != nil {
+				if redisEventSequence > 0 {
+					return err
+				}
+				common.SysError("启动稳定性同步保护冷却失败: " + err.Error())
 			}
-			common.SysError("启动稳定性同步保护冷却失败: " + err.Error())
 		}
 	}
 	if routingChanged || (redisEventSequence > 0 && len(changedPools) > 0) {

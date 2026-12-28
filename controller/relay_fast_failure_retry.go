@@ -56,11 +56,16 @@ func sameChannelRetryStatus(c *gin.Context, status int, allowSlow bool) int {
 	if status == http.StatusTooManyRequests {
 		return status
 	}
-	if !allowSlow || status < 500 || status != common.GetContextKeyInt(c, service.UpstreamResponseStatusContextKey) ||
-		!service.WasChannelDailyCostRequestDispatched(c) {
+	if !allowSlow || !service.WasChannelDailyCostRequestDispatched(c) {
 		return 0
 	}
-	return status
+	// Retry eligibility uses the mapped error. Only the original upstream
+	// status may match the slow retry list.
+	upstream := common.GetContextKeyInt(c, service.UpstreamResponseStatusContextKey)
+	if upstream < 500 || upstream > 599 {
+		return 0
+	}
+	return upstream
 }
 
 func (budget *relayFastFailureRetryBudget) decide(

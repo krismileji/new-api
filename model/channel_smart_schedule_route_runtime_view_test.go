@@ -206,10 +206,11 @@ func TestSmartScheduleMonitorFixedOrderIdentifiesListedMemberAcrossModels(t *tes
 	second.Model, second.State.ModelName = "model-b", "model-b"
 	views, err := GetChannelSmartScheduleRouteRuntimeViewsWithContext(t.Context(), append(rows, second))
 	require.NoError(t, err)
-	for _, tc := range []struct {
+	cases := []struct {
 		model  string
 		listed int
-	}{{"model-a", 9451}, {"model-b", 9453}} {
+	}{{"model-a", 9451}, {"model-b", 9453}}
+	for _, tc := range cases {
 		view := views[channelSmartScheduleRouteKey(9452, "vip", tc.model)]
 		require.NotNil(t, view.FixedOrder)
 		assert.True(t, view.FixedOrder.Active)
@@ -222,6 +223,21 @@ func TestSmartScheduleMonitorFixedOrderIdentifiesListedMemberAcrossModels(t *tes
 		}
 		require.NoError(t, common.Unmarshal(data, &order))
 		assert.Equal(t, tc.listed, order.RankChannelID, tc.model)
+	}
+
+	// An unavailable member still identifies its inherited position in the editor.
+	cache["model-b"][0].trafficPausedUntil = common.GetTimestamp() + 3600
+	cache["model-a"][1].participates = false
+	views, err = GetChannelSmartScheduleRouteRuntimeViewsWithContext(t.Context(), append(rows, second))
+	require.NoError(t, err)
+	for _, tc := range cases {
+		view := views[channelSmartScheduleRouteKey(9452, "vip", tc.model)]
+		require.NotNil(t, view.FixedOrder)
+		assert.False(t, view.FixedOrder.Eligible)
+		assert.False(t, view.FixedOrder.Active)
+		assert.Zero(t, view.LogicalChannelId)
+		assert.Equal(t, int64(9450), view.OrderLogicalChannelId)
+		assert.Equal(t, tc.listed, view.FixedOrder.RankChannelID, tc.model)
 	}
 }
 

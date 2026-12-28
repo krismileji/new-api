@@ -445,7 +445,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			finalRetryAttemptDuration = attemptDuration
 			finalRetryChannelError = channelError
 			if deferredEmpty {
-				emptyResponse = &relayEmptyResponse{info: *relayInfo, context: c.Copy(), headers: c.Writer.Header().Clone(), channelID: channel.Id}
+				emptyResponse = &relayEmptyResponse{
+					info: *relayInfo, context: c.Copy(), headers: c.Writer.Header().Clone(), channelID: channel.Id,
+					responseIncomplete: service.RequestPolicy(c).ResponseIncomplete,
+				}
 			}
 		} else {
 			finalRetryChannelError = nil

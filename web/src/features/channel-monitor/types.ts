@@ -1155,6 +1155,7 @@ export type ChannelMonitorSmartScheduleRoute = {
   degraded_fallback?: boolean
   routing_candidate_channel_id?: number
   logical_channel_id?: number
+  order_logical_channel_id?: number
   logical_revision?: number
   logical_member_ids?: number[]
   logical_member_weights?: number[]

@@ -721,6 +721,26 @@ it('shows a single unavailable notice when the server filters out every provider
   expect(screen.queryByText(/\$[0-9]/)).not.toBeInTheDocument()
 })
 
+it.each([
+  { mode: 'ratio', expression: undefined },
+  { mode: 'tiered_expr', expression: 'tier("chat", p * 3 + c * 12)' },
+])(
+  'shows ordinary group prices for $mode after all task providers are filtered out',
+  ({ mode, expression }) => {
+    renderModelDetails({
+      ...model,
+      ordinary_pricing: true,
+      ordinary_pricing_groups: ['default'],
+      model_ratio: 1.5,
+      completion_ratio: 4,
+      billing_mode: mode,
+      billing_expr: expression,
+    })
+    expect(screen.getByRole('cell', { name: '$6' })).toBeVisible()
+    expect(screen.getByRole('cell', { name: '$24' })).toBeVisible()
+  }
+)
+
 it('shows the chat token price beside a plugin that cannot use it when ordinary requests still pay it', async () => {
   renderModelDetails({
     ...model,

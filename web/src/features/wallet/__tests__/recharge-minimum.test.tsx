@@ -27,32 +27,21 @@ import {
   getMinTopupAmount,
   getPaymentMinimum,
 } from '../lib/payment'
+import type { TopupInfo } from '../types'
 
-it('allows lower-minimum channels without bypassing the Epay minimum', async () => {
+async function renderRecharge(info: TopupInfo, amount: number) {
   const i18n = createInstance()
   await i18n
     .use(initReactI18next)
     .init({ lng: 'en', resources: { en: { translation: {} } } })
   const select = vi.fn()
-  const stripe = { type: 'stripe', name: 'Stripe' }
-  const pancake = { type: 'waffo_pancake', name: 'Pancake', min_topup: 500000 }
   render(
     <I18nextProvider i18n={i18n}>
       <RechargeFormCard
-        topupInfo={{
-          enable_online_topup: true,
-          min_topup: 2500000,
-          enable_stripe_topup: true,
-          stripe_min_topup: 750000,
-          enable_waffo_pancake_topup: true,
-          waffo_pancake_min_topup: 500000,
-          pay_methods: [{ type: 'alipay', name: 'Alipay' }, stripe, pancake],
-          amount_options: [],
-          discount: {},
-        }}
+        topupInfo={info}
         presetAmounts={[]}
         selectedPreset={null}
-        topupAmount={750000}
+        topupAmount={amount}
         paymentAmount={1.5}
         calculating={false}
         paymentLoading={null}
@@ -65,6 +54,51 @@ it('allows lower-minimum channels without bypassing the Epay minimum', async () 
         onRedeem={vi.fn()}
       />
     </I18nextProvider>
+  )
+  return select
+}
+
+it('starts at the Stripe minimum when Epay and Pancake are disabled', async () => {
+  const info = {
+    enable_online_topup: false,
+    min_topup: 1,
+    enable_stripe_topup: true,
+    stripe_min_topup: 10,
+    enable_waffo_pancake_topup: false,
+    pay_methods: [
+      { type: 'alipay', name: 'Alipay' },
+      { type: 'waffo_pancake', name: 'Pancake' },
+      { type: 'stripe', name: 'Stripe' },
+    ],
+    amount_options: [],
+    discount: {},
+  }
+  const amount = getMinTopupAmount(info)
+  await renderRecharge(info, amount)
+  expect(screen.getByRole('spinbutton')).toHaveValue(10)
+  expect(screen.getByRole('spinbutton')).toHaveAttribute('min', '10')
+  expect(screen.getByRole('button', { name: 'Stripe' })).toBeEnabled()
+  expect(screen.queryByRole('button', { name: /Alipay|Pancake/ })).toBeNull()
+  expect(getDefaultPaymentType(info)).toBe('stripe')
+  expect(getDefaultPaymentType(info, 9)).toBeUndefined()
+})
+
+it('allows lower-minimum channels without bypassing the Epay minimum', async () => {
+  const stripe = { type: 'stripe', name: 'Stripe' }
+  const pancake = { type: 'waffo_pancake', name: 'Pancake', min_topup: 500000 }
+  const select = await renderRecharge(
+    {
+      enable_online_topup: true,
+      min_topup: 2500000,
+      enable_stripe_topup: true,
+      stripe_min_topup: 750000,
+      enable_waffo_pancake_topup: true,
+      waffo_pancake_min_topup: 500000,
+      pay_methods: [{ type: 'alipay', name: 'Alipay' }, stripe, pancake],
+      amount_options: [],
+      discount: {},
+    },
+    750000
   )
   expect(screen.getByRole('button', { name: /Alipay/ })).toBeDisabled()
   expect(screen.getByRole('spinbutton')).toHaveAttribute('min', '500000')
@@ -90,6 +124,20 @@ it('quotes an eligible method and preserves higher per-method minima', () => {
   expect(getDefaultPaymentType(info, 4)).toBeUndefined()
   expect(getDefaultPaymentType(info, 10)).toBe('stripe')
   expect(getDefaultPaymentType(info, 30)).toBe('alipay')
+})
+
+it('does not request a quote for disabled methods when only redemption is available', () => {
+  expect(
+    getDefaultPaymentType({
+      enable_online_topup: false,
+      enable_stripe_topup: false,
+      min_topup: 1,
+      stripe_min_topup: 10,
+      pay_methods: [{ type: 'stripe', name: 'Stripe' }],
+      amount_options: [],
+      discount: {},
+    })
+  ).toBeUndefined()
 })
 
 it('uses the separate Waffo buttons for amounts below the default minimum', () => {

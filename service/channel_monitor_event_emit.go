@@ -80,8 +80,8 @@ func EmitChannelMonitorSuccessEvent(
 	event.IsFinalAttempt = true
 	event.RequestDispatched = true
 	event.SchedulingEligible = channelMonitorEventSchedulingEligible(ctx, source)
-	if relayInfo.StreamStatus != nil || relayInfo.IsStream {
-		classifySettledStream(ctx, relayInfo, &event)
+	if relayInfo.StreamStatus != nil || relayInfo.IsStream || relayInfo.Generation.JSONFailureCode != "" {
+		classifySettledGeneration(ctx, relayInfo, &event)
 	}
 	event.PromptTokens = channelMonitorNonNegativeIntPointer(input.PromptTokens)
 	event.CompletionTokens = channelMonitorNonNegativeIntPointer(input.CompletionTokens)
@@ -121,13 +121,13 @@ func EmitChannelMonitorSuccessEvent(
 }
 
 // Settlement can include partial usage. Keep one event with that usage and
-// classify the stream before publishing it to the dashboard and scheduler.
-func classifySettledStream(ctx *gin.Context, info *relaycommon.RelayInfo, event *model.ChannelMonitorEvent) {
+// classify the generation before publishing it to the dashboard and scheduler.
+func classifySettledGeneration(ctx *gin.Context, info *relaycommon.RelayInfo, event *model.ChannelMonitorEvent) {
 	requestCtx := context.Background()
 	if ctx != nil && ctx.Request != nil {
 		requestCtx = ctx.Request.Context()
 	}
-	stream := info.StreamStatus.OutcomeSnapshot()
+	stream := info.GenerationOutcome()
 	outcome := perfmetrics.ClassifyRelayOutcome(requestCtx, info, nil)
 	clientGone := stream.EndReason == relaycommon.StreamEndReasonClientGone && !errors.Is(info.StreamStatus.EndError, context.DeadlineExceeded)
 	cancelledDuringGeneration := requestCtx.Err() == context.Canceled && (info.StreamStatus == nil || outcome != perfmetrics.OutcomeSuccess)
@@ -150,6 +150,9 @@ func classifySettledStream(ctx *gin.Context, info *relaycommon.RelayInfo, event 
 	event.ErrorCode = channelMonitorBoundedString(stream.ErrorCode, model.ChannelMonitorEventMaxIdentityLength)
 	event.ErrorType = channelMonitorBoundedString(stream.ErrorType, model.ChannelMonitorEventMaxIdentityLength)
 	event.ErrorMessage = "上游流式响应未正常完成"
+	if info.Generation.JSONFailureCode != "" {
+		event.ErrorMessage = "上游生成失败"
+	}
 	if stream.ErrorStatus > 0 {
 		event.StatusCode = &stream.ErrorStatus
 	}

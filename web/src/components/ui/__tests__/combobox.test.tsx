@@ -427,7 +427,7 @@ describe('custom-value ComboboxInput viewport positioning', () => {
     }
   })
 
-  it('hides the dropdown instead of covering the input when neither side of the visual viewport can fit an option row', async () => {
+  it('keeps custom input and ignores hidden options when neither side of the viewport fits a row', async () => {
     const mockVisualViewport = {
       offsetTop: 120,
       offsetLeft: 0,
@@ -447,11 +447,12 @@ describe('custom-value ComboboxInput viewport positioning', () => {
 
     try {
       const user = userEvent.setup()
+      const onValueChange = vi.fn()
       render(
         <ComboboxInput
           options={manyModelOptions}
           value=''
-          onValueChange={vi.fn()}
+          onValueChange={onValueChange}
           allowCustomValue
           aria-label='Upstream Model Name'
         />
@@ -475,9 +476,12 @@ describe('custom-value ComboboxInput viewport positioning', () => {
 
       await user.click(input)
       expect(screen.queryByRole('listbox')).not.toBeInTheDocument()
-      // Typing still works uninterrupted.
+      expect(input).toHaveAttribute('aria-expanded', 'false')
       fireEvent.change(input, { target: { value: 'custom-model' } })
       expect(input).toHaveValue('custom-model')
+      await user.clear(input)
+      await user.keyboard('model-{ArrowDown}{Enter}')
+      expect(onValueChange).toHaveBeenLastCalledWith('model-')
     } finally {
       if (originalVisualViewport) {
         Object.defineProperty(window, 'visualViewport', originalVisualViewport)

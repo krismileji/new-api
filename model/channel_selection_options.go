@@ -18,6 +18,9 @@ type ChannelSelectionOptions struct {
 	ObserveRouting        func(ChannelRoutingDecision)
 	RateLimitFallback     bool
 	CooldownChannelIDs    []int // pool-wide exclusions, unlike request-specific retries and saturation
+	// Set only when the exact and fallback model pools have different
+	// cooldowns. Apply them after selecting which pool is being evaluated.
+	PoolCooldowns map[string][]int
 	// A saved session follows the group across membership revisions. Zero
 	// keeps the physical lookup used by legacy bindings and normal selection.
 	AffinityLogicalChannelID int64
@@ -28,6 +31,19 @@ type ChannelSelectionOptions struct {
 	// after all non-limited candidates have been tried. It never changes the
 	// configured route state or the effective priority and weight.
 	IgnoreSmartScheduleRequestLimits bool
+}
+
+func (options ChannelSelectionOptions) forPool(modelName string) ChannelSelectionOptions {
+	if options.PoolCooldowns == nil {
+		return options
+	}
+	ids := options.PoolCooldowns[modelName]
+	options.PoolCooldowns = nil
+	if len(ids) > 0 {
+		options.ExcludedChannelIds = slices.Concat(options.ExcludedChannelIds, ids)
+		options.CooldownChannelIDs = slices.Concat(options.CooldownChannelIDs, ids)
+	}
+	return options
 }
 
 // ChannelFilterResult combines the pools tried for one request, including

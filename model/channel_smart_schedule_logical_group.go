@@ -173,7 +173,6 @@ func coalesceChannelSmartScheduleLogicalRoutesWithRouting(
 				result[index].logicalPriority = overlay.routing.priority
 				result[index].logicalWeight = overlay.routing.weight
 			}
-			result[index].participates = overlay.state.Participates()
 			result[index].temporaryTrafficKind = overlay.state.TemporaryTrafficKind
 			result[index].temporaryTrafficSince = overlay.state.TemporaryTrafficSince
 			result[index].stabilityState = overlay.state.StabilityState

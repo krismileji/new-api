@@ -80,7 +80,7 @@ func clearDisabledChannelSmartScheduleStabilityTx(tx *gorm.DB, rawPolicies strin
 		if state.StabilityState == "" {
 			continue
 		}
-		priority, weight, err := restoreChannelSmartScheduleDisabledStability(state, now)
+		priority, weight, err := restoreChannelSmartScheduleStability(state, now, "分组策略已关闭稳定性保护，已解除降级并恢复调度")
 		if err != nil {
 			return false, err
 		}
@@ -130,7 +130,7 @@ func clearDisabledChannelSmartScheduleStabilityTx(tx *gorm.DB, rawPolicies strin
 			continue
 		}
 		state.Revision = stored.StateRevision
-		priority, weight, err := restoreChannelSmartScheduleDisabledStability(&state, now)
+		priority, weight, err := restoreChannelSmartScheduleStability(&state, now, "分组策略已关闭稳定性保护，已解除降级并恢复调度")
 		if err != nil {
 			return false, err
 		}
@@ -147,7 +147,7 @@ func clearDisabledChannelSmartScheduleStabilityTx(tx *gorm.DB, rawPolicies strin
 	return changed, nil
 }
 
-func restoreChannelSmartScheduleDisabledStability(state *ChannelSmartScheduleRouteState, now int64) (int64, uint, error) {
+func restoreChannelSmartScheduleStability(state *ChannelSmartScheduleRouteState, now int64, reason string) (int64, uint, error) {
 	if state.Revision == math.MaxInt64 {
 		return 0, 0, errors.New("智能调度路由修订号已达上限")
 	}
@@ -172,7 +172,7 @@ func restoreChannelSmartScheduleDisabledStability(state *ChannelSmartScheduleRou
 	state.RuntimeProtectionUntil = 0
 	state.StabilityReleaseMaxPromptTokens = 0
 	state.LastScheduleStatus = ChannelSmartScheduleStatusSucceeded
-	state.LastScheduleError = "分组策略已关闭稳定性保护，已解除降级并恢复调度"
+	state.LastScheduleError = reason
 	state.LastScheduleScore = nil
 	state.LastScheduleScoreAt = 0
 	state.LastScheduleScoreDetails = ""

@@ -19,17 +19,24 @@ import (
 // Finish's usage through the normal text billing path, including interrupted
 // streams. Observe and Finish must be called by the same stream owner.
 type ResponsesUsageAccumulator struct {
-	info       *relaycommon.RelayInfo
-	usage      *dto.Usage
-	outputText strings.Builder
-	buffered   *bufferedResponseDeltas
-	tools      responsesToolUsage
-	started    bool
-	finished   bool
-	hasUsage   bool
+	info            *relaycommon.RelayInfo
+	usage           *dto.Usage
+	outputText      strings.Builder
+	toolInput       strings.Builder
+	hasToolPayload  bool
+	pendingInput    *responsesCall
+	anonymousInputs map[responsesInputSnapshot]int
+	buffered        *bufferedResponseDeltas
+	tools           responsesToolUsage
+	started         bool
+	finished        bool
+	hasUsage        bool
 	// OutputEstimated distinguishes a local stream count from a reported
 	// snapshot when the terminal response omitted usage.
 	OutputEstimated bool
+	// SawTool includes function and custom calls even when the only
+	// evidence was a final input snapshot.
+	SawTool bool
 }
 
 func NewResponsesUsageAccumulator(info *relaycommon.RelayInfo) *ResponsesUsageAccumulator {
@@ -66,6 +73,14 @@ func ObserveResponsesJSON(info *relaycommon.RelayInfo, response *dto.OpenAIRespo
 	info.ObserveResponseModel(response.Model)
 	status := response.StatusString()
 	info.Generation.JSONUnfinished = status == "" || status == "failed" || status == "incomplete"
+	if status == "failed" {
+		info.Generation.JSONFailureCode = status
+		if upstream := response.GetOpenAIError(); upstream != nil {
+			if code, ok := upstream.Code.(string); ok && code != "" {
+				info.Generation.JSONFailureCode = code
+			}
+		}
+	}
 	info.Generation.HasOutput = responsesHaveOutput(response, raw, "output.")
 	if responsesRejected(response) {
 		info.PerformanceBusinessRejection = true
@@ -156,6 +171,7 @@ type responsesCallCount struct {
 type responsesCall struct {
 	id, callID, kind, name     string
 	done, terminal, identified bool
+	inputBytes                 int
 }
 
 // identify 只关联身份。added 帧通常同时携带 id 和 call_id，后续帧可能各用其一。
@@ -170,7 +186,8 @@ func (t *responsesToolUsage) identify(item *dto.ResponsesOutput, index *int) *re
 	}
 	positioned := index != nil && *index >= 0
 	if call == nil && positioned {
-		if prev := t.byIndex[*index]; prev != nil && !prev.terminal && prev.kind == item.Type && prev.name == item.Name &&
+		if prev := t.byIndex[*index]; prev != nil && !prev.terminal && prev.kind == item.Type &&
+			(prev.name == "" || item.Name == "" || prev.name == item.Name) &&
 			(prev.id == "" || item.ID == "" || prev.id == item.ID) &&
 			(prev.callID == "" || item.CallId == "" || prev.callID == item.CallId) {
 			call = prev
@@ -178,6 +195,8 @@ func (t *responsesToolUsage) identify(item *dto.ResponsesOutput, index *int) *re
 	}
 	if call == nil {
 		call = &responsesCall{kind: item.Type, name: item.Name}
+	} else if call.name == "" {
+		call.name = item.Name
 	}
 	if item.ID != "" {
 		call.id = item.ID
@@ -191,6 +210,67 @@ func (t *responsesToolUsage) identify(item *dto.ResponsesOutput, index *int) *re
 		t.byIndex[*index] = call
 	}
 	return call
+}
+
+type responsesInputSnapshot struct {
+	kind, name, input string
+}
+
+// A tool's final input can appear in arguments.done, output_item.done and
+// the terminal output. Keep only the suffix not already received as deltas.
+func (a *ResponsesUsageAccumulator) observeToolInput(event *dto.ResponsesStreamResponse, item *dto.ResponsesOutput, index *int, input string) {
+	a.SawTool = true
+	call := a.tools.identify(item, index)
+	delta := strings.HasSuffix(event.Type, ".delta")
+	if input != "" && (delta || item.Type == "custom_tool_call" || strings.TrimSpace(input) != "{}") {
+		a.hasToolPayload = true
+	}
+	anonymous := item.ID == "" && item.CallId == "" && (index == nil || *index < 0)
+	itemDone := event.Type == dto.ResponsesOutputTypeItemDone
+	// Without a position, only consecutive deltas of the same kind can
+	// establish a prefix. A new delta after arguments.done starts a new call.
+	if prev := a.pendingInput; prev != nil && prev.kind == item.Type && call.inputBytes == 0 {
+		continuation := delta && anonymous && !prev.done
+		snapshot := itemDone || event.IsTerminal() || !delta && !prev.done
+		prefix := a.toolInput.String()[a.toolInput.Len()-prev.inputBytes:]
+		if continuation || snapshot && strings.HasPrefix(input, prefix) {
+			call.inputBytes = prev.inputBytes
+		}
+	}
+	a.pendingInput = nil
+	key := responsesInputSnapshot{item.Type, item.Name, input}
+	switch {
+	case itemDone && anonymous && input != "":
+		if a.anonymousInputs == nil {
+			a.anonymousInputs = make(map[responsesInputSnapshot]int)
+		}
+		a.anonymousInputs[key]++
+	case event.IsTerminal() && call.inputBytes == 0 && a.anonymousInputs[key] > 0:
+		// A terminal replay can supply a previously absent ID. Match each
+		// anonymous done once, keeping independent identical calls distinct.
+		a.anonymousInputs[key]--
+		call.inputBytes = len(input)
+	case anonymous && !itemDone && (delta || strings.HasSuffix(event.Type, ".done")):
+		a.pendingInput = call
+		call.done = !delta
+	}
+	if !delta {
+		if len(input) <= call.inputBytes {
+			return
+		}
+		input = input[call.inputBytes:]
+	}
+	call.inputBytes += len(input)
+	a.toolInput.WriteString(input)
+}
+
+func (a *ResponsesUsageAccumulator) observeToolItem(event *dto.ResponsesStreamResponse, item *dto.ResponsesOutput, index *int) {
+	switch item.Type {
+	case dto.BuildInCallFunctionCall:
+		a.observeToolInput(event, item, index, item.ArgumentsString())
+	case "custom_tool_call":
+		a.observeToolInput(event, item, index, item.InputString())
+	}
 }
 
 func (t *responsesToolUsage) observeTerminal(info *relaycommon.RelayInfo, response *dto.OpenAIResponsesResponse, raw []byte) {
@@ -302,6 +382,11 @@ func (a *ResponsesUsageAccumulator) Observe(event *dto.ResponsesStreamResponse, 
 		a.info.PerformanceBusinessRejection = true
 	}
 	if event.IsTerminal() {
+		if event.Response != nil && a.usage.CompletionTokens == 0 {
+			for i := range event.Response.Output {
+				a.observeToolItem(event, &event.Response.Output[i], &i)
+			}
+		}
 		if event.Response != nil && a.outputText.Len() == 0 && (a.buffered == nil || event.IsFailure() && a.buffered.reasoning.Len() == 0) {
 			// Some upstreams carry the output only on the terminal event.
 			a.outputText.WriteString(relayconvert.ExtractOutputTextFromResponses(event.Response))
@@ -318,7 +403,19 @@ func (a *ResponsesUsageAccumulator) Observe(event *dto.ResponsesStreamResponse, 
 		} else {
 			a.outputText.WriteString(event.Delta)
 		}
-	case "response.function_call_arguments.delta", "response.refusal.delta":
+	case "response.function_call_arguments.delta", "response.function_call_arguments.done",
+		"response.custom_tool_call_input.delta", "response.custom_tool_call_input.done":
+		item := dto.ResponsesOutput{Type: dto.BuildInCallFunctionCall, ID: event.ItemID, Name: event.Name}
+		input := lo.FromPtr(event.Arguments)
+		if strings.HasPrefix(event.Type, "response.custom_tool_call_input.") {
+			item.Type = "custom_tool_call"
+			input = lo.FromPtr(event.Input)
+		}
+		if strings.HasSuffix(event.Type, ".delta") {
+			input = event.Delta
+		}
+		a.observeToolInput(event, &item, event.OutputIndex, input)
+	case "response.refusal.delta":
 		if a.buffered != nil {
 			a.buffered.other.WriteString(event.Delta)
 		} else {
@@ -331,6 +428,9 @@ func (a *ResponsesUsageAccumulator) Observe(event *dto.ResponsesStreamResponse, 
 			withID.ID = event.ItemID
 			item = &withID
 		}
+		if item != nil {
+			a.observeToolItem(event, item, event.OutputIndex)
+		}
 		if event.Type == dto.ResponsesOutputTypeItemDone {
 			a.tools.observeItem(a.info, item, event.OutputIndex, false)
 		} else if item != nil && item.ID != "" && item.CallId != "" {
@@ -341,13 +441,23 @@ func (a *ResponsesUsageAccumulator) Observe(event *dto.ResponsesStreamResponse, 
 
 // Finish 为断流等缺少输出计数的情况补算已收到的内容。估算只用于计费，不改写上游事件。
 func (a *ResponsesUsageAccumulator) Finish() *dto.Usage {
-	return a.FinishBuffered(nil)
+	return a.finish(nil, "")
+}
+
+// FinishConverted uses the converter's complete tool text, including names
+// and recovered calls, for the same estimate the streaming client receives.
+func (a *ResponsesUsageAccumulator) FinishConverted(text string) *dto.Usage {
+	return a.finish(nil, text)
 }
 
 // FinishBuffered uses the assembled output only for a missing-usage estimate.
 // A message can arrive solely in output_item.done, or in both deltas and done.
 // Keep raw counters and tool accounting independent of the converted response.
 func (a *ResponsesUsageAccumulator) FinishBuffered(buffered *dto.OpenAIResponsesResponse) *dto.Usage {
+	return a.finish(buffered, "")
+}
+
+func (a *ResponsesUsageAccumulator) finish(buffered *dto.OpenAIResponsesResponse, convertedText string) *dto.Usage {
 	if a.finished {
 		return a.usage
 	}
@@ -369,8 +479,19 @@ func (a *ResponsesUsageAccumulator) FinishBuffered(buffered *dto.OpenAIResponses
 			}
 			output = d.reasoning.String() + output + d.other.String()
 		}
-		if output != "" {
-			a.usage.CompletionTokens = tokenkit.Count(a.info.GetUpstreamModelName(), output)
+		// An input-only usage report and an argument-free function snapshot
+		// incur the call fee, without estimating tokens for its name and {}.
+		if a.SawTool && (promptTokens == 0 || a.hasToolPayload) {
+			// A converter can omit a tool it cannot represent. Retain all raw
+			// input in that case, even if the client also received answer text.
+			if promptTokens == 0 && len(convertedText) >= len(output)+a.toolInput.Len() {
+				output = convertedText
+			} else {
+				output += a.toolInput.String()
+			}
+		}
+		a.usage.CompletionTokens = tokenkit.Count(a.info.GetUpstreamModelName(), output)
+		if a.usage.CompletionTokens > 0 {
 			a.OutputEstimated = true
 			if native, ok := usageFromBillingUsage(a.usage); ok {
 				a.usage.BillingUsage = native.BillingUsage

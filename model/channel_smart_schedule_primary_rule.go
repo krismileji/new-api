@@ -82,6 +82,7 @@ var ErrChannelSmartScheduleChannelPrimaryRuleStabilityProtected = errors.New("�
 
 type channelSmartSchedulePrimaryRuleApplyOptions struct {
 	trafficPolicy                *channelSmartScheduleTrafficPolicy
+	logicalMember                LogicalChannelIdentity
 	confirmStabilityOverride     bool
 	requireStabilityConfirmation bool
 	fallbackPriority             int64
@@ -199,6 +200,10 @@ func SaveChannelSmartScheduleChannelPrimaryRule(
 				return err
 			}
 		}
+		identity, err := lockLogicalSmartScheduleMemberTx(tx, channelId)
+		if err != nil {
+			return err
+		}
 		if _, err := lockChannelSmartScheduleRoutePoolStatesTx(tx, pools); err != nil {
 			return err
 		}
@@ -256,6 +261,7 @@ func SaveChannelSmartScheduleChannelPrimaryRule(
 
 		applyOptions := normalizeChannelSmartSchedulePrimaryRuleApplyOptions(channelSmartSchedulePrimaryRuleApplyOptions{
 			trafficPolicy:                trafficPolicy,
+			logicalMember:                identity,
 			confirmStabilityOverride:     durationMinutes != 0 && options.ConfirmStabilityOverride,
 			requireStabilityConfirmation: durationMinutes != 0,
 			fallbackPriority:             options.StabilityFallbackPriority,
@@ -374,6 +380,17 @@ func reconcileChannelSmartSchedulePrimaryRulePoolTx(
 	}
 	if !targetState.ManualPrimaryChannelRule && targetState.ManualPrimarySaved {
 		if _, err := restoreChannelSmartScheduleRoutePrimaryTx(tx, targetState, targetAbility); err != nil {
+			return err
+		}
+	}
+	if options.requireStabilityConfirmation && options.logicalMember.ChannelID == winningRule.ChannelId &&
+		(!targetState.ManualPrimaryChannelRule || !winningRule.ManualPrimaryAllowStabilityDegrade) {
+		_, err := clearLogicalSmartScheduleStabilityTx(tx, options.logicalMember, pool.group, pool.model,
+			"管理员确认渠道固定规则，已解除稳定性保护", options.confirmStabilityOverride)
+		if errors.Is(err, ErrChannelSmartScheduleRouteStabilityProtected) {
+			return ErrChannelSmartScheduleChannelPrimaryRuleStabilityProtected
+		}
+		if err != nil {
 			return err
 		}
 	}

@@ -30,17 +30,19 @@ type Ability struct {
 
 type AbilityWithChannel struct {
 	Ability
-	ChannelType int     `json:"channel_type"`
-	TaskSetting *string `json:"-"`
+	ChannelType       int     `json:"channel_type"`
+	TaskSetting       *string `json:"-"`
+	TaskOtherSettings *string `json:"-"`
 }
 
 func GetAllEnableAbilityWithChannels() ([]AbilityWithChannel, error) {
 	var abilities []AbilityWithChannel
 	err := DB.Table("abilities").
-		// Read bindings in the same snapshot as enabled groups. A later
-		// channel-cache lookup can miss a just-enabled provider.
-		Select("abilities.*, channels.type as channel_type, CASE WHEN channels.type IN (?, ?) THEN channels.setting END as task_setting",
-			constant.ChannelTypeTaskPlugin, constant.ChannelTypeNewAPI).
+		// Read bindings and route switches in the same snapshot as enabled
+		// groups. A later cache lookup can miss a just-enabled provider.
+		Select("abilities.*, channels.type as channel_type, CASE WHEN channels.type IN (?, ?) THEN channels.setting END as task_setting, "+
+			"CASE WHEN channels.type = ? THEN channels.settings END as task_other_settings",
+			constant.ChannelTypeTaskPlugin, constant.ChannelTypeNewAPI, constant.ChannelTypeTaskPlugin).
 		Joins("left join channels on abilities.channel_id = channels.id").
 		Where("abilities.enabled = ?", true).
 		Scan(&abilities).Error

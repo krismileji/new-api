@@ -527,24 +527,30 @@ func (n *node) encode(out *bytes.Buffer) {
 	}
 }
 
-func (n *node) member(name string) int {
-	for index, key := range n.keys {
-		if key == name {
-			return index
-		}
+// A JSON Pointer cannot identify one of several members with the same
+// decoded name. Reject only paths that traverse such a member.
+func (n *node) member(name string) (int, error) {
+	index := slices.Index(n.keys, name)
+	if index >= 0 && slices.Contains(n.keys[index+1:], name) {
+		return -1, fmt.Errorf("member %q is ambiguous", name)
 	}
-	return -1
+	return index, nil
 }
 
-func (n *node) setMember(name string, value *node) {
-	if index := n.member(name); index >= 0 {
+func (n *node) setMember(name string, value *node) error {
+	index, err := n.member(name)
+	if err != nil {
+		return err
+	}
+	if index >= 0 {
 		n.values[index] = value
-		return
+		return nil
 	}
 	encodedName, _ := common.Marshal(name)
 	n.keys = append(n.keys, name)
 	n.rawKeys = append(n.rawKeys, string(encodedName))
 	n.values = append(n.values, value)
+	return nil
 }
 
 func (n *node) removeAt(index int) {
@@ -611,7 +617,10 @@ func resolve(root *node, tokens []string) (*node, error) {
 	for _, token := range tokens {
 		switch current.kind {
 		case '{':
-			index := current.member(token)
+			index, err := current.member(token)
+			if err != nil {
+				return nil, err
+			}
 			if index < 0 {
 				return nil, fmt.Errorf("member %q does not exist", token)
 			}
@@ -674,7 +683,10 @@ func applyOperation(root *node, operation Operation, size *int64) (*node, error)
 		last := tokens[len(tokens)-1]
 		switch parent.kind {
 		case '{':
-			index := parent.member(last)
+			index, err := parent.member(last)
+			if err != nil {
+				return nil, err
+			}
 			if index < 0 {
 				return nil, fmt.Errorf("member %q does not exist", last)
 			}
@@ -764,7 +776,9 @@ func add(root *node, tokens []string, value *node) (*node, error) {
 	last := tokens[len(tokens)-1]
 	switch parent.kind {
 	case '{':
-		parent.setMember(last, value)
+		if err := parent.setMember(last, value); err != nil {
+			return nil, err
+		}
 	case '[':
 		index, err := arrayIndex(last, len(parent.values), true)
 		if err != nil {
@@ -787,7 +801,10 @@ func remove(root *node, tokens []string) (*node, error) {
 	last := tokens[len(tokens)-1]
 	switch parent.kind {
 	case '{':
-		index := parent.member(last)
+		index, err := parent.member(last)
+		if err != nil {
+			return nil, err
+		}
 		if index < 0 {
 			return nil, fmt.Errorf("member %q does not exist", last)
 		}
@@ -819,8 +836,8 @@ func equal(left, right *node) bool {
 			return false
 		}
 		for index, key := range left.keys {
-			other := right.member(key)
-			if other < 0 || !equal(left.values[index], right.values[other]) {
+			other, err := right.member(key)
+			if err != nil || other < 0 || !equal(left.values[index], right.values[other]) {
 				return false
 			}
 		}

@@ -230,7 +230,6 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 	var failedUsage *dto.Usage
 	sentClientOutput := false
 	billing := service.NewResponsesUsageAccumulator(info)
-	defer billing.Finish()
 
 	if info.RelayFormat == types.RelayFormatClaude && info.ClaudeConvertInfo == nil {
 		info.ClaudeConvertInfo = &relaycommon.ClaudeConvertInfo{LastMessagesType: relaycommon.LastMessageTypeNone}
@@ -329,6 +328,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		}
 	})
 
+	observed := billing.FinishConverted(state.UsageText())
 	observeResponsesStreamEnd(c, info.StreamStatus)
 	if streamErr != nil {
 		// UsageText may be populated by an intermediate Chat step while the
@@ -376,7 +376,14 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 
 	usage := state.Usage()
 	if usage == nil || usage.TotalTokens == 0 {
-		usage = service.ResponseText2Usage(c, state.UsageText(), info.UpstreamModelName, info.GetEstimatePromptTokens())
+		if billing.SawTool && billing.OutputEstimated {
+			// No upstream usage was sent. Use the same tokenizer result as
+			// settlement without exposing the billing snapshot to the client.
+			common.SetContextKey(c, constant.ContextKeyLocalCountTokens, true)
+			usage = &dto.Usage{PromptTokens: observed.PromptTokens, CompletionTokens: observed.CompletionTokens, TotalTokens: observed.TotalTokens}
+		} else {
+			usage = service.ResponseText2Usage(c, state.UsageText(), info.UpstreamModelName, info.GetEstimatePromptTokens())
+		}
 		state.SetUsage(usage)
 	}
 	if info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone {

@@ -175,10 +175,6 @@ func applyLogicalSmartScheduleRuntimeRoutes(
 		}]
 		if exists {
 			state := &overlay.state
-			if !state.Participates() {
-				delete(routes, group)
-				continue
-			}
 			route.StabilityState = state.StabilityState
 			route.TemporaryTrafficKind = state.TemporaryTrafficKind
 			route.SampleSince = state.TemporaryTrafficSince

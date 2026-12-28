@@ -184,6 +184,7 @@ func epayCallbackPartnerMatches(client *epay.Client, params map[string]string) b
 type topUpQuantity struct {
 	requested      int64
 	units          decimal.Decimal
+	quotaPerUnit   decimal.Decimal
 	unroundedQuota decimal.Decimal
 	quota          int
 }
@@ -200,7 +201,7 @@ func unroundedTopUpQuantity(amount int64) (topUpQuantity, error) {
 		credit = units
 		units = credit.Div(rate)
 	}
-	return topUpQuantity{requested: amount, units: units, unroundedQuota: credit}, nil
+	return topUpQuantity{requested: amount, units: units, quotaPerUnit: rate, unroundedQuota: credit}, nil
 }
 
 func parseTopUpQuantity(amount int64) (topUpQuantity, error) {
@@ -212,7 +213,7 @@ func parseTopUpQuantity(amount int64) (topUpQuantity, error) {
 	if err != nil {
 		maximum := decimal.NewFromInt(common.MaxWalletQuota)
 		if operation_setting.GetQuotaDisplayType() != operation_setting.QuotaDisplayTypeTokens {
-			maximum = maximum.Div(decimal.NewFromFloat(common.QuotaPerUnit)).Floor()
+			maximum = maximum.Div(q.quotaPerUnit).Floor()
 		}
 		return topUpQuantity{}, common.NewMessage("Top-up amount cannot exceed {{max}}", map[string]any{"max": maximum.IntPart()})
 	}
@@ -253,7 +254,7 @@ func (q topUpQuantity) pendingOrder(userID int, tradeNo, provider, method string
 
 // Stripe also applies the group ratio to wallet credit. Read the ratio once
 // so a settings change cannot give the two sides of a quote different rates.
-func (q topUpQuantity) paymentTerms(unitPrice float64, group string) (groupRatio, total decimal.Decimal) {
+func (q topUpQuantity) paymentTerms(unitPrice float64, group string) (groupRatio, adjustedPrice decimal.Decimal) {
 	ratio := common.GetTopupGroupRatio(group)
 	if ratio == 0 {
 		ratio = 1
@@ -268,17 +269,31 @@ func (q topUpQuantity) paymentTerms(unitPrice float64, group string) (groupRatio
 		}
 	}
 	groupRatio = decimal.NewFromFloat(ratio)
-	total = q.units.Mul(decimal.NewFromFloat(unitPrice)).Mul(groupRatio).Mul(decimal.NewFromFloat(discount))
-	return groupRatio, total
+	adjustedPrice = decimal.NewFromFloat(unitPrice).Mul(groupRatio).Mul(decimal.NewFromFloat(discount))
+	return groupRatio, adjustedPrice
 }
 
 func (q topUpQuantity) payMoney(unitPrice float64, group string) float64 {
-	_, total := q.paymentTerms(unitPrice, group)
-	money := total.InexactFloat64()
+	_, adjustedPrice := q.paymentTerms(unitPrice, group)
+	money := q.units.Mul(adjustedPrice).InexactFloat64()
 	if math.IsInf(money, 0) {
 		return 0
 	}
 	return money
+}
+
+// Keep Epay's existing gateway rounding and record exactly the quoted amount.
+func (q topUpQuantity) epayAmount(group string) (string, float64) {
+	money := q.payMoney(operation_setting.Price, group)
+	if money < 0.01 {
+		return "", 0
+	}
+	amount := strconv.FormatFloat(money, 'f', 2, 64)
+	rounded, err := strconv.ParseFloat(amount, 64)
+	if err != nil {
+		return "", 0
+	}
+	return amount, rounded
 }
 
 // Epay and Stripe configure minima in price units. Waffo and Pancake
@@ -369,8 +384,8 @@ func RequestEpay(c *gin.Context) {
 		paymentError(c, common.NewMessage("Failed to get the user group"))
 		return
 	}
-	payMoney := quantity.payMoney(operation_setting.Price, group)
-	if payMoney < 0.01 {
+	amount, payMoney := quantity.epayAmount(group)
+	if amount == "" {
 		paymentError(c, common.NewMessage("Payment amount is too low"))
 		return
 	}
@@ -394,7 +409,7 @@ func RequestEpay(c *gin.Context) {
 		Type:           req.PaymentMethod,
 		ServiceTradeNo: tradeNo,
 		Name:           fmt.Sprintf("TUC%d", req.Amount),
-		Money:          strconv.FormatFloat(payMoney, 'f', 2, 64),
+		Money:          amount,
 		Device:         epay.PC,
 		NotifyUrl:      notifyUrl,
 		ReturnUrl:      returnUrl,
@@ -574,12 +589,12 @@ func RequestAmount(c *gin.Context) {
 		paymentError(c, common.NewMessage("Failed to get the user group"))
 		return
 	}
-	payMoney := quantity.payMoney(operation_setting.Price, group)
-	if payMoney < 0.01 {
+	amount, _ := quantity.epayAmount(group)
+	if amount == "" {
 		paymentError(c, common.NewMessage("Payment amount is too low"))
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"message": "success", "data": strconv.FormatFloat(payMoney, 'f', 2, 64)})
+	c.JSON(http.StatusOK, gin.H{"message": "success", "data": amount})
 }
 
 // The history API exposes price units, including fractional token purchases.

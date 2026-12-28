@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"strings"
 	"testing"
 
@@ -62,15 +63,18 @@ func TestSetUpLoggerMasksQueryCredentials(t *testing.T) {
 }
 
 func TestAccessAndPanicLogsFollowLogRotation(t *testing.T) {
-	previousMode, previousWriter, previousErrorWriter := gin.Mode(), gin.DefaultWriter, gin.DefaultErrorWriter
-	previousLogDir := *common.LogDir
+	// SetupLogger keeps the active file open for the process lifetime.
+	// Let the parent remove the directory after Windows releases the handle.
+	dir := os.Getenv("NEW_API_TEST_ROTATION_DIR")
+	if dir == "" {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$", "-test.count=1")
+		cmd.Env = append(os.Environ(), "NEW_API_TEST_ROTATION_DIR="+t.TempDir())
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", output)
+		return
+	}
 	gin.SetMode(gin.TestMode)
-	*common.LogDir = t.TempDir()
-	t.Cleanup(func() {
-		gin.SetMode(previousMode)
-		gin.DefaultWriter, gin.DefaultErrorWriter = previousWriter, previousErrorWriter
-		*common.LogDir = previousLogDir
-	})
+	*common.LogDir = dir
 
 	logger.SetupLogger()
 	router := gin.New()

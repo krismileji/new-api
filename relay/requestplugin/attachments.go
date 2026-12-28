@@ -583,7 +583,11 @@ func (m *callMedia) mark(key, status, reason string) {
 }
 
 func (m *callMedia) markRewritten(ref string) {
-	m.mark(ref, attachmentChecked, "")
+	// Normalizing Base64 can succeed even when media.text was refused.
+	// Report the new encoding without claiming the contents were checked.
+	if mark := m.marks[ref]; mark == nil || mark.Reason != uncheckedNotRewritable {
+		m.mark(ref, attachmentChecked, "")
+	}
 	m.marks[ref].Rewritten = true
 }
 

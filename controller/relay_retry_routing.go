@@ -120,7 +120,11 @@ func (routing *relayRetryRouting) retrySameChannel(channel *model.Channel, group
 }
 
 func (routing *relayRetryRouting) keepRateLimitedCredential(c *gin.Context) {
-	routing.sameCredential = &relayRetryCredential{
+	routing.sameCredential = relayRetryCredentialFromContext(c)
+}
+
+func relayRetryCredentialFromContext(c *gin.Context) *relayRetryCredential {
+	return &relayRetryCredential{
 		key:      common.GetContextKeyString(c, constant.ContextKeyChannelKey),
 		index:    common.GetContextKeyInt(c, constant.ContextKeyChannelMultiKeyIndex),
 		multiKey: common.GetContextKeyBool(c, constant.ContextKeyChannelIsMultiKey),

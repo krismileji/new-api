@@ -311,12 +311,16 @@ func TestChannelSmartScheduleSingleMemberFailoverDatabaseMatrix(t *testing.T) {
 			models := []string{"model-a", exact, wildcard}
 			policy := channelSmartScheduleTestGroupPolicy(
 				"vip", channelMonitorSmartScheduleStrategyRatio, true, channelMonitorSmartScheduleApplyPriorityWeight,
-				models, 3, 80, 30,
+				append(models, "pinned"), 3, 80, 30,
 			)
 			policy.ImmediateEjectionEnabled = common.GetPointer(true)
 			policy.ConsecutiveFailureThreshold = common.GetPointer(2)
 			policy.RecoverySuccessThreshold = common.GetPointer(1)
 			policy.FixedOrder = &model.ChannelSmartScheduleFixedOrder{Mode: "manual", ChannelIDs: []int{9802, 9901}}
+			policy.ModelFixedOrders = map[string]model.ChannelSmartScheduleFixedOrder{
+				wildcard: {Mode: "manual", ChannelIDs: []int{9802}, AllowFallback: common.GetPointer(false)},
+				"pinned": {Mode: "auto"},
+			}
 			usePersistedChannelMonitorOptions(t, db, map[string]string{
 				channelMonitorSmartScheduleEnabledOption:           "true",
 				channelMonitorSmartScheduleGroupPoliciesOption:     channelSmartScheduleTestGroupPoliciesJSON(t, policy),
@@ -327,20 +331,81 @@ func TestChannelSmartScheduleSingleMemberFailoverDatabaseMatrix(t *testing.T) {
 				ch := model.Channel{Id: id, Name: "member", Status: common.ChannelStatusEnabled, Group: "vip", Models: strings.Join(models, ",")}
 				if id == 9802 {
 					ch.LogicalChannelID = &group.Id
+					ch.Models += ",pinned"
 				}
 				require.NoError(t, db.Create(&ch).Error)
-				for _, name := range models {
+				for _, name := range ch.GetModels() {
 					require.NoError(t, db.Create(&model.Ability{
 						ChannelId: id, Group: "vip", Model: name, Enabled: true, Priority: common.GetPointer(int64(3)), Weight: 100,
 					}).Error)
 					require.NoError(t, db.Create(&model.ChannelSmartScheduleRouteState{
 						ChannelId: id, GroupName: "vip", ModelName: name, ParticipationSet: true, Revision: 1,
+						Excluded: id == 9802 && (name == wildcard || name == "pinned"),
 					}).Error)
 				}
 			}
 			require.NoError(t, db.Create(&model.ChannelLogicalGroupMember{
 				LogicalGroupID: group.Id, ChannelID: 9802, Weight: 100, AddressFingerprint: strings.Repeat("a", 64),
 			}).Error)
+
+			// Existing shared records were seeded while the member was excluded.
+			// Both participation APIs must take effect without a membership edit.
+			for _, name := range []string{"pinned", wildcard} {
+				rows, err := model.GetChannelSmartScheduleRoutePool("vip", name)
+				require.NoError(t, err)
+				_, err = model.CoalesceChannelSmartScheduleSchedulingRoutes(rows, "single")
+				require.NoError(t, err)
+			}
+			_, _, err := model.SaveChannelSmartScheduleRouteConfig(9802, "vip", "pinned", false)
+			require.NoError(t, err)
+			first, err := model.GetRandomSatisfiedChannel("vip", "pinned", 0, nil)
+			require.NoError(t, err)
+			require.NotNil(t, first)
+			assert.Equal(t, 9802, first.Id)
+			_, err = model.SaveChannelSmartScheduleChannelConfig(9802, false)
+			require.NoError(t, err)
+			pin := model.ChannelSmartScheduleRoutePrimaryOptions{DurationMinutes: -1, AllowStabilityDegrade: false}
+			_, err = model.SaveChannelSmartScheduleRoutePrimary(9802, "vip", "pinned", pin)
+			require.NoError(t, err)
+			routes, err := model.GetChannelSmartScheduleRoutePool("vip", "pinned")
+			require.NoError(t, err)
+			routes, err = model.CoalesceChannelSmartScheduleSchedulingRoutes(routes, "single")
+			require.NoError(t, err)
+			require.Len(t, routes, 1)
+			assert.True(t, routes[0].State.Participates())
+			assert.Greater(t, routes[0].State.ManualPrimaryUntil, common.GetTimestamp())
+			until := common.GetTimestamp() + 600
+			protected, err := model.ProtectChannelSmartScheduleRouteOnShortTermFailure(9802, "vip", "pinned", until, "失败", "single")
+			require.NoError(t, err)
+			assert.False(t, protected.Handled)
+			_, err = model.SaveChannelSmartScheduleRoutePrimary(9802, "vip", "pinned", model.ChannelSmartScheduleRoutePrimaryOptions{})
+			require.NoError(t, err)
+			protected, err = model.ProtectChannelSmartScheduleRouteOnShortTermFailure(9802, "vip", "pinned", until, "失败", "single")
+			require.NoError(t, err)
+			require.True(t, protected.Handled)
+			_, err = model.SaveChannelSmartScheduleRoutePrimary(9802, "vip", "pinned", pin)
+			require.ErrorIs(t, err, model.ErrChannelSmartScheduleRouteStabilityProtected)
+			cleared, err := model.ClearChannelSmartScheduleRouteStability(9802, "vip", "pinned", 3, 100)
+			require.NoError(t, err)
+			assert.True(t, cleared.Cleared)
+			assert.Positive(t, cleared.ObservationSince)
+			runtime, err := model.GetChannelSmartScheduleRuntimeRoutes(9802, "pinned")
+			require.NoError(t, err)
+			require.Contains(t, runtime, "vip")
+			assert.Empty(t, runtime["vip"].StabilityState)
+			_, err = model.ProtectChannelSmartScheduleRouteOnShortTermFailure(9802, "vip", "pinned", until, "失败", "single")
+			require.NoError(t, err)
+			rule := model.ChannelSmartScheduleChannelPrimaryRuleOptions{Group: "vip", DurationMinutes: -1}
+			_, err = model.SaveChannelSmartScheduleChannelPrimaryRule(9802, rule)
+			require.ErrorIs(t, err, model.ErrChannelSmartScheduleChannelPrimaryRuleStabilityProtected)
+			rule.ConfirmStabilityOverride = true
+			fixed, err := model.SaveChannelSmartScheduleChannelPrimaryRule(9802, rule)
+			require.NoError(t, err)
+			assert.Equal(t, 1, fixed.FixedRoutes)
+			runtime, err = model.GetChannelSmartScheduleRuntimeRoutes(9802, "pinned")
+			require.NoError(t, err)
+			require.Contains(t, runtime, "vip")
+			assert.Empty(t, runtime["vip"].StabilityState)
 
 			for _, cached := range []bool{false, true} {
 				common.MemoryCacheEnabled = cached
@@ -520,6 +585,13 @@ func TestChannelSmartScheduleLogicalStabilityReleaseDatabaseMatrix(t *testing.T)
 			require.NoError(t, err)
 			require.Equal(t, model.ChannelSmartScheduleStabilityProbing, runtime["vip"].StabilityState)
 			assert.GreaterOrEqual(t, runtime["vip"].SampleSince, now)
+			// A success before the failed trial cannot count toward the next recovery.
+			var member model.Channel
+			require.NoError(t, db.First(&member, 9301).Error)
+			recorded, reason := recordManualChannelSmartScheduleProbeResult(&member, testResult{
+				requestDispatched: true, originalModelName: "due",
+			}, 100)
+			require.True(t, recorded, reason)
 			runtimeError := types.NewErrorWithStatusCode(errors.New("上游返回 503"), types.ErrorCodeGetChannelFailed, 503)
 			require.NoError(t, applyChannelSmartScheduleRuntimeFailureWithSource(
 				9302, "due", runtimeError, false, false, true, &channelSmartScheduleRuntimeHealthSnapshot{}, false, now, 1,
@@ -527,8 +599,6 @@ func TestChannelSmartScheduleLogicalStabilityReleaseDatabaseMatrix(t *testing.T)
 			runtime, err = model.GetChannelSmartScheduleRuntimeRoutes(9301, "due")
 			require.NoError(t, err)
 			require.Equal(t, model.ChannelSmartScheduleStabilityDegraded, runtime["vip"].StabilityState)
-			var member model.Channel
-			require.NoError(t, db.First(&member, 9301).Error)
 			// A retried status-probe result is one success. The next distinct
 			// manual probe is still required to meet the threshold of two.
 			for range 2 {
@@ -540,7 +610,7 @@ func TestChannelSmartScheduleLogicalStabilityReleaseDatabaseMatrix(t *testing.T)
 			runtime, err = model.GetChannelSmartScheduleRuntimeRoutes(9302, "due")
 			require.NoError(t, err)
 			require.Equal(t, model.ChannelSmartScheduleStabilityDegraded, runtime["vip"].StabilityState)
-			recorded, reason := recordManualChannelSmartScheduleProbeResult(&member, testResult{
+			recorded, reason = recordManualChannelSmartScheduleProbeResult(&member, testResult{
 				requestDispatched: true, originalModelName: "due",
 			}, 100)
 			require.True(t, recorded, reason)
@@ -552,6 +622,46 @@ func TestChannelSmartScheduleLogicalStabilityReleaseDatabaseMatrix(t *testing.T)
 			assert.Empty(t, routes[0].State.StabilityState)
 			assert.Equal(t, int64(3), routes[0].Priority)
 			assert.Equal(t, uint(100), routes[0].Weight)
+
+			// A paused pin on a sibling cannot prevent protection of the live route.
+			_, err = model.SaveChannelSmartScheduleRoutePrimary(9302, "vip", "due",
+				model.ChannelSmartScheduleRoutePrimaryOptions{DurationMinutes: -1, AllowStabilityDegrade: false})
+			require.NoError(t, err)
+			_, err = model.SaveChannelSmartScheduleGroupPause(9302, "vip", "due", 10)
+			require.NoError(t, err)
+			members, err := model.GetChannelSmartScheduleRoutePoolForRefresh(t.Context(), "vip", "due")
+			require.NoError(t, err)
+			require.Len(t, members, 2)
+			require.Greater(t, members[1].State.ManualPrimaryUntil, now)
+			routes, err = model.CoalesceChannelSmartScheduleSchedulingRoutes(members, "")
+			require.NoError(t, err)
+			require.Len(t, routes, 1)
+			assert.Equal(t, 9301, routes[0].ChannelId)
+			assert.Zero(t, routes[0].State.ManualPrimaryUntil)
+			protected, err := model.ProtectChannelSmartScheduleRouteOnShortTermFailure(9301, "vip", "due", now+600, "失败", "")
+			require.NoError(t, err)
+			assert.True(t, protected.Handled)
+
+			// An excluded sibling cannot lend its availability to a paused or disabled member.
+			members[0].State.Excluded = true
+			routes, err = model.CoalesceChannelSmartScheduleSchedulingRoutes(members, "")
+			require.NoError(t, err)
+			require.Len(t, routes, 1)
+			assert.True(t, routes[0].TrafficPaused(now))
+			assert.Equal(t, []int{9301, 9302}, routes[0].LogicalMemberIds)
+			members[1].TrafficPausedUntil, members[1].Enabled = 0, false
+			routes, err = model.CoalesceChannelSmartScheduleSchedulingRoutes(members, "")
+			require.NoError(t, err)
+			require.Len(t, routes, 1)
+			assert.False(t, routes[0].Enabled)
+
+			require.NoError(t, service.DeleteLogicalChannelGroup(group.Id, group.Revision))
+			var detached []model.Channel
+			require.NoError(t, db.Where("id IN ?", []int{9301, 9302}).Find(&detached).Error)
+			require.Len(t, detached, 2)
+			for _, channel := range detached {
+				assert.Nil(t, channel.LogicalChannelID)
+			}
 		})
 	}
 }

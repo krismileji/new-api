@@ -1038,7 +1038,12 @@ function GroupPricingSection(props: GroupPricingSectionProps) {
   if (props.model.price_unavailable) return null
   const variants = props.model.billing_plugin_variants
   if (!variants?.length) {
-    return <ProviderGroupPricingSection {...props} />
+    return (
+      <ProviderGroupPricingSection
+        {...props}
+        model={withBasePricing(props.model)}
+      />
+    )
   }
   const ordinary = props.model.ordinary_pricing
   return (

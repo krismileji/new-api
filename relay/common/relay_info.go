@@ -90,8 +90,18 @@ type GenerationFacts struct {
 	OpenAIFields      OpenAIUsageFields
 	HasOutput         bool
 	JSONUnfinished    bool
+	JSONFailureCode   string
 	DownstreamStopped bool
 	toolCalls         map[string]struct{}
+}
+
+// GenerationOutcome keeps explicit JSON failures visible to health sampling
+// without creating a stream or treating a missing status as a channel fault.
+func (info *RelayInfo) GenerationOutcome() StreamOutcome {
+	if code := info.Generation.JSONFailureCode; code != "" {
+		return StreamOutcome{Response: ResponseOutcomeFailed, ErrorCode: code}
+	}
+	return info.StreamStatus.OutcomeSnapshot()
 }
 
 // OpenAIUsageFields 记录原文中实际出现的字段。DTO 中缺失和显式 0 都会变成 int(0)。
@@ -583,7 +593,13 @@ func GenRelayInfoResponses(c *gin.Context, request *dto.OpenAIResponsesRequest) 
 	info := genBaseRelayInfo(c, request)
 	info.RelayMode = relayconstant.RelayModeResponses
 	info.RelayFormat = types.RelayFormatOpenAIResponses
+	info.InitResponsesTools(request)
+	return info
+}
 
+// InitResponsesTools records declarations before the adaptor chooses a search
+// price key. A converted request can declare different tools on each attempt.
+func (info *RelayInfo) InitResponsesTools(request *dto.OpenAIResponsesRequest) {
 	info.ResponsesUsageInfo = &ResponsesUsageInfo{
 		BuiltInTools: make(map[string]*BuildInToolInfo),
 	}
@@ -596,7 +612,6 @@ func GenRelayInfoResponses(c *gin.Context, request *dto.OpenAIResponsesRequest) 
 			}
 		}
 	}
-	return info
 }
 
 func GenRelayInfoGemini(c *gin.Context, request dto.Request) *RelayInfo {

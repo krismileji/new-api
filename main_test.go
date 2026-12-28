@@ -134,7 +134,7 @@ func TestHTTPAccountingDrainJoinsHijackedSettlement(t *testing.T) {
 	select {
 	case <-hijacked:
 	case <-ctx.Done():
-		t.Fatal("handler did not hijack the connection")
+		require.FailNow(t, "handler did not hijack the connection")
 	}
 	require.NoError(t, srv.Config.Shutdown(ctx)) // net/http does not join this handler.
 	done := make(chan error, 1)
@@ -142,11 +142,11 @@ func TestHTTPAccountingDrainJoinsHijackedSettlement(t *testing.T) {
 	select {
 	case <-disconnected:
 	case <-ctx.Done():
-		t.Fatal("drain did not close the hijacked socket")
+		require.FailNow(t, "drain did not close the hijacked socket")
 	}
 	select {
 	case err := <-done:
-		t.Fatalf("drain returned before settlement: %v", err)
+		require.FailNowf(t, "drain returned before settlement", "drain error: %v", err)
 	default:
 	}
 	releaseOnce.Do(func() { close(release) })
@@ -154,7 +154,7 @@ func TestHTTPAccountingDrainJoinsHijackedSettlement(t *testing.T) {
 	select {
 	case <-settled:
 	default:
-		t.Fatal("settlement did not finish")
+		require.FailNow(t, "settlement did not finish")
 	}
 	late := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/", nil)

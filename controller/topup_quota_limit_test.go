@@ -307,7 +307,7 @@ func TestStripeCreditedQuotaIncludesGroupRatio(t *testing.T) {
 	common.QuotaPerUnit, operation_setting.GetGeneralSetting().QuotaDisplayType = 500000, operation_setting.QuotaDisplayTypeUSD
 	setting.StripeUnitPrice, setting.StripeMinTopUp = 1, 1
 	operation_setting.GetPaymentSetting().AmountDiscount = nil
-	require.NoError(t, common.UpdateTopupGroupRatioByJSONString(`{"vip":2,"free":0,"bonus":4}`))
+	require.NoError(t, common.UpdateTopupGroupRatioByJSONString(`{"default":1,"vip":2,"free":0,"bonus":4}`))
 	for _, amount := range []int64{2147, 2148} {
 		q, err := quoteStripeTopUp(amount, "vip")
 		require.NoError(t, err)
@@ -329,6 +329,15 @@ func TestStripeCreditedQuotaIncludesGroupRatio(t *testing.T) {
 	common.QuotaPerUnit = common.MaxWalletQuota
 	_, err = quoteStripeTopUp(1, "vip")
 	require.Error(t, err)
+
+	// 301000 / 300000 is recurring, but the exact total is 1.505.
+	common.QuotaPerUnit = 300000
+	operation_setting.GetGeneralSetting().QuotaDisplayType = operation_setting.QuotaDisplayTypeTokens
+	setting.StripeUnitPrice = 1.50
+	q, err = quoteStripeTopUp(301000, "default")
+	require.NoError(t, err)
+	assert.Equal(t, "1.51", q.total.StringFixed(2))
+	assert.Equal(t, 301000, q.creditQuota)
 }
 
 func TestTokenTopUpSettlement(t *testing.T) {
@@ -358,22 +367,24 @@ func TestTokenTopUpSettlement(t *testing.T) {
 	require.NoError(t, db.AutoMigrate(&model.TopUp{}, &model.Log{}))
 	user := model.User{Username: "token-topup", Group: "default", Quota: 7}
 	require.NoError(t, db.Create(&user).Error)
-	submit := func(amount int64) *httptest.ResponseRecorder {
+	request := func(handler gin.HandlerFunc, amount int64) *httptest.ResponseRecorder {
 		rec := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(rec)
 		c.Set("id", user.Id)
 		c.Request = httptest.NewRequest(http.MethodPost, "/api/user/pay", strings.NewReader(fmt.Sprintf(`{"amount":%d,"payment_method":"alipay"}`, amount)))
 		c.Request.Header.Set("Content-Type", "application/json")
-		RequestEpay(c)
+		handler(c)
 		return rec
 	}
+	quote := request(RequestAmount, 507000)
+	require.JSONEq(t, `{"message":"success","data":"1.01"}`, quote.Body.String())
 	for _, manual := range []bool{false, true} {
 		before := user.Quota
-		rec := submit(750000)
-		require.Contains(t, rec.Body.String(), `"money":"1.50"`)
+		rec := request(RequestEpay, 507000)
+		require.Contains(t, rec.Body.String(), `"money":"1.01"`)
 		var order model.TopUp
 		require.NoError(t, db.Last(&order).Error)
-		assert.Equal(t, 1.5, order.Money)
+		assert.Equal(t, 1.01, order.Money)
 		if manual {
 			// The credit must not depend on a later change of the display type or rate.
 			common.QuotaPerUnit = 1000000
@@ -388,7 +399,7 @@ func TestTokenTopUpSettlement(t *testing.T) {
 		require.NoError(t, err)
 		assert.True(t, done)
 		require.NoError(t, db.First(&user, user.Id).Error)
-		assert.Equal(t, before+750000, user.Quota)
+		assert.Equal(t, before+507000, user.Quota)
 		require.NoError(t, db.First(&order, order.Id).Error)
 		history, err := common.Marshal(topUpHistory([]*model.TopUp{&order}))
 		require.NoError(t, err)
@@ -399,14 +410,14 @@ func TestTokenTopUpSettlement(t *testing.T) {
 		}
 		require.NoError(t, common.Unmarshal(history, &items))
 		require.Len(t, items, 1)
-		assert.Equal(t, 1.5, items[0].Amount)
-		assert.Equal(t, 750000, items[0].CreditQuota)
+		assert.Equal(t, 1.014, items[0].Amount)
+		assert.Equal(t, 507000, items[0].CreditQuota)
 		assert.Equal(t, order.TradeNo, items[0].TradeNo)
 	}
 	common.QuotaPerUnit = 500000
 	operation_setting.GetGeneralSetting().QuotaDisplayType = operation_setting.QuotaDisplayTypeTokens
 	require.NoError(t, db.Model(&user).Update("quota", common.MaxWalletQuota-600000).Error)
-	assert.Contains(t, submit(750000).Body.String(), "Top-up quota limit exceeded")
+	assert.Contains(t, request(RequestEpay, 750000).Body.String(), "Top-up quota limit exceeded")
 	var count int64
 	require.NoError(t, db.Model(&model.TopUp{}).Count(&count).Error)
 	assert.Equal(t, int64(2), count)

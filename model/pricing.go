@@ -164,6 +164,7 @@ func pricingUsesRelayRoutes(channelType int) bool {
 func loadPricingAdvancedCustomConfigs(enableAbilities []AbilityWithChannel) map[int]*dto.AdvancedCustomConfig {
 	channelIDs := make([]int, 0)
 	seen := make(map[int]struct{})
+	configs := make(map[int]*dto.AdvancedCustomConfig)
 	for _, ability := range enableAbilities {
 		if !pricingUsesRelayRoutes(ability.ChannelType) {
 			continue
@@ -172,23 +173,26 @@ func loadPricingAdvancedCustomConfigs(enableAbilities []AbilityWithChannel) map[
 			continue
 		}
 		seen[ability.ChannelId] = struct{}{}
+		if ability.ChannelType == constant.ChannelTypeTaskPlugin {
+			channel := Channel{Type: ability.ChannelType, Setting: ability.TaskSetting}
+			if ability.TaskOtherSettings != nil {
+				channel.OtherSettings = *ability.TaskOtherSettings
+			}
+			configs[ability.ChannelId] = channelRelayConfig(&channel)
+			continue
+		}
 		channelIDs = append(channelIDs, ability.ChannelId)
 	}
 	if len(channelIDs) == 0 {
-		return nil
+		return configs
 	}
 
-	configs := make(map[int]*dto.AdvancedCustomConfig, len(channelIDs))
 	if common.MemoryCacheEnabled {
 		channelSyncLock.RLock()
 		defer channelSyncLock.RUnlock()
 		for _, channelID := range channelIDs {
 			if config := channel2advancedCustomConfig[channelID]; config != nil {
 				configs[channelID] = config
-			} else if channel := channelsIDM[channelID]; channel != nil {
-				if config := channelRelayConfig(channel); config != nil {
-					configs[channelID] = config
-				}
 			}
 		}
 		return configs
@@ -198,10 +202,6 @@ func loadPricingAdvancedCustomConfigs(enableAbilities []AbilityWithChannel) map[
 		channel, err := CacheGetChannel(channelID)
 		if err != nil {
 			common.SysLog(common.LogText("load advanced custom channel settings error: channel_id=%d, error=%v", channelID, err))
-			continue
-		}
-		if config := channelRelayConfig(channel); config != nil {
-			configs[channelID] = config
 			continue
 		}
 		if channel.Type != constant.ChannelTypeAdvancedCustom {
@@ -261,6 +261,7 @@ func updatePricing() {
 
 	modelGroupsMap := make(map[string]*types.Set[string])
 	pluginGeneration := jsplugin.DefaultRegistry.Generation()
+	advancedCustomConfigs := loadPricingAdvancedCustomConfigs(enableAbilities)
 	// Shared model -> provider -> groups with an enabled channel.
 	sharedGroups := make(map[string]map[string][]string)
 	ordinaryGroups := make(map[string][]string)
@@ -301,9 +302,18 @@ func updatePricing() {
 				if !serves {
 					continue
 				}
-				relays = relays || provider.Meta.RelaysModel(ability.Model)
+				if ability.ChannelType != constant.ChannelTypeTaskPlugin {
+					relays = relays || provider.Meta.RelaysModel(ability.Model)
+				}
 				if !slices.Contains(byProvider[key], ability.Group) {
 					byProvider[key] = append(byProvider[key], ability.Group)
+				}
+			}
+			// A type-61 channel may bind a relay-only plugin, or disable
+			// every client route of a plugin that also serves tasks.
+			if ability.ChannelType == constant.ChannelTypeTaskPlugin {
+				if config := advancedCustomConfigs[ability.ChannelId]; config != nil {
+					relays = jsplugin.Meta{Relay: config.Routes}.RelaysModel(ability.Model)
 				}
 			}
 			if relays || (ability.ChannelType != constant.ChannelTypeTaskPlugin && !claimed) {
@@ -327,7 +337,6 @@ func updatePricing() {
 
 	//这里使用切片而不是Set，因为一个模型可能支持多个端点类型，并且第一个端点是优先使用端点
 	modelSupportEndpointsStr := make(map[string][]string)
-	advancedCustomConfigs := loadPricingAdvancedCustomConfigs(enableAbilities)
 
 	// 先根据已有能力填充原生端点
 	for _, ability := range enableAbilities {
@@ -545,7 +554,7 @@ func updatePricing() {
 			if tieredModel {
 				hasOrdinaryPrice = !billingexpr.UsedVars(pricing.BillingExpr)["u"]
 			}
-			pricing.OrdinaryPricing = hasOrdinaryPrice && (relayed || ordinaryChannelModels[model])
+			pricing.OrdinaryPricing = hasOrdinaryPrice && (ordinaryChannelModels[model] || sharedGroups[model] == nil && relayed)
 		}
 		pricingMap = append(pricingMap, pricing)
 	}

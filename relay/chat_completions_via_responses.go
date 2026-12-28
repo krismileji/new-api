@@ -128,6 +128,10 @@ func relayResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, adaptor 
 
 	info.RelayMode = relayconstant.RelayModeResponses
 	info.RequestURLPath = "/v1/responses"
+	// The first Init configured the client protocol's conversion options.
+	// Select the upstream vendor's usage reader after switching protocols.
+	info.InitResponsesTools(responsesReq)
+	adaptor.Init(info)
 
 	convertedRequest, err := adaptor.ConvertOpenAIResponsesRequest(c, info, *responsesReq)
 	if err != nil {

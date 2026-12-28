@@ -27,7 +27,7 @@ func ClassifyRelayOutcome(ctx context.Context, info *relaycommon.RelayInfo, apiE
 	if info == nil || info.PerformanceBusinessRejection {
 		return OutcomeIgnored
 	}
-	stream := info.StreamStatus.OutcomeSnapshot()
+	stream := info.GenerationOutcome()
 	completedNormally := apiErr == nil
 	if info.StreamStatus != nil {
 		completedNormally = completedNormally &&

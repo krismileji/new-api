@@ -172,7 +172,10 @@ func calculateTextToolCallSurchargeWithQuotaPerUnit(ctx *gin.Context, relayInfo 
 			items = collectToolSurchargeItem(items, name, count, summary.ModelName)
 		}
 	}
+	// A converted request restores the client relay mode before settlement.
+	// Responses already accounted for searches, including explicit zeroes.
 	if relayInfo.RelayMode != relayconstant.RelayModeResponses &&
+		relayInfo.GetFinalRequestRelayFormat() != types.RelayFormatOpenAIResponses &&
 		strings.HasSuffix(summary.ModelName, "search-preview") {
 		items = collectToolSurchargeItem(items, dto.BuildInToolWebSearchPreview, 1, summary.ModelName)
 	}

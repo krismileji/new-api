@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -371,16 +372,18 @@ func runChannelSmartScheduleProbeOnce(
 		eligibleRoutes := make([]model.ChannelSmartScheduleRoute, 0, len(probe.routes))
 		minimumIntervalMinutes := 0
 		for _, route := range probe.routes {
-			state := route.State
+			if route.ChannelStatus != common.ChannelStatusEnabled || !route.Enabled || !route.State.Participates() {
+				continue
+			}
+			stability := route.State.StabilityState
 			if probe.logicalSnapshot != nil {
 				schedulingRoute, exists := schedulingRouteByKey[probeRouteKey{subject: key, group: route.Group}]
 				if !exists {
 					continue
 				}
-				state = schedulingRoute.State
+				stability = schedulingRoute.State.StabilityState
 			}
-			if route.ChannelStatus != common.ChannelStatusEnabled || !route.Enabled || !state.Participates() ||
-				!channelSmartScheduleProbeRouteEnabled(state.StabilityState, policyByGroup[route.Group]) {
+			if !channelSmartScheduleProbeRouteEnabled(stability, policyByGroup[route.Group]) {
 				continue
 			}
 			eligibleRoutes = append(eligibleRoutes, route)
@@ -469,6 +472,9 @@ func runChannelSmartScheduleProbeOnce(
 			channel *model.Channel
 		}
 		eligibleByChannel := make(map[int]eligibleProbeMember)
+		// One member sends the probe. Each participating group needs its
+		// own route for recovery, even when its member set is different.
+		memberByGroup := make(map[string]int)
 		candidateRoutes := make([]model.ChannelSmartScheduleRoute, 0, len(item.routes))
 		for _, candidateRoute := range item.routes {
 			if candidateRoute.Model == item.requestModel {
@@ -481,7 +487,8 @@ func runChannelSmartScheduleProbeOnce(
 			}
 		}
 		for _, candidateRoute := range candidateRoutes {
-			if _, exists := eligibleByChannel[candidateRoute.ChannelId]; exists {
+			_, knownMember := eligibleByChannel[candidateRoute.ChannelId]
+			if knownMember && memberByGroup[candidateRoute.Group] != 0 {
 				continue
 			}
 			var currentRoute model.ChannelSmartScheduleRoute
@@ -497,7 +504,8 @@ func runChannelSmartScheduleProbeOnce(
 				currentRoute, currentChannel, found, eligibilityErr = model.LookupChannelSmartScheduleProbeRoute(
 					candidateRoute.ChannelId, candidateRoute.Group, candidateRoute.Model,
 				)
-				eligible = found && currentRoute.ChannelStatus == common.ChannelStatusEnabled && currentRoute.Enabled &&
+				eligible = found && currentRoute.Model == candidateRoute.Model && currentRoute.State.Participates() &&
+					currentRoute.ChannelStatus == common.ChannelStatusEnabled && currentRoute.Enabled &&
 					service.ChannelRateLimitCooldownUntilMatching(currentRoute.ChannelId, item.requestModel) <= 0
 			}
 			if eligibilityErr != nil {
@@ -505,6 +513,10 @@ func runChannelSmartScheduleProbeOnce(
 			}
 			if eligible && channelSmartScheduleSupportsTextProbe(currentChannel, currentRoute.Model) &&
 				service.CheckChannelProbeAllowed(service.WithChannelProbeTrigger(ctx, model.ChannelStatusProbeTriggerScheduled), currentRoute.ChannelId) == nil {
+				memberByGroup[currentRoute.Group] = currentRoute.ChannelId
+				if knownMember {
+					continue
+				}
 				eligibleByChannel[currentRoute.ChannelId] = eligibleProbeMember{
 					route: currentRoute, channel: currentChannel,
 				}
@@ -619,51 +631,20 @@ func runChannelSmartScheduleProbeOnce(
 			if item.logicalSnapshot != nil {
 				recoveryModel = route.Model
 			}
-			recoveryRequest, recoveryErr := channelSmartScheduleProbeRecoveryRequest(
-				route.ChannelId,
-				recoveryModel,
-				probeTime,
-				true,
-				message,
-			)
-			if recoveryErr != nil {
-				return result, recoveryErr
-			}
 			sample := model.ChannelSmartScheduleModelSampleResult{
 				ChannelId: route.ChannelId, Model: recoveryModel,
 				Source:      model.ChannelSmartScheduleSampleSourceScheduledProbe,
 				WindowStart: retentionStart, Time: probeTime, Success: succeeded, Error: message,
-				DurationMs:    &probeDurationMs,
-				FirstTokenMs:  probeResult.firstResponseMilliseconds,
-				TPS:           probeResult.tokensPerSecond,
-				ProbeRecovery: recoveryRequest,
+				DurationMs:   &probeDurationMs,
+				FirstTokenMs: probeResult.firstResponseMilliseconds,
+				TPS:          probeResult.tokensPerSecond,
 			}
-			writeApplied := true
-			var saveErr error
-			if item.logicalSnapshot != nil {
-				if !model.IsLogicalChannelGroupingEnabled() {
-					writeApplied = false
-				} else {
-					frozenIdentity := item.identity
-					frozenIdentity.ChannelID = route.ChannelId
-					_, saveErr = model.SaveLogicalChannelSmartScheduleModelSample(
-						frozenIdentity, route.Group, sample, settings.SmartScheduleControlRevision,
-					)
-				}
-			} else {
-				_, saveErr = model.SaveChannelSmartScheduleModelSample(sample)
-			}
+			memberByGroup[route.Group] = route.ChannelId
+			writeApplied, saveErr := saveScheduledChannelSmartScheduleProbe(
+				sample, item.identity, memberByGroup, settings.SmartScheduleControlRevision,
+			)
 			if saveErr != nil {
-				if item.logicalSnapshot == nil ||
-					(!errors.Is(saveErr, model.ErrChannelLogicalGroupRevisionConflict) &&
-						!errors.Is(saveErr, model.ErrLogicalChannelSelectionGroupDisabled) &&
-						!errors.Is(saveErr, model.ErrChannelMonitorSettingsChanged)) {
-					return result, saveErr
-				}
-				writeApplied = false
-			}
-			if writeApplied {
-				applyChannelSmartScheduleProbeRecoveryResult(route.ChannelId, recoveryModel, recoveryRequest)
+				return result, saveErr
 			}
 			if writeApplied && !succeeded && probeResult.newAPIError != nil {
 				protectChannelSmartScheduleScheduledProbeFailureAfterRecoveryResult(
@@ -701,6 +682,43 @@ func runChannelSmartScheduleProbeOnce(
 	}
 	reportProgress(result.Total, result.Total)
 	return result, nil
+}
+
+func saveScheduledChannelSmartScheduleProbe(
+	sample model.ChannelSmartScheduleModelSampleResult,
+	identity model.LogicalChannelIdentity,
+	memberByGroup map[string]int,
+	controlRevision string,
+) (bool, error) {
+	for _, group := range slices.Sorted(maps.Keys(memberByGroup)) {
+		// The representative supplies the group's recovery policy and route.
+		// Keep the actual execution channel on the sample for every group.
+		memberID := memberByGroup[group]
+		recovery, err := channelSmartScheduleProbeRecoveryRequest(memberID, sample.Model, sample.Time, true, sample.Error)
+		if err != nil {
+			return false, err
+		}
+		sample.ProbeRecovery = recovery
+		if identity.Revision > 0 {
+			if !model.IsLogicalChannelGroupingEnabled() {
+				return false, nil
+			}
+			identity.ChannelID = memberID
+			_, err = model.SaveLogicalChannelSmartScheduleModelSample(identity, group, sample, controlRevision)
+			if errors.Is(err, model.ErrChannelLogicalGroupRevisionConflict) ||
+				errors.Is(err, model.ErrLogicalChannelSelectionGroupDisabled) ||
+				errors.Is(err, model.ErrChannelMonitorSettingsChanged) {
+				return false, nil
+			}
+		} else {
+			_, err = model.SaveChannelSmartScheduleModelSample(sample)
+		}
+		if err != nil {
+			return false, err
+		}
+		applyChannelSmartScheduleProbeRecoveryResult(memberID, sample.Model, recovery)
+	}
+	return true, nil
 }
 
 func channelSmartScheduleProbeEligibility(route model.ChannelSmartScheduleRoute, requestModel string) (

@@ -60,8 +60,9 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 	}
 
 	switch converter {
+	case relayconvert.ConverterOpenAIChatToOpenAIResponses:
+		return convertCrossProtocolResponsesRequest(c, info, converter, request)
 	case relayconvert.ConverterOpenAIChatToClaudeMessages,
-		relayconvert.ConverterOpenAIChatToOpenAIResponses,
 		relayconvert.ConverterOpenAIChatToGeminiContent:
 		result, err := service.ConvertRequestByID(c, info, converter, request)
 		if err != nil {
@@ -605,7 +606,7 @@ func (a *Adaptor) convertCrossProtocolChatRequest(c *gin.Context, info *relaycom
 	return a.convertOpenAICompatibleRequest(c, info, chatRequest)
 }
 
-// convertCrossProtocolResponsesRequest converts a Claude or Gemini client
+// convertCrossProtocolResponsesRequest converts a Chat, Claude or Gemini client
 // request for an OpenAI Responses upstream.
 func convertCrossProtocolResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, converter string, request any) (any, error) {
 	result, err := service.ConvertRequestByID(c, info, converter, request)
@@ -616,6 +617,8 @@ func convertCrossProtocolResponsesRequest(c *gin.Context, info *relaycommon.Rela
 	if !ok {
 		return nil, fmt.Errorf("expected OpenAI Responses request, got %T", result.Value)
 	}
+	info.InitResponsesTools(responsesRequest)
+	openai.InitResponsesWebSearch(info)
 	return responsesRequest, nil
 }
 

@@ -2,6 +2,7 @@ package dify
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -318,7 +319,8 @@ func difyStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 	if resp == nil || resp.Body == nil {
 		return nil, types.NewError(errors.New("dify returned an empty response"), types.ErrorCodeBadResponse)
 	}
-	var responseText string
+	var responseText strings.Builder
+	var failure *types.NewAPIError
 	usage := &dto.Usage{}
 	var nodeToken int
 	helper.SetEventStreamHeaders(c)
@@ -331,27 +333,29 @@ func difyStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 		}
 		info.Generation.HasOutput = info.Generation.HasOutput || difyResponse.Answer != "" ||
 			service.UsageHasOutputTokens(&difyResponse.MetaData.Usage)
+		dto.MergeUsageNonZero(usage, &difyResponse.MetaData.Usage)
+		if difyResponse.Event == "error" || difyResponse.Event == "workflow_finished" && difyResponse.Data.Status == "failed" {
+			code := cmp.Or(ojson.Get(data, "code").Str, string(types.ErrorCodeBadResponse))
+			message := cmp.Or(ojson.Get(data, "message").Str, ojson.Get(data, "data.error").Str, "Dify 生成失败")
+			failure = types.WithOpenAIError(types.OpenAIError{Code: code, Message: message}, http.StatusBadGateway)
+			info.StreamStatus.MarkFailed(code, string(types.ErrorTypeUpstreamError), 0)
+			// A failed workflow can still send its final usage in message_end.
+			if difyResponse.Event == "error" {
+				sr.Stop(nil)
+			}
+			return
+		}
 		switch difyResponse.Event {
 		case "message_end":
 			info.StreamStatus.MarkCompleted()
-			usage = &difyResponse.MetaData.Usage
 			sr.Done()
 			return
-		case "error":
-			// Keep the protocol failure for settlement, including any partial output.
-			info.StreamStatus.MarkFailed("error", "", 0)
-			sr.Stop(nil)
-			return
 		case "workflow_finished":
-			if difyResponse.Data.Status == "failed" {
-				info.StreamStatus.MarkFailed("failed", "", 0)
-			} else {
-				info.StreamStatus.MarkCompleted()
-			}
+			info.StreamStatus.MarkCompleted()
 		}
 		openaiResponse := *streamResponseDify2OpenAI(difyResponse)
 		if len(openaiResponse.Choices) != 0 {
-			responseText += openaiResponse.Choices[0].Delta.GetContentString()
+			responseText.WriteString(openaiResponse.Choices[0].Delta.GetContentString())
 			if openaiResponse.Choices[0].Delta.ReasoningContent != nil {
 				nodeToken += 1
 			}
@@ -367,7 +371,7 @@ func difyStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 	info.StreamStatus.RequireTerminal()
 	if service.TokenAutoDisableFromContext(c.Request.Context()) != nil {
 		if usage.TotalTokens == 0 {
-			usage = service.ResponseText2Usage(c, responseText, info.UpstreamModelName, info.GetEstimatePromptTokens())
+			usage = service.ResponseText2Usage(c, responseText.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
 		}
 		return usage, nil
 	}
@@ -376,7 +380,10 @@ func difyStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 	}
 	// The scanner can observe EOF before the handler processes the terminal event.
 	terminated := info.StreamStatus.EndReason == relaycommon.StreamEndReasonDone || info.StreamStatus.ResponseOutcome() != ""
-	if !terminated || !info.StreamStatus.IsNormalEnd() || info.StreamStatus.HasErrors() {
+	if failure != nil {
+		// Deliver one error frame while retaining the usage for settlement.
+		helper.StreamErrorEvent(c, info.RelayFormat, failure)
+	} else if !terminated || !info.StreamStatus.IsNormalEnd() || info.StreamStatus.HasErrors() {
 		streamErr := info.StreamStatus.EndError
 		if streamErr == nil {
 			streamErr = errors.New("dify stream ended before completion")
@@ -384,8 +391,9 @@ func difyStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 		return nil, types.NewError(streamErr, types.ErrorCodeBadResponseBody)
 	}
 	helper.Done(c)
-	if usage.TotalTokens == 0 {
-		usage = service.ResponseText2Usage(c, responseText, info.UpstreamModelName, info.GetEstimatePromptTokens())
+	if usage.TotalTokens == 0 || failure != nil && usage.CompletionTokens == 0 && responseText.Len() > 0 {
+		estimate := service.ResponseText2Usage(c, responseText.String(), info.UpstreamModelName, info.GetEstimatePromptTokens())
+		usage = dto.MergeUsageNonZero(estimate, usage)
 	}
 	usage.CompletionTokens += nodeToken
 	return usage, nil

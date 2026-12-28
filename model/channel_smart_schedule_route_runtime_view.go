@@ -30,6 +30,9 @@ type ChannelSmartScheduleRouteRuntimeView struct {
 	DegradedFallback     bool
 	FixedOrder           *ChannelSmartScheduleFixedOrderStatus
 	FixedOrderCooldown   bool
+
+	// Editor-only membership when the route is absent from the active candidate.
+	OrderLogicalChannelId int64
 }
 
 func GetChannelSmartScheduleRouteRuntimeViewsWithContext(
@@ -285,6 +288,10 @@ func applyChannelSmartScheduleCachedRuntimeViews(
 				view.Priority, view.Weight = 0, 0
 			}
 		}
+		if identity, ok := identityFromRuntimeSnapshot(runtime, row.ChannelId); view.LogicalChannelId == 0 &&
+			ok && identity.Revision > 0 && IsLogicalChannelGroupActive(runtime.Groups[identity.LogicalChannelID].Status) {
+			view.OrderLogicalChannelId = identity.LogicalChannelID
+		}
 		// Historical scores and administrator configuration retain their database
 		// values. Selection-affecting state always comes from the published cache,
 		// including explicit empty values after protection has been removed.
@@ -312,7 +319,7 @@ func applyChannelSmartScheduleCachedRuntimeViews(
 			}
 			// The configured member can be absent from this model's routes.
 			// Resolve its ID against this pool's order, never the editor's draft.
-			if view.LogicalChannelId > 0 && decision.Rank > 0 {
+			if decision.Rank > 0 && (view.LogicalChannelId > 0 || view.OrderLogicalChannelId > 0) {
 				decision.RankChannelID = order.ChannelIDs[decision.Rank-1]
 			}
 			if view.DegradedFallback {

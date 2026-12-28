@@ -268,7 +268,9 @@ export function ComboboxInput({
     const container =
       input.closest<HTMLElement>('[role="dialog"]') ?? document.body
     const measure = () => {
-      setDropdown(computeDropdownLayout(input, container))
+      const layout = computeDropdownLayout(input, container)
+      setDropdown(layout)
+      if (!layout) setHighlightedIndex(-1)
     }
     measure()
     window.addEventListener('scroll', measure, true)
@@ -304,19 +306,25 @@ export function ComboboxInput({
 
     switch (e.key) {
       case 'ArrowDown':
+        if (!isListboxVisible) return
         e.preventDefault()
         setHighlightedIndex((prev) =>
           prev < filteredOptions.length - 1 ? prev + 1 : 0
         )
         break
       case 'ArrowUp':
+        if (!isListboxVisible) return
         e.preventDefault()
         setHighlightedIndex((prev) =>
           prev > 0 ? prev - 1 : filteredOptions.length - 1
         )
         break
       case 'Enter':
-        if (highlightedIndex >= 0 && filteredOptions[highlightedIndex]) {
+        if (
+          isListboxVisible &&
+          highlightedIndex >= 0 &&
+          filteredOptions[highlightedIndex]
+        ) {
           e.preventDefault()
           handleSelect(filteredOptions[highlightedIndex].value)
         } else if (allowCustomValue && searchValue.trim()) {

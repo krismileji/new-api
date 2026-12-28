@@ -96,15 +96,21 @@ func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, info *relaycommon.RelayIn
 	return a.ConvertOpenAIRequest(c, info, aiRequest)
 }
 
+// InitResponsesWebSearch applies the same billing rules to native and
+// cross-protocol routes targeting an OpenAI Responses upstream.
+func InitResponsesWebSearch(info *relaycommon.RelayInfo) {
+	if info.ChannelType == constant.ChannelTypeAzure {
+		info.VendorToolUsage = responsesWebSearchUsage("bing_web_search")
+		return
+	}
+	info.WebSearchBillingKey = info.WebSearchToolKey()
+	info.VendorToolUsage = responsesWebSearchUsage(info.WebSearchBillingKey)
+}
+
 func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
 	a.ChannelType = info.ChannelType
 	if info.RelayMode == relayconstant.RelayModeResponses {
-		if info.ChannelType == constant.ChannelTypeAzure {
-			info.VendorToolUsage = responsesWebSearchUsage("bing_web_search")
-		} else {
-			info.WebSearchBillingKey = info.WebSearchToolKey()
-			info.VendorToolUsage = responsesWebSearchUsage(info.WebSearchBillingKey)
-		}
+		InitResponsesWebSearch(info)
 	}
 
 	// initialize ThinkingContentInfo when thinking_to_content is enabled

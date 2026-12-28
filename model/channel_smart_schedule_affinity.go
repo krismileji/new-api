@@ -191,6 +191,8 @@ func resolveChannelSmartScheduleAffinity(
 
 	known := boundGroup > 0 || identity.Revision > 0 || slices.Contains(options.ExcludedChannelIds, preferredID)
 	for _, poolModel := range modelNames {
+		poolOptions := options.forPool(poolModel)
+		known = known || slices.Contains(poolOptions.CooldownChannelIDs, preferredID)
 		managed := trafficPolicy.managesPool(group, poolModel)
 		var pool channelAffinityPool
 		if cached {
@@ -202,10 +204,10 @@ func resolveChannelSmartScheduleAffinity(
 					break
 				}
 			}
-			pool.routes = prepareChannelSmartScheduleCachedRoutes(raw, group, poolModel, modelName, requestPath, options, trafficPolicy, false, managed)
+			pool.routes = prepareChannelSmartScheduleCachedRoutes(raw, group, poolModel, modelName, requestPath, poolOptions, trafficPolicy, false, managed)
 		} else {
 			var err error
-			pool, err = channelAffinityDatabasePool(group, modelName, poolModel, preferredID, options, trafficPolicy)
+			pool, err = channelAffinityDatabasePool(group, modelName, poolModel, preferredID, poolOptions, trafficPolicy)
 			if err != nil {
 				return nil, ChannelSmartScheduleAffinityTemporarilyUnavailable, err
 			}
@@ -254,7 +256,7 @@ func resolveChannelSmartScheduleAffinity(
 			if channelSmartScheduleCandidateAffinityStatus(pool.routes, memberID, managed, manual, options) != ChannelSmartScheduleAffinityEligible {
 				return nil, ChannelSmartScheduleAffinityTemporarilyUnavailable, ErrLogicalChannelSelectionNoAvailableMembers
 			}
-			recordChannelRoutingDecision(options, route, memberID, group, poolModel, "affinity", cached, pool.distributionRoutes)
+			recordChannelRoutingDecision(poolOptions, route, memberID, group, poolModel, "affinity", cached, pool.distributionRoutes)
 			return pool.channels[memberID], ChannelSmartScheduleAffinityEligible, nil
 		}
 		// An exact model pool with candidates takes precedence over aliases.

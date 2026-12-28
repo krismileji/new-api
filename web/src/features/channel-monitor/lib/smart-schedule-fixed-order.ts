@@ -23,10 +23,11 @@ export function fixedOrderCandidates(
   for (const route of routes) {
     // A stored ID can represent its group even if a sibling is the only
     // member serving the selected model. Only offer in-scope routes below.
-    if (route.logical_channel_id) {
-      logicalByChannel.set(route.channel_id, route.logical_channel_id)
+    const logical = route.logical_channel_id ?? route.order_logical_channel_id
+    if (logical) {
+      logicalByChannel.set(route.channel_id, logical)
       const listed = route.fixed_order?.rank_channel_id
-      if (listed) logicalByChannel.set(listed, route.logical_channel_id)
+      if (listed) logicalByChannel.set(listed, logical)
     }
     if (route.group !== group || (model && route.model !== model)) continue
     if (allowed.size && !allowed.has(route.model)) continue

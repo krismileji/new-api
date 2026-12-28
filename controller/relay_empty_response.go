@@ -19,6 +19,9 @@ type relayEmptyResponse struct {
 	context   *gin.Context
 	headers   http.Header
 	channelID int
+	// Gin copies the policy pointer. BeginAttempt resets this flag even if
+	// the next channel never dispatches, so restore it with the saved reply.
+	responseIncomplete bool
 }
 
 func (response *relayEmptyResponse) finalize() {
@@ -30,6 +33,7 @@ func (response *relayEmptyResponse) finalize() {
 func (response *relayEmptyResponse) restore(c *gin.Context, info *relaycommon.RelayInfo) {
 	*info = response.info
 	c.Keys = response.context.Keys
+	service.RequestPolicy(c).ResponseIncomplete = response.responseIncomplete
 	clear(c.Writer.Header())
 	maps.Copy(c.Writer.Header(), response.headers)
 }

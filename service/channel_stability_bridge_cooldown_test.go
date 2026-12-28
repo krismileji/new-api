@@ -10,6 +10,46 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestStabilityBridgeIsScopedToSelectedPool(t *testing.T) {
+	const exact = "gemini-2.5-pro-thinking-2048"
+	const other = "gemini-2.5-pro-thinking-4096"
+	const wildcard = "gemini-2.5-pro-thinking-*"
+	useChannelRateLimitCooldownRedis(t)
+	setChannelRateLimitCooldownControlRevision(t, "pools")
+	until := common.GetTimestamp() + 90
+	ok, err := StartChannelStabilityBridgeCooldownUntilIfControlRevision(t.Context(), 71, exact, until, "pools", 1)
+	require.NoError(t, err)
+	require.True(t, ok)
+	resetChannelRateLimitCooldownLocalState()
+	syncChannelRateLimitCooldownsFromRedis(t.Context(), common.RDB)
+	for name, expected := range map[string]int64{exact: until, other: 0, wildcard: 0} {
+		assert.Equal(t, expected, ChannelRateLimitCooldownUntilMatching(71, name), name)
+		shared, err := ChannelRateLimitCooldownUntilMatchingFromRedis(t.Context(), 71, name)
+		require.NoError(t, err)
+		assert.Equal(t, expected, shared, name)
+	}
+	routes := []model.ChannelSmartScheduleRoute{{Model: exact}, {Model: wildcard}}
+	snapshot := LoadChannelRateLimitMonitorSnapshot(t.Context())
+	assert.Equal(t, []int{71}, snapshot.CooldownExclusions(routes)[exact])
+	assert.Empty(t, snapshot.CooldownExclusions(routes)[wildcard])
+	exclusions := channelCooldownsForRequest(other, common.GetTimestamp())
+	assert.Empty(t, exclusions.shared)
+	assert.Empty(t, exclusions.byPool)
+
+	ok, err = StartChannelStabilityBridgeCooldownUntilIfControlRevision(t.Context(), 72, wildcard, until, "pools", 2)
+	require.NoError(t, err)
+	require.True(t, ok)
+	exclusions = channelCooldownsForRequest(exact, common.GetTimestamp())
+	assert.Empty(t, exclusions.shared)
+	assert.Equal(t, []int{71}, exclusions.byPool[exact])
+	assert.Equal(t, []int{72}, exclusions.byPool[wildcard])
+
+	// A real 429 still applies to all budget variants.
+	require.True(t, StartChannelRateLimitCooldownIfControlRevision(71, exact, 30, "pools"))
+	assert.Positive(t, ChannelUpstreamRateLimitCooldownUntilMatching(71, other))
+	assert.Equal(t, []int{71}, channelCooldownsForRequest(other, common.GetTimestamp()).shared)
+}
+
 func TestChannelStabilityBridgePreservesCooldownSources(t *testing.T) {
 	for _, storage := range []string{"local", "redis"} {
 		t.Run(storage, func(t *testing.T) {

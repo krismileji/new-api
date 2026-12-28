@@ -961,6 +961,10 @@ func SaveChannelSmartScheduleRoutePrimary(
 		if err != nil {
 			return err
 		}
+		identity, err := lockLogicalSmartScheduleMemberTx(tx, channelId)
+		if err != nil {
+			return err
+		}
 		var targetChannel *Channel
 		channelStatusById := make(map[int]int, len(channels))
 		for index := range channels {
@@ -1083,6 +1087,16 @@ func SaveChannelSmartScheduleRoutePrimary(
 		}
 		if !targetState.Participates() {
 			return errors.New("该分组和模型路由未参与智能调度，不能固定为主渠道")
+		}
+		if targetState.ManualPrimaryUntil <= now || !targetState.ManualPrimarySaved || !options.AllowStabilityDegrade {
+			cleared, err := clearLogicalSmartScheduleStabilityTx(tx, identity, group, modelName,
+				"管理员确认固定主渠道，已解除稳定性保护", options.ConfirmStabilityOverride)
+			if err != nil {
+				return err
+			}
+			result.StabilityProtectionCleared = cleared.Cleared
+			result.ObservationSince = cleared.ObservationSince
+			result.RoutingChanged = result.RoutingChanged || cleared.RoutingChanged
 		}
 		currentPriority, currentWeight := channelSmartScheduleAbilityRouting(*targetAbility)
 		if targetState.ManualPrimaryUntil > now && targetState.ManualPrimarySaved &&
@@ -2031,6 +2045,33 @@ func ApplyChannelSmartScheduleRouteResults(results []ChannelSmartScheduleRouteRe
 	channelStatusLock.Lock()
 	defer channelStatusLock.Unlock()
 	err := DB.Transaction(func(tx *gorm.DB) error {
+		var redisEffectState *ChannelMonitorRedisEffectState
+		if redisRuntimeEventSequence > 0 {
+			var effectErr error
+			redisEffectState, effectErr = lockChannelMonitorRedisEffectStateTx(
+				tx,
+				channelMonitorRedisAdaptiveEffectKey(group, modelName),
+			)
+			if effectErr != nil {
+				return effectErr
+			}
+		}
+		// Settings, physical channels, then logical groups. This matches
+		// policy cleanup and membership replacement across scheduler nodes.
+		controlRevision, economicRevision, err := lockChannelSmartScheduleRevisionsTx(tx)
+		if err != nil {
+			return err
+		}
+		resultChannelIds := make([]int, 0, len(results))
+		for _, result := range results {
+			resultChannelIds = append(resultChannelIds, result.ChannelId)
+		}
+		channels, err := lockChannelSmartScheduleRoutePoolChannelsTx(
+			tx, group, modelName, resultChannelIds...,
+		)
+		if err != nil {
+			return err
+		}
 		for _, result := range results {
 			if result.LogicalChannelId <= 0 {
 				continue
@@ -2048,26 +2089,6 @@ func ApplyChannelSmartScheduleRouteResults(results []ChannelSmartScheduleRouteRe
 				}
 				return err
 			}
-		}
-		var redisEffectState *ChannelMonitorRedisEffectState
-		if redisRuntimeEventSequence > 0 {
-			var effectErr error
-			redisEffectState, effectErr = lockChannelMonitorRedisEffectStateTx(
-				tx,
-				channelMonitorRedisAdaptiveEffectKey(group, modelName),
-			)
-			if effectErr != nil {
-				return effectErr
-			}
-		}
-		controlRevision := ""
-		economicRevision := ""
-		var err error
-		// Settings cleanup takes the control lock before deleting logical state.
-		// Use the same order so a concurrent policy removal cannot deadlock here.
-		controlRevision, economicRevision, err = lockChannelSmartScheduleRevisionsTx(tx)
-		if err != nil {
-			return err
 		}
 		type logicalRouteMutation struct {
 			stored  ChannelLogicalSmartScheduleRouteState
@@ -2114,16 +2135,6 @@ func ApplyChannelSmartScheduleRouteResults(results []ChannelSmartScheduleRouteRe
 				outcomes[index].Applied = true
 			}
 			return nil
-		}
-		resultChannelIds := make([]int, 0, len(results))
-		for _, result := range results {
-			resultChannelIds = append(resultChannelIds, result.ChannelId)
-		}
-		channels, err := lockChannelSmartScheduleRoutePoolChannelsTx(
-			tx, group, modelName, resultChannelIds...,
-		)
-		if err != nil {
-			return err
 		}
 		channelById := make(map[int]Channel, len(channels))
 		for _, channel := range channels {
@@ -2224,6 +2235,7 @@ func ApplyChannelSmartScheduleRouteResults(results []ChannelSmartScheduleRouteRe
 					return errors.New("逻辑智能调度路由状态未锁定")
 				}
 				state = logicalRoute.payload.State
+				state.useMemberControls(states[index])
 			}
 			if result.RuntimeStabilityRecovery && state.StabilityState != ChannelSmartScheduleStabilityProbing {
 				return &channelSmartScheduleRouteConflict{channelID: result.ChannelId, reason: "路由已不处于稳定性试放阶段，不能应用本轮恢复结果"}
@@ -2495,6 +2507,10 @@ func ClearChannelSmartScheduleRouteStability(channelId int, group string, modelN
 		if err != nil {
 			return err
 		}
+		identity, err := lockLogicalSmartScheduleMemberTx(tx, channelId)
+		if err != nil {
+			return err
+		}
 		channelStatusById := make(map[int]int, len(channels))
 		channelById := make(map[int]Channel, len(channels))
 		for _, channel := range channels {
@@ -2533,6 +2549,12 @@ func ClearChannelSmartScheduleRouteStability(channelId int, group string, modelN
 		}
 		if ability == nil {
 			return gorm.ErrRecordNotFound
+		}
+		if state.Participates() {
+			result, err = clearLogicalSmartScheduleStabilityTx(tx, identity, group, modelName, "管理员已手动解除稳定性保护", true)
+			if err != nil || result.Cleared {
+				return err
+			}
 		}
 		var clearErr error
 		result, clearErr = clearChannelSmartScheduleRouteStabilityTx(

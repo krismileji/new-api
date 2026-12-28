@@ -20,7 +20,7 @@ func selectSessionAffinity(c *gin.Context, modelName, usingGroup string, preferr
 	binding, _ := common.GetContextKeyType[cachex.VersionedID](c, ginKeyChannelAffinityBinding)
 	options.AffinityLogicalChannelID = binding.GroupID
 	options.Filters = GetChannelConstraints(c).Filters
-	exclusions := channelAffinityCooldownExclusions(modelName)
+	options = applyChannelRateLimitCooldowns(modelName, options)
 	if options.ObserveRouting == nil {
 		options.ObserveRouting = observeChannelRouting(c, false)
 	}
@@ -33,7 +33,7 @@ func selectSessionAffinity(c *gin.Context, modelName, usingGroup string, preferr
 	}
 	temporarilyUnavailable := false
 	for _, group := range groups {
-		selected, status, _ := model.SelectChannelSmartScheduleAffinity(group, modelName, preferredID, path, exclusions, options)
+		selected, status, _ := model.SelectChannelSmartScheduleAffinity(group, modelName, preferredID, path, nil, options)
 		if selected == nil {
 			temporarilyUnavailable = temporarilyUnavailable || status == model.ChannelSmartScheduleAffinityTemporarilyUnavailable
 			continue
@@ -62,7 +62,7 @@ func reselectStrictAffinityMember(param *RetryParam, binding model.ChannelRoutin
 	options.AffinityLogicalChannelID = binding.LogicalChannelID
 	options.ObserveRouting = func(d model.ChannelRoutingDecision) { decision = d }
 	channel, _, _ := model.SelectChannelSmartScheduleAffinity(binding.Group, param.ModelName, binding.ChannelID,
-		common.NormalizeRelayPath(param.RequestPath), channelAffinityCooldownExclusions(param.ModelName), options)
+		common.NormalizeRelayPath(param.RequestPath), nil, applyChannelRateLimitCooldowns(param.ModelName, options))
 	if channel == nil || decision.LogicalChannelID != binding.LogicalChannelID || decision.LogicalRevision != binding.LogicalRevision {
 		return nil, binding.Group, nil
 	}
@@ -134,7 +134,7 @@ func PreferredChannelAffinityStatus(
 ) model.ChannelSmartScheduleAffinityStatus {
 	return model.ChannelSmartScheduleAffinityCandidateEligibilityExcluding(
 		group, modelName, channelId, requestPath,
-		channelAffinityCooldownExclusions(modelName), options...,
+		nil, channelAffinityCooldownOptions(modelName, options),
 	)
 }
 
@@ -147,15 +147,14 @@ func SelectPreferredChannelAffinityMember(
 ) (*model.Channel, error) {
 	return model.SelectChannelSmartScheduleAffinityMemberExcluding(
 		group, modelName, preferredChannelID, requestPath,
-		channelAffinityCooldownExclusions(modelName), options...,
+		nil, channelAffinityCooldownOptions(modelName, options),
 	)
 }
 
-func channelAffinityCooldownExclusions(modelName string) map[int]struct{} {
-	channelIDs := channelRateLimitCooldownChannelIds(modelName, common.GetTimestamp())
-	excluded := make(map[int]struct{}, len(channelIDs))
-	for _, channelID := range channelIDs {
-		excluded[channelID] = struct{}{}
+func channelAffinityCooldownOptions(modelName string, options []model.ChannelSelectionOptions) model.ChannelSelectionOptions {
+	var selection model.ChannelSelectionOptions
+	if len(options) > 0 {
+		selection = options[len(options)-1]
 	}
-	return excluded
+	return applyChannelRateLimitCooldowns(modelName, selection)
 }

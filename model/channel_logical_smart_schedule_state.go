@@ -28,9 +28,8 @@ type ChannelLogicalSmartScheduleSampleState struct {
 	UpdatedAt            int64                           `json:"-" gorm:"bigint;not null"`
 }
 
-// ChannelLogicalSmartScheduleRouteState stores one protection/scoring/primary
-// state per immutable logical identity. StateJSON uses the existing physical
-// route-state shape so the scheduler can reuse its scoring algorithm.
+// ChannelLogicalSmartScheduleRouteState stores shared protection and scoring.
+// Participation and primary intent always come from the current member routes.
 type ChannelLogicalSmartScheduleRouteState struct {
 	Id              int64                           `json:"-" gorm:"primaryKey"`
 	LogicalGroupID  int64                           `json:"-" gorm:"bigint;not null;uniqueIndex:uk_logical_smart_route,priority:1"`
@@ -88,16 +87,90 @@ func lockLogicalSmartScheduleIdentityTx(tx *gorm.DB, identity LogicalChannelIden
 	if !IsLogicalChannelGroupActive(group.Status) {
 		return ChannelLogicalGroup{}, ErrLogicalChannelSelectionGroupDisabled
 	}
-	var count int64
-	if err := tx.Model(&ChannelLogicalGroupMember{}).Where(
-		"logical_group_id = ? AND channel_id = ?", identity.LogicalChannelID, identity.ChannelID,
-	).Count(&count).Error; err != nil {
-		return ChannelLogicalGroup{}, err
+	return group, lockLogicalSmartScheduleMembershipTx(tx, group.Id, identity.ChannelID)
+}
+
+func lockLogicalSmartScheduleMembershipTx(tx *gorm.DB, groupID int64, channelID int) error {
+	var member ChannelLogicalGroupMember
+	err := lockForUpdate(tx).Select("id").Where(
+		"logical_group_id = ? AND channel_id = ?", groupID, channelID,
+	).Take(&member).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return ErrChannelLogicalGroupRevisionConflict
 	}
-	if count != 1 {
-		return ChannelLogicalGroup{}, ErrChannelLogicalGroupRevisionConflict
+	return err
+}
+
+// The physical pool is already locked, as for membership replacement. Read
+// current ownership under that lock even on a repeatable-read transaction.
+func lockLogicalSmartScheduleMemberTx(tx *gorm.DB, channelID int) (LogicalChannelIdentity, error) {
+	if !IsLogicalChannelGroupingEnabled() || !logicalChannelGroupingSchemaAvailable(tx) {
+		return LogicalChannelIdentity{}, nil
 	}
-	return group, nil
+	var channel Channel
+	if err := lockForUpdate(tx).Select("id", "logical_channel_id").Where("id = ?", channelID).First(&channel).Error; err != nil {
+		return LogicalChannelIdentity{}, err
+	}
+	if channel.LogicalChannelID == nil || *channel.LogicalChannelID <= 0 {
+		return LogicalChannelIdentity{}, nil
+	}
+	group, err := LockLogicalChannelGroupForMembership(tx, *channel.LogicalChannelID)
+	if err != nil || !IsLogicalChannelGroupActive(group.Status) {
+		return LogicalChannelIdentity{}, err
+	}
+	if err := lockLogicalSmartScheduleMembershipTx(tx, group.Id, channelID); err != nil {
+		return LogicalChannelIdentity{}, err
+	}
+	return LogicalChannelIdentity{ChannelID: channelID, LogicalChannelID: group.Id, Revision: group.Revision}, nil
+}
+
+func clearLogicalSmartScheduleStabilityTx(
+	tx *gorm.DB, identity LogicalChannelIdentity, group, modelName, reason string, confirmed bool,
+) (result ChannelSmartScheduleStabilityClearResult, err error) {
+	if identity.Revision == 0 {
+		return result, nil
+	}
+	var stored ChannelLogicalSmartScheduleRouteState
+	err = lockForUpdate(tx).Where(&ChannelLogicalSmartScheduleRouteState{
+		LogicalGroupID: identity.LogicalChannelID, LogicalRevision: identity.Revision,
+		GroupName: group, ModelName: modelName,
+	}).First(&stored).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return result, nil
+	}
+	if err != nil {
+		return result, err
+	}
+	state, err := decodeLogicalSmartScheduleRouteState(stored.StateJSON)
+	if err != nil || state.StabilityState == "" {
+		return result, err
+	}
+	if !confirmed {
+		return result, ErrChannelSmartScheduleRouteStabilityProtected
+	}
+	now := common.GetTimestamp()
+	result.PreviousState = state.StabilityState
+	state.Revision = stored.StateRevision
+	result.Priority, result.Weight, err = restoreChannelSmartScheduleStability(&state, now, reason)
+	if err != nil {
+		return result, err
+	}
+	raw, err := encodeLogicalSmartScheduleRouteStateWithRouting(state, result.Priority, result.Weight)
+	if err != nil {
+		return result, err
+	}
+	if err := tx.Model(&stored).Updates(map[string]any{
+		"state_revision": state.Revision, "state_json": raw, "updated_at": now,
+	}).Error; err != nil {
+		return result, err
+	}
+	sample, _, err := advanceLogicalChannelSmartScheduleObservationSinceTx(tx, identity, group, modelName, now)
+	if err != nil {
+		return result, err
+	}
+	result.ObservationSince = sample.ObservationSince
+	result.Cleared, result.RoutingChanged = true, true
+	return result, nil
 }
 
 // SaveLogicalChannelSmartScheduleModelSample writes a sample to the frozen
@@ -123,16 +196,16 @@ func SaveLogicalChannelSmartScheduleModelSample(
 	var view ChannelSmartScheduleModelSampleState
 	sampleInserted := false
 	err = DB.Transaction(func(tx *gorm.DB) error {
-		group, err := lockLogicalSmartScheduleIdentityTx(tx, identity)
-		if err != nil {
-			return err
-		}
 		controlRevision, err := lockChannelSmartScheduleControlRevisionTx(tx)
 		if err != nil {
 			return err
 		}
 		if controlRevision != expectedControlRevision {
 			return ErrChannelMonitorSettingsChanged
+		}
+		group, err := lockLogicalSmartScheduleIdentityTx(tx, identity)
+		if err != nil {
+			return err
 		}
 		conditions := ChannelLogicalSmartScheduleSampleState{
 			LogicalGroupID: identity.LogicalChannelID, LogicalRevision: identity.Revision,
@@ -287,20 +360,24 @@ func advanceLogicalChannelSmartScheduleObservationSinceTx(
 		LogicalGroupID: identity.LogicalChannelID, LogicalRevision: identity.Revision,
 		GroupName: groupName, ModelName: modelName,
 	}
-	if err := lockForUpdate(tx).Where(&conditions).First(&state).Error; err != nil {
+	// Immediate ejection can create protection before the first sample.
+	if err := lockForUpdate(tx).Where(&conditions).First(&state).Error; errors.Is(err, gorm.ErrRecordNotFound) {
+		state = conditions
+	} else if err != nil {
 		return state, false, err
 	}
-	if observationSince <= state.ObservationSince {
+	advanced = observationSince > state.ObservationSince
+	if !advanced && state.RecoverySuccessCount == 0 && state.RecoverySuccessAt == 0 {
 		return state, false, nil
 	}
-	state.ObservationSince = observationSince
+	state.ObservationSince = max(state.ObservationSince, observationSince)
 	state.RecoverySuccessCount = 0
 	state.RecoverySuccessAt = 0
 	state.UpdatedAt = common.GetTimestamp()
 	if err := tx.Save(&state).Error; err != nil {
 		return state, false, err
 	}
-	return state, true, nil
+	return state, advanced, nil
 }
 
 func encodeLogicalSmartScheduleRouteState(state ChannelSmartScheduleRouteState) (ChannelSmartScheduleSamplesJSON, error) {
@@ -349,6 +426,18 @@ func decodeLogicalSmartScheduleRouteState(raw ChannelSmartScheduleSamplesJSON) (
 	return payload.State, err
 }
 
+// A logical revision can outlive multiple participation and pin changes.
+// Ignore the administrative fields copied into older shared snapshots.
+func (state *ChannelSmartScheduleRouteState) useMemberControls(member ChannelSmartScheduleRouteState) {
+	state.ParticipationSet, state.Excluded = member.ParticipationSet, member.Excluded
+	state.ManualPrimaryUntil = member.ManualPrimaryUntil
+	state.ManualPrimaryAllowStabilityDegrade = member.ManualPrimaryAllowStabilityDegrade
+	state.ManualPrimaryChannelRule = member.ManualPrimaryChannelRule
+	state.ManualPrimarySaved = member.ManualPrimarySaved
+	state.ManualPrimarySavedPriority = member.ManualPrimarySavedPriority
+	state.ManualPrimarySavedWeight = member.ManualPrimarySavedWeight
+}
+
 // The caller has already locked the membership revision and the control revision.
 func seedLogicalSmartScheduleRouteTx(
 	tx *gorm.DB, key ChannelLogicalSmartScheduleRouteState,
@@ -387,10 +476,6 @@ func loadOrCreateLogicalSmartScheduleRouteState(
 	effectivePriority := seedPriority
 	effectiveWeight := seedWeight
 	err = DB.Transaction(func(tx *gorm.DB) error {
-		group, err := lockLogicalSmartScheduleIdentityTx(tx, identity)
-		if err != nil {
-			return err
-		}
 		// Serialize creation with policy removal before locking logical state.
 		controlRevision, err := lockChannelSmartScheduleControlRevisionTx(tx)
 		if err != nil {
@@ -398,6 +483,10 @@ func loadOrCreateLogicalSmartScheduleRouteState(
 		}
 		if controlRevision != expectedControlRevision {
 			return ErrChannelMonitorSettingsChanged
+		}
+		group, err := lockLogicalSmartScheduleIdentityTx(tx, identity)
+		if err != nil {
+			return err
 		}
 		conditions := ChannelLogicalSmartScheduleRouteState{
 			LogicalGroupID: identity.LogicalChannelID, LogicalRevision: identity.Revision,
@@ -425,6 +514,7 @@ func loadOrCreateLogicalSmartScheduleRouteState(
 			return decodeErr
 		}
 		result = payload.State
+		result.useMemberControls(seed)
 		effectivePriority = payload.EffectivePriority
 		effectiveWeight = payload.EffectiveWeight
 		result.Revision = stored.StateRevision
@@ -451,9 +541,6 @@ func protectLogicalChannelSmartScheduleRouteOnRuntimeFailure(
 	defer channelStatusLock.Unlock()
 	now := common.GetTimestamp()
 	err = DB.Transaction(func(tx *gorm.DB) error {
-		if _, err := lockLogicalSmartScheduleIdentityTx(tx, identity); err != nil {
-			return err
-		}
 		var redisEffectState *ChannelMonitorRedisEffectState
 		if redisEventSequence > 0 {
 			redisEffectState, err = lockChannelMonitorRedisEffectStateTx(
@@ -478,25 +565,28 @@ func protectLogicalChannelSmartScheduleRouteOnRuntimeFailure(
 		if controlRevision != expectedControlRevision {
 			return finishRedisEffect()
 		}
-
+		// Only members with a route in this pool can affect its protection.
+		// Take channel locks before group and member locks, just like replacement.
+		channels, err := lockChannelSmartScheduleRoutePoolChannelsTx(tx, groupName, modelName, identity.ChannelID)
+		if err != nil {
+			return err
+		}
+		if _, err := lockLogicalSmartScheduleIdentityTx(tx, identity); err != nil {
+			return err
+		}
 		var members []ChannelLogicalGroupMember
 		if err := lockForUpdate(tx).Where("logical_group_id = ?", identity.LogicalChannelID).
 			Order("channel_id ASC").Find(&members).Error; err != nil {
 			return err
 		}
-		memberIDs := make([]int, 0, len(members))
 		memberSet := make(map[int]struct{}, len(members))
 		for _, member := range members {
-			memberIDs = append(memberIDs, member.ChannelID)
 			memberSet[member.ChannelID] = struct{}{}
 		}
-		if len(memberIDs) == 0 {
+		if len(members) == 0 {
 			return ErrChannelLogicalGroupRevisionConflict
 		}
 		pool := channelSmartScheduleRoutePool{group: groupName, model: modelName}
-		if _, err := lockChannelSmartScheduleRoutePoolChannelsTx(tx, groupName, modelName, memberIDs...); err != nil {
-			return err
-		}
 		states, err := lockChannelSmartScheduleRoutePoolStatesTx(tx, []channelSmartScheduleRoutePool{pool})
 		if err != nil {
 			return err
@@ -505,13 +595,13 @@ func protectLogicalChannelSmartScheduleRouteOnRuntimeFailure(
 		if err != nil {
 			return err
 		}
-		stateByChannel := make(map[int]*ChannelSmartScheduleRouteState, len(memberIDs))
+		stateByChannel := make(map[int]*ChannelSmartScheduleRouteState, len(members))
 		for index := range states {
 			if _, member := memberSet[states[index].ChannelId]; member {
 				stateByChannel[states[index].ChannelId] = &states[index]
 			}
 		}
-		abilityByChannel := make(map[int]*Ability, len(memberIDs))
+		abilityByChannel := make(map[int]*Ability, len(members))
 		for index := range abilities {
 			if _, member := memberSet[abilities[index].ChannelId]; member {
 				abilityByChannel[abilities[index].ChannelId] = &abilities[index]
@@ -542,12 +632,31 @@ func protectLogicalChannelSmartScheduleRouteOnRuntimeFailure(
 		}
 		state := payload.State
 		state.Revision = stored.StateRevision
-		if !state.Participates() || protectionUntil <= now {
+		if protectionUntil <= now {
 			return finishRedisEffect()
+		}
+		state.useMemberControls(*triggerState)
+		legacyPin := false
+		for _, channel := range channels {
+			member := stateByChannel[channel.Id]
+			ability := abilityByChannel[channel.Id]
+			if channel.Status != common.ChannelStatusEnabled || member == nil || !member.Participates() ||
+				ability == nil || !ability.Enabled || member.ManualPrimaryUntil <= now {
+				continue
+			}
+			paused, err := loadActiveChannelSmartSchedulePausedChannelIds(lockForUpdate(tx), groupName, modelName, []int{channel.Id}, now)
+			if err != nil {
+				return err
+			}
+			if _, ok := paused[channel.Id]; ok {
+				continue
+			}
+			state.useMemberControls(*member)
+			legacyPin = ChannelSmartScheduleFixedOrderForPool(groupName, modelName) == nil
+			break
 		}
 		activeTemporaryTraffic := state.TemporaryTrafficKind != "" ||
 			state.StabilityState == ChannelSmartScheduleStabilityProbing
-		legacyPin := state.ManualPrimaryUntil > now && ChannelSmartScheduleFixedOrderForPool(groupName, modelName) == nil
 		activeFixedPrimary := legacyPin &&
 			state.ManualPrimaryAllowStabilityDegrade && state.StabilityState == ""
 		normalRouteEligible := allowNormalRoute &&
@@ -625,6 +734,14 @@ func protectLogicalChannelSmartScheduleRouteOnRuntimeFailure(
 		if updated.RowsAffected != 1 {
 			return ErrChannelLogicalGroupRevisionConflict
 		}
+		// A failed trial starts a new recovery streak. Preserve the sample
+		// history and observation boundary for scoring and diagnostics.
+		if err := tx.Model(&ChannelLogicalSmartScheduleSampleState{}).Where(&ChannelLogicalSmartScheduleSampleState{
+			LogicalGroupID: identity.LogicalChannelID, LogicalRevision: identity.Revision,
+			GroupName: groupName, ModelName: modelName,
+		}).Updates(map[string]any{"recovery_success_count": 0, "recovery_success_at": 0}).Error; err != nil {
+			return err
+		}
 		return finishRedisEffect()
 	})
 	if err != nil {
@@ -670,14 +787,23 @@ func ApplyLogicalChannelSmartScheduleProbeRecovery(
 
 	channelStatusLock.Lock()
 	err = DB.Transaction(func(tx *gorm.DB) error {
-		if _, err := lockLogicalSmartScheduleIdentityTx(tx, identity); err != nil {
-			return err
-		}
 		controlRevision, err := lockChannelSmartScheduleControlRevisionTx(tx)
 		if err != nil {
 			return err
 		}
 		if controlRevision != request.ExpectedControlRevision {
+			return nil
+		}
+		var channel Channel
+		if err := lockForUpdate(tx).Select("id", "status", "logical_channel_id").
+			Where("id = ?", identity.ChannelID).First(&channel).Error; err != nil {
+			return err
+		}
+		if _, err := lockLogicalSmartScheduleIdentityTx(tx, identity); err != nil {
+			return err
+		}
+		if channel.Status != common.ChannelStatusEnabled || channel.LogicalChannelID == nil ||
+			*channel.LogicalChannelID != identity.LogicalChannelID {
 			return nil
 		}
 		var sampleState ChannelLogicalSmartScheduleSampleState
@@ -691,28 +817,26 @@ func ApplyLogicalChannelSmartScheduleProbeRecovery(
 			LogicalGroupID: identity.LogicalChannelID, LogicalRevision: identity.Revision,
 			GroupName: groupName, ModelName: modelName,
 		}
+		// A participation edit does not advance the membership revision.
+		// Recheck the member that qualified this pool for recovery.
+		var seed ChannelSmartScheduleRouteState
+		if err := lockForUpdate(tx).Where(&ChannelSmartScheduleRouteState{
+			ChannelId: identity.ChannelID, GroupName: groupName, ModelName: modelName,
+		}).First(&seed).Error; errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		if !seed.Participates() {
+			return nil
+		}
 		var stored ChannelLogicalSmartScheduleRouteState
 		err = lockForUpdate(tx).Where(&conditions).First(&stored).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			// A probe can finish before the first schedule for a new revision.
 			// Only seed from a still-active, protected physical route.
-			var channel Channel
-			if err := lockForUpdate(tx).Select("id", "status", "logical_channel_id").
-				Where("id = ?", identity.ChannelID).First(&channel).Error; err != nil {
-				return err
-			}
-			if channel.Status != common.ChannelStatusEnabled || channel.LogicalChannelID == nil ||
-				*channel.LogicalChannelID != identity.LogicalChannelID {
-				return nil
-			}
-			var seed ChannelSmartScheduleRouteState
-			if err := lockForUpdate(tx).Where(&ChannelSmartScheduleRouteState{
-				ChannelId: identity.ChannelID, GroupName: groupName, ModelName: modelName,
-			}).First(&seed).Error; err != nil {
-				return err
-			}
-			if !seed.Participates() || (seed.StabilityState != ChannelSmartScheduleStabilityDegraded &&
-				seed.StabilityState != ChannelSmartScheduleStabilityProbing) {
+			if seed.StabilityState != ChannelSmartScheduleStabilityDegraded &&
+				seed.StabilityState != ChannelSmartScheduleStabilityProbing {
 				return nil
 			}
 			var ability Ability
@@ -736,9 +860,9 @@ func ApplyLogicalChannelSmartScheduleProbeRecovery(
 		}
 		state := payload.State
 		state.Revision = stored.StateRevision
-		protected := state.Participates() &&
-			(state.StabilityState == ChannelSmartScheduleStabilityDegraded ||
-				state.StabilityState == ChannelSmartScheduleStabilityProbing)
+		state.useMemberControls(seed)
+		protected := state.StabilityState == ChannelSmartScheduleStabilityDegraded ||
+			state.StabilityState == ChannelSmartScheduleStabilityProbing
 		result.Applied = true
 		if !protected {
 			sampleState.RecoverySuccessCount = 0
@@ -849,6 +973,21 @@ func ApplyLogicalChannelSmartScheduleProbeRecovery(
 	return result, nil
 }
 
+// The representative supplies both the physical eligibility checks and the
+// controls used by the scheduler. A suspended pin cannot override a live route.
+func (route *ChannelSmartScheduleRoute) logicalMemberAvailability(now int64) int {
+	switch {
+	case !route.State.Participates():
+		return 0
+	case !route.Enabled || route.ChannelStatus != common.ChannelStatusEnabled:
+		return 1
+	case route.TrafficPaused(now):
+		return 2
+	default:
+		return 3
+	}
+}
+
 // CoalesceChannelSmartScheduleSchedulingRoutes is used only by scheduler
 // execution. Management APIs keep their original physical route rows.
 func CoalesceChannelSmartScheduleSchedulingRoutes(
@@ -874,6 +1013,7 @@ func CoalesceChannelSmartScheduleSchedulingRoutes(
 		model     string
 	}
 	indexes := make(map[logicalRouteKey]int)
+	now := common.GetTimestamp()
 	for _, route := range routes {
 		identity, exists := runtime.Channels[route.ChannelId]
 		group, grouped := runtime.Groups[identity.LogicalChannelID]
@@ -895,21 +1035,23 @@ func CoalesceChannelSmartScheduleSchedulingRoutes(
 		}
 		logicalRoute := &result[index]
 		logicalRoute.LogicalMemberIds = append(logicalRoute.LogicalMemberIds, route.ChannelId)
-		if route.ChannelStatus == common.ChannelStatusEnabled {
-			logicalRoute.ChannelStatus = common.ChannelStatusEnabled
+		current, candidate := logicalRoute.logicalMemberAvailability(now), route.logicalMemberAvailability(now)
+		if candidate < current {
+			continue
 		}
-		logicalRoute.Enabled = logicalRoute.Enabled || route.Enabled
-		if route.TrafficPausedUntil == 0 || logicalRoute.TrafficPausedUntil == 0 {
-			logicalRoute.TrafficPausedUntil = 0
-		} else {
-			logicalRoute.TrafficPausedUntil = min(logicalRoute.TrafficPausedUntil, route.TrafficPausedUntil)
+		if candidate == current {
+			logicalRoute.Priority = max(logicalRoute.Priority, route.Priority)
+			logicalRoute.Weight = max(logicalRoute.Weight, route.Weight)
+			earlierResume := route.TrafficPaused(now) && route.TrafficPausedUntil < logicalRoute.TrafficPausedUntil
+			activePin := !route.TrafficPaused(now) && route.State.ManualPrimaryUntil > max(now, logicalRoute.State.ManualPrimaryUntil)
+			if !earlierResume && !activePin {
+				continue
+			}
+			route.Priority, route.Weight = logicalRoute.Priority, logicalRoute.Weight
 		}
-		if route.Priority > logicalRoute.Priority {
-			logicalRoute.Priority = route.Priority
-		}
-		if route.Weight > logicalRoute.Weight {
-			logicalRoute.Weight = route.Weight
-		}
+		route.LogicalChannelId, route.LogicalRevision = identity.LogicalChannelID, identity.Revision
+		route.LogicalMemberIds = logicalRoute.LogicalMemberIds
+		*logicalRoute = route
 	}
 	for index := range result {
 		route := &result[index]

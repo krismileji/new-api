@@ -414,15 +414,24 @@ func updateOptionMap(key string, value string) (err error) {
 		common.OptionMapRWMutex.Unlock()
 		return nil
 	}
+	// Pricing refresh can wait for a channel snapshot writer, which in turn
+	// reads options. Never wait for the pricing lock while holding this lock.
+	var invalidatePricing bool
 	common.OptionMapRWMutex.Lock()
-	defer common.OptionMapRWMutex.Unlock()
+	defer func() {
+		common.OptionMapRWMutex.Unlock()
+		if invalidatePricing {
+			InvalidatePricingCache()
+		}
+	}()
 	common.OptionMap[key] = value
 	if isChannelMonitorManagedOption(key) {
 		channelMonitorOptionGeneration.Add(1)
 	}
 
 	// 检查是否是模型配置 - 使用更规范的方式处理
-	if handleConfigUpdate(key, value) {
+	handled, invalidatePricing := handleConfigUpdate(key, value)
+	if handled {
 		return nil // 已由配置系统处理
 	}
 
@@ -511,7 +520,7 @@ func updateOptionMap(key string, value string) (err error) {
 		case "SelfUseModeEnabled":
 			if operation_setting.SelfUseModeEnabled != boolValue {
 				operation_setting.SelfUseModeEnabled = boolValue
-				InvalidatePricingCache()
+				invalidatePricing = true
 			}
 		case "ModelRequestRateLimitEnabled":
 			setting.ModelRequestRateLimitEnabled = boolValue
@@ -752,16 +761,17 @@ func updateOptionMap(key string, value string) (err error) {
 	return err
 }
 
-// handleConfigUpdate 处理分层配置更新，返回是否已处理
-func handleConfigUpdate(key, value string) bool {
+// handleConfigUpdate reports whether the option was handled and whether the
+// caller must invalidate pricing after releasing the options lock.
+func handleConfigUpdate(key, value string) (handled, invalidatePricing bool) {
 	if key == operation_setting.ToolPriceOptionKey {
 		operation_setting.LoadToolPricesFromJSONString(value)
-		return true
+		return true, false
 	}
 
 	parts := strings.SplitN(key, ".", 2)
 	if len(parts) != 2 {
-		return false // 不是分层配置
+		return false, false // 不是分层配置
 	}
 
 	configName := parts[0]
@@ -770,7 +780,7 @@ func handleConfigUpdate(key, value string) bool {
 	// 获取配置对象
 	cfg := config.GlobalConfig.Get(configName)
 	if cfg == nil {
-		return false // 未注册的配置
+		return false, false // 未注册的配置
 	}
 
 	// 更新配置
@@ -783,9 +793,9 @@ func handleConfigUpdate(key, value string) bool {
 	if configName == "performance_setting" {
 		performance_setting.UpdateAndSync()
 	} else if configName == "billing_setting" {
-		InvalidatePricingCache()
 		ratio_setting.InvalidateExposedDataCache()
+		return true, true
 	}
 
-	return true // 已处理
+	return true, false
 }

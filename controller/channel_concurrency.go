@@ -174,6 +174,13 @@ func acquireRelayChannelConcurrency(
 				group := relayRetryGroup(c, retryParam.TokenGroup)
 				fresh := retryRouting.eligibleSameChannel(retryParam, channel.Id, group, retryRouting.selectedCredential)
 				if fresh != nil {
+					// A slow retry already advanced polling before the wait.
+					// Select another key only if that choice is no longer usable.
+					if retryRouting.selectedCredential == nil {
+						if chosen := relayRetryCredentialFromContext(c); chosen.available(fresh) {
+							retryRouting.selectedCredential = chosen
+						}
+					}
 					if setupErr := retryRouting.setupContext(c, fresh, retryParam.ModelName); setupErr != nil {
 						lease.Release()
 						return nil, nil, setupErr

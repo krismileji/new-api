@@ -361,6 +361,42 @@ func TestClearSessionAffinityIsolatesColonRulesAndAmbiguousLegacyKeys(t *testing
 			assert.Equal(t, 11, legacy.ID)
 			assert.Equal(t, 1, ClearChannelAffinityCacheAll())
 			assert.Empty(t, server.Keys(), "no orphaned versions")
+
+			scoped := plain
+			scoped.IncludeModelName, scoped.IncludeUsingGroup = true, true
+			scoped.ModelRegex = []string{"^gpt-.*$"}
+			setting.Rules = []operation_setting.ChannelAffinityRule{scoped, nested}
+			t.Cleanup(func() { setting.Rules = []operation_setting.ChannelAffinityRule{plain, nested} })
+			require.NoError(t, cache.SetWithTTL("trace:gpt-test:vip:ordinary", cachex.VersionedID{ID: 31}, time.Minute))
+			require.NoError(t, cache.SetWithTTL("trace:gpt-test:vip:vip:s1", cachex.VersionedID{ID: 32}, time.Minute))
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Set("trace", "ordinary")
+			id, found := GetPreferredChannelByAffinity(ctx, "gpt-test", "vip")
+			require.True(t, found)
+			assert.Equal(t, 31, id)
+			for _, tc := range []struct {
+				model, group, value string
+				id                  int
+			}{
+				{"gpt-test", "vip", "vip:s1", 41},
+				{"gpt-test:vip", "vip", "s1", 42},
+				{"gpt-test", "vip:vip", "s1", 43},
+			} {
+				ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+				ctx.Set("trace", tc.value)
+				_, found := GetPreferredChannelByAffinity(ctx, tc.model, tc.group)
+				require.False(t, found, "ambiguous legacy and sibling bindings must not be reused")
+				RecordChannelAffinity(ctx, tc.id)
+				id, found := GetPreferredChannelByAffinity(ctx, tc.model, tc.group)
+				require.True(t, found)
+				assert.Equal(t, tc.id, id)
+			}
+			assert.Equal(t, 5, GetChannelAffinityCacheStats().ByRuleName[scoped.Name])
+			deleted, err = ClearChannelAffinityCacheByRuleName(scoped.Name)
+			require.NoError(t, err)
+			assert.Equal(t, 5, deleted)
+			assert.Zero(t, GetChannelAffinityCacheStats().Total)
+			assert.Empty(t, server.Keys())
 		})
 	}
 }

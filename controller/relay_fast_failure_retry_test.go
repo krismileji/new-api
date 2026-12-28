@@ -290,7 +290,10 @@ func TestRelaySlowFailureRetryRequiresUpstreamRejection(t *testing.T) {
 	assert.Zero(t, sameChannelRetryStatus(ctx, 502, true), "no dispatch")
 	service.MarkChannelDailyCostRequestDispatched(ctx)
 	assert.Equal(t, 502, sameChannelRetryStatus(ctx, 502, true))
+	assert.Equal(t, 502, sameChannelRetryStatus(ctx, 503, true), "use the upstream status before channel mapping")
 	assert.Zero(t, sameChannelRetryStatus(ctx, 502, false), "locked task")
+	common.SetContextKey(ctx, service.UpstreamResponseStatusContextKey, 400)
+	assert.Zero(t, sameChannelRetryStatus(ctx, 502, true), "mapping a client error to 502 cannot allow slow replay")
 	common.SetContextKey(ctx, service.UpstreamResponseStatusContextKey, 200)
 	assert.Zero(t, sameChannelRetryStatus(ctx, 502, true), "accepted but unreadable response")
 	resetRelayAttemptResponseState(ctx)
@@ -413,7 +416,7 @@ func TestHTTPRateLimitSameCredentialRetry(t *testing.T) {
 	wantProtection := make(map[string][]bool)
 	slowRequests := make(map[string]bool)
 	operation_setting.GetChannelAffinitySetting().Enabled = false
-	operation_setting.AutomaticRetryStatusCodeRanges = []operation_setting.StatusCodeRange{{Start: 429, End: 429}, {Start: 502, End: 502}}
+	operation_setting.AutomaticRetryStatusCodeRanges = []operation_setting.StatusCodeRange{{Start: 429, End: 429}, {Start: 502, End: 503}}
 	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"rate-limit-cache-model":0}`))
 	user := model.User{Username: "rate-limit-retry", AffCode: "rate-limit-retry", Quota: 1000000}
 	require.NoError(t, db.Create(&user).Error)
@@ -429,6 +432,7 @@ func TestHTTPRateLimitSameCredentialRetry(t *testing.T) {
 			limitRPM          bool
 			task              bool
 			slow              bool
+			statusMapping     *string
 			noRateLimitRetry  bool
 			wantProtection    []bool
 		}{
@@ -444,6 +448,7 @@ func TestHTTPRateLimitSameCredentialRetry(t *testing.T) {
 			{name: "task RPM full without ordinary budget", want: []string{"Bearer key-a"}, limitRPM: true, task: true},
 			{name: "task RPM fallback consumes ordinary budget", retries: 1, want: []string{"Bearer key-a", "Bearer backup"}, limitRPM: true, task: true},
 			{name: "slow 502 recovers in place", slow: true, failures: 1, want: []string{"Bearer key-a", "Bearer key-a"}, wantProtection: []bool{true}},
+			{name: "slow 502 mapped to 503", slow: true, statusMapping: common.GetPointer(`{"502":503}`), failures: 1, want: []string{"Bearer key-a", "Bearer key-a"}, wantProtection: []bool{true}},
 			{name: "slow 502 falls back after exhaustion", slow: true, failures: 2, retries: 1, want: []string{"Bearer key-a", "Bearer key-a", "Bearer backup"}, wantProtection: []bool{true, true}},
 			{name: "slow 502 RPM full without ordinary budget", slow: true, failures: 1, limitRPM: true, want: []string{"Bearer key-a"}, wantProtection: []bool{true}},
 			{name: "slow 502 RPM full with ordinary budget", slow: true, failures: 1, limitRPM: true, retries: 1, want: []string{"Bearer key-a", "Bearer backup"}, wantProtection: []bool{true}},
@@ -533,6 +538,7 @@ func TestHTTPRateLimitSameCredentialRetry(t *testing.T) {
 				}
 				if tc.slow {
 					channels[0].Key, channels[0].ChannelInfo = "key-a", model.ChannelInfo{}
+					channels[0].StatusCodeMapping = tc.statusMapping
 				}
 				require.NoError(t, db.Create(&channels).Error)
 				if tc.limitRPM {
@@ -685,12 +691,14 @@ func TestRateLimitRetryWaitsForOriginalCredential(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		replace     bool
-		slow        bool
+		expire      bool
+		polling     bool
 		want        model.Channel
 		wantRetries int
 	}{
 		{name: "capacity returns", want: original},
-		{name: "slow retry expires in queue", slow: true, want: backup, wantRetries: 1},
+		{name: "slow retry expires in queue", expire: true, want: backup, wantRetries: 1},
+		{name: "slow retry keeps the next polling key after waiting", polling: true, want: original},
 		{name: "key replaced while waiting", replace: true, want: backup, wantRetries: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -702,20 +710,34 @@ func TestRateLimitRetryWaitsForOriginalCredential(t *testing.T) {
 			ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 			retry := &service.RetryParam{Ctx: ctx, TokenGroup: "vip", ModelName: "model-a", RequestPath: ctx.Request.URL.Path, IsRetry: true}
 			info := &relaycommon.RelayInfo{OriginModelName: "model-a", TokenGroup: "vip", UsingGroup: "vip"}
-			require.Nil(t, middleware.SetupContextForSelectedChannel(ctx, &original, retry.ModelName))
+			first := original
+			if tc.polling {
+				first.Key = "first\nnext"
+				first.ChannelInfo = model.ChannelInfo{IsMultiKey: true, MultiKeyMode: constant.MultiKeyModePolling}
+				model.CacheUpdateChannel(&first)
+				t.Cleanup(func() { model.CacheUpdateChannel(&original) })
+			}
+			require.Nil(t, middleware.SetupContextForSelectedChannel(ctx, &first, retry.ModelName))
+			require.Equal(t, "first", common.GetContextKeyString(ctx, constant.ContextKeyChannelKey))
 			routing := newRelayRetryRouting()
 			routing.retrySameChannel(&original, "vip")
-			if tc.slow {
+			if tc.expire || tc.polling {
 				routing.slowRetryDeadline = time.Now().Add(time.Minute)
 			} else {
 				routing.keepRateLimitedCredential(ctx)
 			}
 			channel, channelErr := getChannel(ctx, info, retry, routing)
 			require.Nil(t, channelErr)
+			if tc.polling {
+				require.Equal(t, "next", common.GetContextKeyString(ctx, constant.ContextKeyChannelKey))
+			}
 			synctest.Test(t, func(t *testing.T) {
-				if tc.slow {
+				if tc.expire {
 					routing.slowRetryDeadline = time.Now().Add(time.Millisecond)
 				} else {
+					if tc.polling {
+						routing.slowRetryDeadline = time.Now().Add(time.Minute)
+					}
 					go func() {
 						synctest.Wait()
 						if tc.replace {
@@ -731,7 +753,13 @@ func TestRateLimitRetryWaitsForOriginalCredential(t *testing.T) {
 				require.NotNil(t, lease)
 				defer lease.Release()
 				assert.Equal(t, tc.want.Id, selected.Id)
-				assert.Equal(t, tc.want.Key, common.GetContextKeyString(ctx, constant.ContextKeyChannelKey))
+				if tc.polling {
+					assert.Equal(t, "next", common.GetContextKeyString(ctx, constant.ContextKeyChannelKey))
+					assert.Equal(t, 1, common.GetContextKeyInt(ctx, constant.ContextKeyChannelMultiKeyIndex))
+					assert.True(t, common.GetContextKeyBool(ctx, constant.ContextKeyChannelIsMultiKey))
+				} else {
+					assert.Equal(t, tc.want.Key, common.GetContextKeyString(ctx, constant.ContextKeyChannelKey))
+				}
 				assert.Equal(t, tc.wantRetries, retry.GetRetry())
 			})
 		})

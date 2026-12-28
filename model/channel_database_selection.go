@@ -74,6 +74,7 @@ func getChannelFromDatabasePoolWithTrafficPolicy(
 	options ChannelSelectionOptions,
 	trafficPolicy *channelSmartScheduleTrafficPolicy,
 ) (*Channel, error) {
+	options = options.forPool(poolModelName)
 	query := DB.Model(&Ability{}).
 		Where(commonGroupCol+" = ? AND model = ? AND enabled = ?", group, poolModelName, true)
 	pool := channelSmartScheduleRoutePool{group, poolModelName}

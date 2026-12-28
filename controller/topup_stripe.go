@@ -70,13 +70,14 @@ func quoteStripeTopUp(amount int64, group string) (stripeTopUpQuote, error) {
 	if q.units.GreaterThan(decimal.NewFromInt(maxUnits)) {
 		maximum := int64(maxUnits)
 		if operation_setting.GetQuotaDisplayType() == operation_setting.QuotaDisplayTypeTokens {
-			maximum = decimal.NewFromInt(maxUnits).Mul(decimal.NewFromFloat(common.QuotaPerUnit)).Floor().IntPart()
+			maximum = decimal.NewFromInt(maxUnits).Mul(q.quotaPerUnit).Floor().IntPart()
 		}
 		return stripeTopUpQuote{}, common.NewMessage("Top-up amount cannot exceed {{max}}", map[string]any{"max": maximum})
 	}
 	unitPrice := setting.StripeUnitPrice
-	ratio, total := q.paymentTerms(unitPrice, group)
-	total = total.Round(2)
+	ratio, adjustedPrice := q.paymentTerms(unitPrice, group)
+	// A token quantity can have a recurring price-unit value. Round only the final charge.
+	total := q.unroundedQuota.Mul(adjustedPrice).DivRound(q.quotaPerUnit, 2)
 	if total.LessThanOrEqual(decimal.New(1, -2)) {
 		return stripeTopUpQuote{}, common.NewMessage("Payment amount is too low")
 	}

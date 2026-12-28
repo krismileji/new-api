@@ -153,11 +153,26 @@ export function getPaymentMinimum(
   return Math.max(minimum, method.min_topup ?? 0)
 }
 
+// Configured Epay buttons can still be listed when the gateway is disabled.
+export function getStandardPaymentMethods(
+  info: TopupInfo | null
+): PaymentMethod[] {
+  if (!info || !Array.isArray(info.pay_methods)) return []
+  return info.pay_methods.filter((method) => {
+    if (isStripePayment(method.type)) return info.enable_stripe_topup
+    if (isWaffoPancakePayment(method.type)) {
+      return info.enable_waffo_pancake_topup
+    }
+    if (isWaffoPayment(method.type)) return false
+    return info.enable_online_topup
+  })
+}
+
 // Waffo lists its checkout buttons separately from the standard methods.
 function paymentMethods(
   info: TopupInfo | null
 ): Pick<PaymentMethod, 'type' | 'min_topup'>[] {
-  const methods = info?.pay_methods ?? []
+  const methods = getStandardPaymentMethods(info)
   if (info?.enable_waffo_topup && info.waffo_pay_methods?.length) {
     return [...methods, { type: PAYMENT_TYPES.WAFFO }]
   }
@@ -167,17 +182,19 @@ function paymentMethods(
   if (info?.enable_waffo_pancake_topup) {
     return [{ type: PAYMENT_TYPES.WAFFO_PANCAKE }]
   }
+  if (info && !info.enable_online_topup) return []
   return [{ type: DEFAULT_PAYMENT_TYPE }]
 }
 
 export function getMinTopupAmount(info: TopupInfo | null): number {
-  return getPaymentMinimum(info, paymentMethods(info)[0])
+  const method = paymentMethods(info)[0]
+  return method ? getPaymentMinimum(info, method) : DEFAULT_MIN_TOPUP
 }
 
 export function getLowestTopupAmount(info: TopupInfo | null): number {
-  return Math.min(
-    ...paymentMethods(info).map((method) => getPaymentMinimum(info, method))
-  )
+  const methods = paymentMethods(info)
+  if (!methods.length) return DEFAULT_MIN_TOPUP
+  return Math.min(...methods.map((method) => getPaymentMinimum(info, method)))
 }
 
 export function getDefaultPaymentType(info: TopupInfo | null, amount?: number) {

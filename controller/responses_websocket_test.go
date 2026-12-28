@@ -1332,6 +1332,7 @@ func TestNonStreamEmptyFailureBilling(t *testing.T) {
 		usage     = `"usage":{"input_tokens":1000,"output_tokens":0,"total_tokens":1000}`
 		metadata  = `"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":0,"totalTokenCount":1000}`
 		failed    = `{"status":"failed","error":{"code":"server_error","message":"failed"},"output":[],` + usage + `}`
+		partial   = `{"status":"failed","output":[{"type":"message","content":[{"type":"output_text","text":"hi"}]}],"usage":{"input_tokens":1000,"output_tokens":2,"total_tokens":1002}}`
 		forwarded = `"billing_usage":{"source":"oai_responses","openai_usage":{"input_tokens":1000,"output_tokens":0}}`
 	)
 	for _, tc := range []struct {
@@ -1346,6 +1347,7 @@ func TestNonStreamEmptyFailureBilling(t *testing.T) {
 		{name: "http failure", client: types.RelayFormatOpenAIResponses, upstream: responses, upstreamStatus: http.StatusServiceUnavailable, body: `{"error":{"type":"server_error","message":"unavailable"}}`, fixed: true},
 		{name: "empty body", client: types.RelayFormatOpenAI, upstream: chat, fixed: true},
 		{name: "responses failed", client: types.RelayFormatOpenAIResponses, upstream: responses, body: failed},
+		{name: "responses failed after output", client: types.RelayFormatOpenAIResponses, upstream: responses, body: partial, wantQuota: 1020},
 		{name: "responses switch off", client: types.RelayFormatOpenAIResponses, upstream: responses, body: failed, disabled: true, wantQuota: 1000},
 		{name: "responses incomplete fixed", client: types.RelayFormatOpenAIResponses, upstream: responses, body: `{"status":"incomplete","output":[]}`, fixed: true},
 		{name: "responses encrypted reasoning", client: types.RelayFormatOpenAIResponses, upstream: responses, body: `{"status":"incomplete","output":[{"type":"reasoning","summary":[],"encrypted_content":"opaque"}],` + usage + `}`, wantQuota: 1000},
@@ -1454,6 +1456,11 @@ func TestNonStreamEmptyFailureBilling(t *testing.T) {
 				assert.Equal(t, true, other["audio"])
 			}
 			assert.NotContains(t, other, "stream_status")
+			if tc.body == failed || tc.body == partial {
+				requests, successes := waitPerfCounters(t, 1)
+				assert.EqualValues(t, 1, requests)
+				assert.Zero(t, successes)
+			}
 		})
 	}
 }
@@ -1735,9 +1742,7 @@ func TestProviderEmptyFailureSettlement(t *testing.T) {
 		{"Cloudflare interrupted", constant.ChannelCloudflare, sse, role, false},
 		{"Cloudflare failed", constant.ChannelCloudflare, jsonBody, `{"choices":[{"message":{"content":null},"finish_reason":"error"}]}`, false},
 		{"Cloudflare normal stop", constant.ChannelCloudflare, sse, role + stop, true},
-		{"Dify error", constant.ChannelTypeDify, sse, `data: {"event":"error","status":500}` + "\n\n", false},
 		{"Dify workflow failure", constant.ChannelTypeDify, jsonBody, `{"data":{"status":"failed"}}`, false},
-		{"Dify partial answer", constant.ChannelTypeDify, sse, `data: {"event":"message","answer":"hello"}` + "\n\n" + `data: {"event":"error"}` + "\n\n", true},
 		{"Dify completed", constant.ChannelTypeDify, sse, `data: {"event":"message_end"}` + "\n\n", true},
 		{"Cohere failed", constant.ChannelTypeCohere, jsonBody, `{"finish_reason":"ERROR","text":"","meta":{"billed_units":{"input_tokens":1000}}}`, false},
 		{"Cohere completed", constant.ChannelTypeCohere, jsonBody, `{"finish_reason":"COMPLETE","text":""}`, true},
@@ -1769,6 +1774,42 @@ func TestProviderEmptyFailureSettlement(t *testing.T) {
 				quota = 1000
 			}
 			assertResponsesWSAccounting(t, fixture, []int{quota})
+		})
+	}
+}
+
+func TestDifyStreamFailureSettlement(t *testing.T) {
+	const fixed = `tier("request", fixed(0.002))`
+	const answer = `{"event":"message","answer":"hello"}`
+	const failure = `{"event":"error","status":500,"code":"server_error","message":"generation failed"}`
+	const workflow = `{"event":"workflow_finished","data":{"status":"failed","error":"workflow failed"}}`
+	const usage = `{"event":"message_end","metadata":{"usage":{"prompt_tokens":1000,"completion_tokens":2,"total_tokens":1002}}}`
+	for _, tc := range []struct {
+		name, price string
+		events      []string
+		wantQuota   int
+	}{
+		{"before output", fixed, []string{failure}, 0},
+		{"after output", fixed, []string{answer, failure}, 1000},
+		{"workflow with final usage", `tier("tokens", p * 2 + c * 20)`, []string{answer, workflow, usage}, 1020},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newResponsesWSBillingTest(t, tc.price, nil)
+			fixture.channel.SetSetting(dto.ChannelSettings{NoChargeEmptyFailure: true})
+			require.NoError(t, model.DB.Model(fixture.channel).Updates(map[string]any{"type": constant.ChannelTypeDify, "setting": fixture.channel.Setting}).Error)
+			rec := fixture.relayTextEvents(t, types.RelayFormatOpenAI, true, "/v1/chat-messages", tc.events)
+			assert.Equal(t, http.StatusOK, rec.Code)
+			body := rec.Body.String()
+			require.Equal(t, 1, strings.Count(body, `"error":`), body)
+			assert.Equal(t, 1, strings.Count(body, "[DONE]"))
+			assert.Contains(t, body, "failed")
+			assert.Less(t, strings.Index(body, `"error":`), strings.Index(body, "[DONE]"))
+			if tc.wantQuota > 0 {
+				assert.Contains(t, body, "hello")
+			}
+			assertResponsesWSAccounting(t, fixture, []int{tc.wantQuota})
+			_, successes := waitPerfCounters(t, 1)
+			assert.Zero(t, successes)
 		})
 	}
 }
@@ -2456,6 +2497,73 @@ func TestResponsesWebSocketPreRoutingRejectionsFollowHealthClassification(t *tes
 			requests, successes := waitPerfCounters(t, 1)
 			assert.Equal(t, int64(1), requests)
 			assert.Zero(t, successes)
+		})
+	}
+}
+
+func TestConvertedResponsesToolAccounting(t *testing.T) {
+	previousPolicy := model_setting.GetGlobalSettings().ChatCompletionsToResponsesPolicy
+	t.Cleanup(func() { model_setting.GetGlobalSettings().ChatCompletionsToResponsesPolicy = previousPolicy })
+	model_setting.GetGlobalSettings().ChatCompletionsToResponsesPolicy = model_setting.ChatCompletionsToResponsesPolicy{
+		Enabled: true, AllChannels: true, ModelPatterns: []string{"^ws-billing$"},
+	}
+	const answer = `{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}`
+	t.Run("Chat JSON opens a page without a billable search", func(t *testing.T) {
+		fixture := newResponsesWSBillingTest(t, `tier("input", p*2)`, nil)
+		fixture.httpUpstream = func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, "/v1/responses", r.URL.Path)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"r","status":"completed","output":[`+
+				`{"type":"web_search_call","id":"ws","status":"completed","action":{"type":"open_page"}},`+answer+
+				`],"tool_usage":{"web_search":{"num_requests":0}},"usage":{"input_tokens":1000,"output_tokens":2,"total_tokens":1002}}`)
+		}
+		rec := fixture.relayText(t, types.RelayFormatOpenAI, false)
+		require.Contains(t, rec.Body.String(), "hello")
+		assertResponsesWSAccounting(t, fixture, []int{1000})
+	})
+	for _, tc := range []struct {
+		name, action, usage string
+		format              types.RelayFormat
+	}{
+		{"Chat honors explicit zero", "search", `"tool_usage":{"web_search":{"num_requests":0}},`, types.RelayFormatOpenAI},
+		{"Claude skips open page without a count", "open_page", "", types.RelayFormatClaude},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newResponsesWSBillingTest(t, `tier("input", p*2)`, nil)
+			search := `{"type":"web_search_call","id":"ws","status":"completed","action":{"type":"` + tc.action + `"}}`
+			terminal := `{"type":"response.completed","response":{"id":"r","status":"completed","output":[` + search + `,` + answer + `],` + tc.usage + `"usage":{"input_tokens":1000,"output_tokens":2,"total_tokens":1002}}}`
+			rec := fixture.relayTextEvents(t, tc.format, true, "/v1/responses", []string{
+				`{"type":"response.output_item.done","output_index":0,"item":` + search + `}`, terminal, "[DONE]",
+			})
+			require.Contains(t, rec.Body.String(), "hello")
+			assertResponsesWSAccounting(t, fixture, []int{1000})
+		})
+	}
+
+	for _, tc := range []struct{ name, item string }{
+		{"function arguments in done only", `{"type":"function_call","id":"fc","call_id":"call","name":"weather","arguments":"{\"query\":\"weather forecast for Paris for the entire next week, including rain and temperature by day and hour\"}"}`},
+		{"custom input in done only", `{"type":"custom_tool_call","id":"cc","call_id":"call","name":"lookup","input":"Show me the next train from Paris to London"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newResponsesWSBillingTest(t, `tier("output", c*2)`, nil)
+			rec := fixture.relayTextEvents(t, types.RelayFormatOpenAI, true, "/v1/responses", []string{
+				`{"type":"response.output_text.delta","output_index":0,"delta":"hello"}`,
+				`{"type":"response.output_item.done","output_index":1,"item":` + tc.item + `}`,
+				`{"type":"response.completed","response":{"id":"r","status":"completed","output":[` + answer + `,` + tc.item + `]}}`,
+				"[DONE]",
+			})
+			require.Contains(t, rec.Body.String(), "Paris")
+			var completion int
+			for line := range strings.SplitSeq(rec.Body.String(), "\n") {
+				if data, ok := strings.CutPrefix(line, "data: "); ok && strings.Contains(data, `"completion_tokens"`) {
+					var chunk dto.ChatCompletionsStreamResponse
+					require.NoError(t, common.UnmarshalJsonStr(data, &chunk))
+					require.NotNil(t, chunk.Usage)
+					completion = chunk.Usage.CompletionTokens
+				}
+			}
+			require.Greater(t, completion, 1, "must include the tool input along with hello")
+			assertResponsesWSAccounting(t, fixture, []int{completion})
 		})
 	}
 }

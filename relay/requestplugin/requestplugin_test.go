@@ -698,6 +698,38 @@ func TestNormalizeInlineMedia(t *testing.T) {
 	assert.Equal(t, bad, failed.Body)
 }
 
+func TestMediaNormalizationKeepsRefusedTextRewrite(t *testing.T) {
+	setupPlugins(t, `[{"id":"rp","name":"Rp","plugin":"rp-stages","enabled":true,"global":true,"config":{"effects":{"ingress":[
+		{"type":"media.normalize","media":0,"encoding":"base64"},
+		{"type":"media.text","media":0,"text":"replacement"}]}}}]`)
+	got := NewPlan().Run(t.Context(), Call{Stage: StageIngress, Body: []byte(`{"image":"data:image/png;base64,YQ"}`)})
+	require.Nil(t, got.Failed)
+	assert.JSONEq(t, `{"image":"data:image/png;base64,YQ=="}`, string(got.Body))
+	require.Len(t, got.Record, 1)
+	assert.Equal(t, []relaycommon.RequestPluginAttachment{{
+		Kind: "image", Mime: "image/png", Status: "unchecked", Reason: "not_rewritable", Rewritten: true,
+	}}, got.Record[0].Attachments)
+}
+
+func TestMediaNormalizationRejectsAmbiguousPaths(t *testing.T) {
+	setupPlugins(t, `[{"id":"rp","name":"Rp","plugin":"rp-stages","enabled":true,"global":true,"config":{"effects":{"ingress":[
+		{"type":"media.normalize","media":1,"encoding":"base64"}]}}}]`)
+	for _, body := range []string{
+		`{"inlineData":{"mimeType":"text/plain","data":"QQ==","data":"Yg"}}`,
+		`{"part":{"url":"data:text/plain;base64,QQ=="},"p\u0061rt":{"url":"data:text/plain;base64,Yg"}}`,
+	} {
+		got := NewPlan().Run(t.Context(), Call{Stage: StageIngress, Body: []byte(body)})
+		require.NotNil(t, got.Failed)
+		assert.Equal(t, errorInvalidEffect, got.Failed.Class)
+		assert.Equal(t, body, string(got.Body))
+	}
+	// Duplicate names outside the target path leave the edit unambiguous.
+	const body = `{"x":1,"x":2,"urls":["data:text/plain;base64,QQ==","data:text/plain;base64,Yg"]}`
+	got := NewPlan().Run(t.Context(), Call{Stage: StageIngress, Body: []byte(body)})
+	require.Nil(t, got.Failed)
+	assert.Equal(t, strings.Replace(body, "Yg", "Yg==", 1), string(got.Body))
+}
+
 func TestMediaReadRequiresApprovedSource(t *testing.T) {
 	const source = `export const meta = {apiVersion: 1, key: "read-media", version: "1.0.0", author: {name:"Test"}, name:"Read", requiredCapabilities:["media-read@1"]};
 let saved;

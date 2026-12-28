@@ -230,7 +230,7 @@ func TestChannelRateLimitCooldownExpiresAndCannotBeShortened(t *testing.T) {
 	StartChannelRateLimitCooldown(21, "model-a", 10)
 	assert.Equal(t, firstUntil, ChannelRateLimitCooldownUntil(21, "model-a"))
 
-	assert.Empty(t, channelRateLimitCooldownChannelIds("model-a", common.GetTimestamp()+61))
+	assert.Empty(t, channelCooldownsForRequest("model-a", common.GetTimestamp()+61).shared)
 }
 
 func TestUpdateChannelRateLimitCooldownAllowsManualPauseAndRouteClear(t *testing.T) {
@@ -253,7 +253,7 @@ func TestUpdateChannelRateLimitCooldownAllowsManualPauseAndRouteClear(t *testing
 	require.NoError(t, err)
 	assert.True(t, paused.Changed)
 	assert.Greater(t, paused.CooldownUntil, common.GetTimestamp())
-	assert.Contains(t, channelRateLimitCooldownChannelIds("model-manual", common.GetTimestamp()), 31)
+	assert.Contains(t, channelCooldownsForRequest("model-manual", common.GetTimestamp()).shared, 31)
 
 	cleared, err := UpdateChannelRateLimitCooldown(
 		context.Background(), 31, "model-manual", 0,
@@ -261,7 +261,7 @@ func TestUpdateChannelRateLimitCooldownAllowsManualPauseAndRouteClear(t *testing
 	require.NoError(t, err)
 	assert.True(t, cleared.Changed)
 	assert.Zero(t, cleared.CooldownUntil)
-	assert.NotContains(t, channelRateLimitCooldownChannelIds("model-manual", common.GetTimestamp()), 31)
+	assert.NotContains(t, channelCooldownsForRequest("model-manual", common.GetTimestamp()).shared, 31)
 }
 
 func TestChannelRateLimitBypassClearsAndPreventsCooldown(t *testing.T) {
@@ -580,20 +580,20 @@ func TestChannelRateLimitCooldownMatchesAndClearsWildcardRoutes(t *testing.T) {
 
 	StartChannelRateLimitCooldown(32, "model-wild-*", 30)
 	StartChannelRateLimitCooldown(32, "model-other", 30)
-	assert.Contains(t, channelRateLimitCooldownChannelIds("model-wild-v2", common.GetTimestamp()), 32)
+	assert.Contains(t, channelCooldownsForRequest("model-wild-v2", common.GetTimestamp()).shared, 32)
 	clearedExact, err := ClearChannelRateLimitCooldownRoute(
 		context.Background(), 32, "model-other",
 	)
 	require.NoError(t, err)
 	assert.True(t, clearedExact.Changed)
-	assert.Contains(t, channelRateLimitCooldownChannelIds("model-wild-v2", common.GetTimestamp()), 32)
+	assert.Contains(t, channelCooldownsForRequest("model-wild-v2", common.GetTimestamp()).shared, 32)
 
 	cleared, err := ClearChannelRateLimitCooldownRoute(
 		context.Background(), 32, "model-wild-*",
 	)
 	require.NoError(t, err)
 	assert.True(t, cleared.Changed)
-	assert.Empty(t, channelRateLimitCooldownChannelIds("model-wild-v2", common.GetTimestamp()))
+	assert.Empty(t, channelCooldownsForRequest("model-wild-v2", common.GetTimestamp()).shared)
 }
 
 func TestPruneExpiredChannelRateLimitCooldownsPublishesBoundedSnapshot(t *testing.T) {

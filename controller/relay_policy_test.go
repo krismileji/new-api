@@ -147,10 +147,18 @@ data: {"type":"response.completed","response":{"id":"recovered","status":"comple
 			emptyResponsesStream, ""},
 		{"empty responses with no available retry channel", 200, 1, 1, false, false, false, service.PolicyDecision{Action: "retry", Reason: "retry_status_matched", Source: "global"},
 			emptyResponsesStream, ""},
+		{"pending responses with saturated backup", 200, 1, 1, false, false, false, service.PolicyDecision{Action: "stop", Reason: "上游响应未完成", Source: "upstream"},
+			`{"object":"response","status":"in_progress","usage":{"input_tokens":3,"output_tokens":0}}`, ""},
+		{"completed responses with saturated backup", 200, 1, 1, false, false, false, service.PolicyDecision{Action: "success", Reason: "request_completed", Source: "upstream"},
+			`{"object":"response","status":"completed","usage":{"input_tokens":3,"output_tokens":0}}`, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			common.RetryTimes = tc.retries
 			options := map[string]string{"ChannelMonitorSmartScheduleEnabled": "false", "RetryZeroOutputEnabled": "true"}
+			saturatedBackup := strings.HasSuffix(tc.name, "with saturated backup")
+			if saturatedBackup {
+				options[channelMonitorChannelConcurrencyWaitSecondsOption] = "0"
+			}
 			if strings.Contains(tc.name, "switch disabled") {
 				options["RetryZeroOutputEnabled"] = "false"
 			}
@@ -247,6 +255,29 @@ data: {"type":"response.completed","response":{"id":"recovered","status":"comple
 			common.SetContextKey(c, constant.ContextKeyTokenGroup, "default")
 			common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
 			c.Set(common.RequestIdKey, tc.name)
+			if saturatedBackup {
+				affinity := operation_setting.GetChannelAffinitySetting()
+				previous := *affinity
+				t.Cleanup(func() { *affinity = previous })
+				affinity.Enabled, affinity.SwitchOnSuccess = true, true
+				affinity.Rules = []operation_setting.ChannelAffinityRule{{
+					Name: t.Name(), ModelRegex: []string{"^policy-audit-model$"}, SessionMode: "prefer", IncludeRuleName: true,
+					KeySources: []operation_setting.ChannelAffinityKeySource{{Type: "request_header", Key: "X-Session"}},
+				}}
+				c.Request.Header.Set("X-Session", t.Name())
+				_, found := service.GetPreferredChannelByAffinity(c, channels[0].Models, "default")
+				require.False(t, found)
+				t.Cleanup(func() { service.ClearCurrentChannelAffinityCache(c) })
+				_, err := service.SaveChannelConcurrencyLimit(t.Context(), channels[1].Id, 1)
+				require.NoError(t, err)
+				t.Cleanup(func() {
+					require.NoError(t, db.Where("channel_id = ?", channels[1].Id).Delete(&model.ChannelRatioMonitor{}).Error)
+				})
+				held, acquired, _, err := service.AcquireChannelConcurrency(t.Context(), channels[1].Id)
+				require.NoError(t, err)
+				require.True(t, acquired)
+				t.Cleanup(held.Release)
+			}
 			require.Nil(t, middleware.SetupContextForSelectedChannel(c, &channels[0], "policy-audit-model"))
 			if tc.specific {
 				c.Set("specific_channel_id", channels[0].Id)
@@ -254,6 +285,24 @@ data: {"type":"response.completed","response":{"id":"recovered","status":"comple
 			Relay(c, format)
 			assert.EqualValues(t, tc.attempts, calls.Load(), recorder.Body.String())
 			events := service.RequestPolicy(c).Events()
+			if saturatedBackup {
+				require.Equal(t, http.StatusOK, recorder.Code)
+				assert.JSONEq(t, tc.firstBody, recorder.Body.String())
+				require.Equal(t, 2, service.RequestPolicy(c).Attempts)
+				require.NotEmpty(t, events)
+				assert.Equal(t, tc.decision, events[len(events)-1].Decision)
+				completed := tc.decision.Action == "success"
+				assert.Equal(t, completed, service.RequestPolicy(c).Successful)
+				service.RecordChannelAffinity(c, channels[0].Id)
+				next, _ := gin.CreateTestContext(httptest.NewRecorder())
+				next.Request = c.Request
+				bound, found := service.GetPreferredChannelByAffinity(next, channels[0].Models, "default")
+				assert.Equal(t, completed, found)
+				if found {
+					assert.Equal(t, channels[0].Id, bound)
+				}
+				return
+			}
 			if tc.decision.Action != "" {
 				require.GreaterOrEqual(t, len(events), 3)
 				assert.Equal(t, tc.decision, events[2].Decision)

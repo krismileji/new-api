@@ -1135,7 +1135,7 @@ func TestAdaptorConvertsClaudeAndGeminiRequestsToResponsesUpstream(t *testing.T)
 	t.Cleanup(func() {
 		constant.StreamingTimeout = oldTimeout
 	})
-	const responsesJSON = `{"id":"resp_1","object":"response","model":"gpt-test","status":"completed","output":[{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Go 1.25","annotations":[]}]}],"usage":{"input_tokens":12,"output_tokens":4,"total_tokens":16}}`
+	const responsesJSON = `{"id":"resp_1","object":"response","model":"gpt-test","status":"completed","output":[{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Go 1.25","annotations":[]}]}],"tool_usage":{"web_search":{"num_requests":2}},"usage":{"input_tokens":12,"output_tokens":4,"total_tokens":16}}`
 	responsesStream := "data: " + `{"type":"response.created","sequence_number":0,"response":{"id":"resp_1","object":"response","model":"gpt-test","status":"in_progress","output":[]}}` + "\n\n" +
 		"data: " + `{"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":{"type":"message","id":"msg_1","role":"assistant","status":"in_progress","content":[]}}` + "\n\n" +
 		"data: " + `{"type":"response.output_text.delta","sequence_number":2,"output_index":0,"item_id":"msg_1","content_index":0,"delta":"Go 1.25"}` + "\n\n" +
@@ -1213,6 +1213,9 @@ func TestAdaptorConvertsClaudeAndGeminiRequestsToResponsesUpstream(t *testing.T)
 				assert.Equal(t, 12, usage.(*dto.Usage).PromptTokens)
 				assert.Contains(t, recorder.Body.String(), "Go 1.25")
 				assert.Contains(t, recorder.Body.String(), tt.wantResponse[stream])
+				require.NotNil(t, info.ResponsesUsageInfo)
+				require.NotNil(t, info.BuiltInTools[dto.BuildInToolWebSearch])
+				assert.Equal(t, 2, info.BuiltInTools[dto.BuildInToolWebSearch].CallCount)
 			})
 		}
 	}

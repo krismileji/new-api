@@ -1,5 +1,5 @@
 import { Reorder } from 'motion/react'
-import { useMemo } from 'react'
+import { useMemo, useState } from 'react'
 
 import { AutoGroupOrderItem } from '@/components/auto-group-order-item'
 import { Badge } from '@/components/ui/badge'
@@ -71,16 +71,17 @@ export function FixedOrderPicker(props: {
 }
 
 export function ChannelMonitorSmartScheduleFixedOrder(props: FixedOrderProps) {
+  const [openedAt] = useState(() => Date.now() / 1000)
   const scope = useMemo(
     () =>
       fixedOrderCandidates(
         props.routes,
         props.group,
         props.model,
-        Date.now() / 1000,
+        openedAt,
         props.models
       ),
-    [props.routes, props.group, props.model, props.models]
+    [props.routes, props.group, props.model, props.models, openedAt]
   )
   const mode = props.order?.mode ?? (props.model ? 'inherit' : 'auto')
   const order = props.order ?? props.groupOrder
