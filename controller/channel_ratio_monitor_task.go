@@ -1339,6 +1339,14 @@ func collectChannelRatioMonitorRound(ctx context.Context, reportProgress func(pr
 			if settings.AutoDisableOnUpdateFailure && roundRecorded && (ratioFailure != nil || balanceFailure != nil) &&
 				latestMonitor.SyncFailureRounds >= settings.AutoDisableFailureRounds &&
 				channel.Status == common.ChannelStatusEnabled {
+				// A slow balance endpoint alone does not invalidate working model
+				// traffic. Keep the failure history, retries and alerts above, and
+				// recheck each round without re-enabling a disabled channel.
+				if ratioUpdated && ratioFailure == nil && recordedBalance == nil && stoppedSyncFailure == nil &&
+					service.IsChannelMonitorRequestTimeout(balanceFailure) && service.ChannelMonitorHasHealthyTraffic(ctx, channel.Id) {
+					reportChannelProgress()
+					return
+				}
 				disabled, revisionCurrent, _, disableErr := model.UpdateChannelMonitorStatusIfSnapshotRevision(
 					channel.Id,
 					monitor.UpstreamRevision,

@@ -477,8 +477,13 @@ func TestChannelBalanceSyncFailureAndLostCoverageCannotEnable(t *testing.T) {
 	estimate, err = GetChannelBalanceEstimate(t.Context(), f.config)
 	require.NoError(t, err)
 	assert.False(t, estimate.Available)
+	assert.EqualValues(t, 2, estimate.InFlightCount, "expiry alone must not release reservations")
+	assert.False(t, f.sync(24).Complete, "uninitialized leases cannot establish that the channel is idle")
+	require.NoError(t, f.client.HSet(t.Context(), channelConcurrencyRedisConfigKey, channelConcurrencyRedisLoadedField, 1).Err())
+	estimate = f.sync(24)
+	assert.True(t, estimate.Complete, "a new confirmed idle snapshot recovers expired state")
 	assert.Zero(t, estimate.InFlightCount)
-	assert.True(t, f.sync(24).Complete, "a new confirmed idle snapshot recovers expired state")
+	assert.Equal(t, 24.0, estimate.EstimatedBalance)
 	assert.Nil(t, model.DB, "all failure paths remain Redis-only")
 }
 

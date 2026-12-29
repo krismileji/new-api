@@ -1234,7 +1234,7 @@ function ChannelMonitorSettingsForm(props: ChannelMonitorSettingsFormProps) {
                               <FormLabel>更新失败自动禁用渠道</FormLabel>
                               <ChannelMonitorFieldInfo
                                 label='更新失败自动禁用渠道'
-                                description='开启后，渠道连续失败或超时达到设定轮数时自动禁用。'
+                                description='开启后，连续更新失败或超时达到设定轮数时自动禁用渠道。若本轮倍率更新成功、仅余额查询超时，且该渠道近期有实际模型请求成功、无失败，则保持启用，仍记录失败并按设置告警。'
                               />
                             </div>
                             <FormControl>

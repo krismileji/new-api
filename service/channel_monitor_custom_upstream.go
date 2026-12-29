@@ -733,18 +733,20 @@ func requestChannelMonitorCustomUpstream(ctx context.Context, client *http.Clien
 	startedAt := time.Now()
 	response, err := client.Do(request)
 	if err != nil {
-		if config.HideResponse {
-			return channelMonitorCustomHTTPResponse{}, errors.New("自定义接口请求失败，请检查地址、网络和请求配置")
+		message := "自定义接口请求失败，请检查地址、网络和请求配置"
+		if !config.HideResponse {
+			message = redactChannelMonitorCustomText(err.Error(), config)
 		}
-		return channelMonitorCustomHTTPResponse{}, errors.New(redactChannelMonitorCustomText(err.Error(), config))
+		return channelMonitorCustomHTTPResponse{}, channelMonitorRequestError(response, err, errors.New(message))
 	}
 	defer response.Body.Close()
 	responseBody, err := io.ReadAll(io.LimitReader(response.Body, maxUpstreamGroupRatioResponseBytes+1))
 	if err != nil {
+		reported := err
 		if config.HideResponse {
-			return channelMonitorCustomHTTPResponse{}, errors.New("读取自定义接口响应失败")
+			reported = errors.New("读取自定义接口响应失败")
 		}
-		return channelMonitorCustomHTTPResponse{}, err
+		return channelMonitorCustomHTTPResponse{}, channelMonitorRequestError(response, err, reported)
 	}
 	if len(responseBody) > maxUpstreamGroupRatioResponseBytes {
 		return channelMonitorCustomHTTPResponse{}, errors.New("自定义接口响应超过 1 MB")

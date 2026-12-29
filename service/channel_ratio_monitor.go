@@ -45,6 +45,30 @@ var ErrChannelMonitorUpstreamAuthentication = errors.New("channel monitor upstre
 // excludes the configured group.
 var ErrChannelMonitorUpstreamGroupUnavailable = errors.New("上游分组不存在或当前账号不可见")
 
+// Only the reported error survives redaction, never an unredacted cause.
+type channelMonitorRequestTimeout struct{ error }
+
+func (err *channelMonitorRequestTimeout) Unwrap() error { return err.error }
+
+func IsChannelMonitorRequestTimeout(err error) bool {
+	var timeout *channelMonitorRequestTimeout
+	return errors.As(err, &timeout)
+}
+
+// Classify at the HTTP boundary. A timeout reading an explicit HTTP error
+// must not hide the rejection or exempt the channel from automatic disabling.
+func channelMonitorRequestError(response *http.Response, cause, reported error) error {
+	if response != nil && (response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices) {
+		return reported
+	}
+	var timeout interface{ Timeout() bool }
+	if errors.Is(cause, context.DeadlineExceeded) || errors.Is(cause, errRelayResponseHeaderTimeout) ||
+		(errors.As(cause, &timeout) && timeout.Timeout()) {
+		return &channelMonitorRequestTimeout{reported}
+	}
+	return reported
+}
+
 type channelMonitorUpstreamAuthenticationError struct {
 	cause error
 }
@@ -506,12 +530,12 @@ func fetchNewAPIUpstreamBalance(ctx context.Context, client *http.Client, config
 	statusRequest.Header.Set("Accept", "application/json")
 	statusHTTPResponse, err := client.Do(statusRequest)
 	if err != nil {
-		return ChannelMonitorUpstreamBalanceResult{}, fmt.Errorf("New API 读取额度换算配置失败: %w", err)
+		return ChannelMonitorUpstreamBalanceResult{}, channelMonitorRequestError(statusHTTPResponse, err, fmt.Errorf("New API 读取额度换算配置失败: %w", err))
 	}
 	defer statusHTTPResponse.Body.Close()
 	statusBody, err := io.ReadAll(io.LimitReader(statusHTTPResponse.Body, maxUpstreamGroupRatioResponseBytes+1))
 	if err != nil {
-		return ChannelMonitorUpstreamBalanceResult{}, fmt.Errorf("New API 读取额度换算配置失败: %w", err)
+		return ChannelMonitorUpstreamBalanceResult{}, channelMonitorRequestError(statusHTTPResponse, err, fmt.Errorf("New API 读取额度换算配置失败: %w", err))
 	}
 	if len(statusBody) > maxUpstreamGroupRatioResponseBytes {
 		return ChannelMonitorUpstreamBalanceResult{}, errors.New("New API 上游响应过大")
@@ -1029,7 +1053,7 @@ func requestNewAPIUser(ctx context.Context, client *http.Client, method string, 
 
 	response, err := client.Do(httpRequest)
 	if err != nil {
-		return nil, fmt.Errorf("New API %s失败: %w", operation, err)
+		return nil, channelMonitorRequestError(response, err, fmt.Errorf("New API %s失败: %w", operation, err))
 	}
 	defer response.Body.Close()
 	if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
@@ -1038,7 +1062,7 @@ func requestNewAPIUser(ctx context.Context, client *http.Client, method string, 
 	}
 	responseBody, err := io.ReadAll(io.LimitReader(response.Body, maxUpstreamGroupRatioResponseBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("New API %s失败: %w", operation, err)
+		return nil, channelMonitorRequestError(response, err, fmt.Errorf("New API %s失败: %w", operation, err))
 	}
 	if len(responseBody) > maxUpstreamGroupRatioResponseBytes {
 		return nil, errors.New("New API 上游响应过大")
@@ -1331,12 +1355,12 @@ func requestSub2APIKeyEndpoint(ctx context.Context, client *http.Client, request
 
 	response, err := client.Do(request)
 	if err != nil {
-		return nil, fmt.Errorf("Sub2API %s失败: %w", operation, err)
+		return nil, channelMonitorRequestError(response, err, fmt.Errorf("Sub2API %s失败: %w", operation, err))
 	}
 	defer response.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(response.Body, maxUpstreamGroupRatioResponseBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("Sub2API %s失败: %w", operation, err)
+		return nil, channelMonitorRequestError(response, err, fmt.Errorf("Sub2API %s失败: %w", operation, err))
 	}
 	if len(body) > maxUpstreamGroupRatioResponseBytes {
 		return nil, errors.New("Sub2API 上游响应过大")
@@ -1970,12 +1994,12 @@ func requestSub2API(ctx context.Context, client *http.Client, method string, req
 
 	response, err := client.Do(httpRequest)
 	if err != nil {
-		return nil, fmt.Errorf("Sub2API %s失败: %w", operation, err)
+		return nil, channelMonitorRequestError(response, err, fmt.Errorf("Sub2API %s失败: %w", operation, err))
 	}
 	defer response.Body.Close()
 	responseBody, err := io.ReadAll(io.LimitReader(response.Body, maxUpstreamGroupRatioResponseBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("Sub2API %s失败: %w", operation, err)
+		return nil, channelMonitorRequestError(response, err, fmt.Errorf("Sub2API %s失败: %w", operation, err))
 	}
 	if len(responseBody) > maxUpstreamGroupRatioResponseBytes {
 		return nil, errors.New("Sub2API 上游响应过大")
@@ -2055,6 +2079,9 @@ func redactUpstreamGroupRatioSecrets(err error, secrets ...string) error {
 	redactedErr := errors.New(message)
 	if authenticationFailure {
 		return &channelMonitorUpstreamAuthenticationError{cause: redactedErr}
+	}
+	if IsChannelMonitorRequestTimeout(err) {
+		return &channelMonitorRequestTimeout{redactedErr}
 	}
 	return redactedErr
 }

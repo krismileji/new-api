@@ -1916,6 +1916,51 @@ func channelMonitorRedisSharedHashResponseBytes(values map[string]string) int64 
 	return total
 }
 
+// ChannelMonitorHasHealthyTraffic checks dispatched business attempts on this
+// physical channel. A successful retry elsewhere is not evidence.
+func ChannelMonitorHasHealthyTraffic(ctx context.Context, channelID int) bool {
+	client := common.RedisMonitorReadClient()
+	if !common.RedisEnabled || client == nil || channelID <= 0 || ctx.Err() != nil {
+		return false
+	}
+	now := common.GetTimestamp()
+	minute := now - now%60
+	prefix := channelMonitorRedisSharedScopeChannel + ":" + strconv.Itoa(channelID) + ":"
+	// Fetch both minutes in one round trip. Use the previous minute only
+	// before this minute has a completed attempt.
+	opCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	pipe := client.Pipeline()
+	var buckets [2]*redis.SliceCmd
+	for i := range buckets {
+		buckets[i] = pipe.HMGet(opCtx, ChannelMonitorRedisDashboardMinuteKey(minute-int64(i)*60),
+			prefix+channelMonitorRedisSharedMetricActualSuccess, prefix+channelMonitorRedisSharedMetricActualFailure,
+			prefix+channelMonitorRedisSharedMetricLastUsedTime)
+	}
+	if _, err := pipe.Exec(opCtx); err != nil || opCtx.Err() != nil {
+		return false
+	}
+	for i, cmd := range buckets {
+		values, err := cmd.Result()
+		if err != nil || len(values) != 3 {
+			return false
+		}
+		if values[0] == nil && values[1] == nil {
+			continue
+		}
+		if values[1] != nil && channelMonitorRedisSharedRedisValueString(values[1]) != "0" {
+			return false
+		}
+		success, err := strconv.ParseInt(channelMonitorRedisSharedRedisValueString(values[0]), 10, 64)
+		if err != nil || success <= 0 {
+			return false
+		}
+		last, err := strconv.ParseInt(channelMonitorRedisSharedRedisValueString(values[2]), 10, 64)
+		return err == nil && last >= now-60 && last <= now && last-last%60 == minute-int64(i)*60
+	}
+	return false
+}
+
 // QueryMetadata reads only the three metadata fields needed by controllers.
 // It intentionally avoids HGETALL so a metadata lookup remains bounded even
 // when the corresponding minute hashes contain many dimensions.

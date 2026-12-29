@@ -17,10 +17,14 @@ local dedup_ttl = 1800
 local function integer(value) return string.format('%.0f', value) end
 local function get(field) return tonumber(redis.call('HGET', state, field) or '0') end
 local function put(field, value) redis.call('HSET', state, field, integer(value)) end
+local function mark_damaged()
+  redis.call('HSET', state, 'coverage', '0', 'damaged', '1')
+  redis.call('HINCRBY', state, 'gap_revision', 1)
+end
 local function add(field, value)
   local total = get(field) + value
   if total < 0 or total > limit then
-    redis.call('HSET', state, 'damaged', '1')
+    mark_damaged()
     return false
   end
   put(field, total)
@@ -43,6 +47,18 @@ if redis.call('EXISTS', state) == 0 then
 end
 redis.call('EXPIRE', state, ttl)
 local epoch = redis.call('HGET', state, 'epoch')
+
+-- Detect expired reservations before capturing a query's coverage boundary.
+-- The whole index can also expire while reads keep the aggregate alive.
+-- Missing amounts cannot be reconstructed by subtracting a request count.
+local expired = redis.call('ZRANGEBYSCORE', KEYS[3], '-inf', now - ttl * 1000, 'LIMIT', 0, 128)
+for _, id in ipairs(expired) do redis.call('ZREM', KEYS[3], id) end
+local indexed = redis.call('ZCARD', KEYS[3])
+local unindexed = get('active') - indexed
+if #expired > 0 or (unindexed ~= 0 and get('damaged') == 0) then
+  mark_damaged()
+end
+
 if op == 'configure' or op == 'sync_begin' then
   local revision = tonumber(ARGV[3])
   local cached = redis.call('GET', KEYS[8])
@@ -70,7 +86,7 @@ if op == 'configure' or op == 'sync_begin' then
   if op == 'sync_begin' then
     redis.call('HSET', state, 'fetch_id', ARGV[2], 'fetch_start', integer(now),
       'cut_completed', integer(get('completed')), 'cut_unknown', integer(get('unknown_completed')),
-      'fetch_gap_revision', integer(get('gap_revision')))
+      'fetch_gap_revision', integer(get('gap_revision')), 'fetch_unindexed', integer(unindexed))
     return epoch
   end
 elseif op == 'sync_commit' then
@@ -84,19 +100,21 @@ elseif op == 'sync_commit' then
   put('unknown_completed', math.max(0, get('unknown_completed') - get('cut_unknown')))
   redis.call('HSET', state, 'balance', ARGV[4], 'baseline_start', integer(get('fetch_start')),
     'baseline_end', integer(now), 'baseline_id', ARGV[2], 'coverage', ARGV[5], 'sync_failed', '0')
-  if get('gap_revision') ~= get('fetch_gap_revision') then redis.call('HSET', state, 'coverage', '0') end
+  if get('gap_revision') ~= get('fetch_gap_revision') or unindexed ~= get('fetch_unindexed') then
+    redis.call('HSET', state, 'coverage', '0')
+  end
 
   -- A synchronous attempt that ended before this query no longer needs its
   -- old reservation: the fresh upstream balance is now its accounting basis.
   -- Active synchronous records may survive a lost completion callback. Only
   -- reclaim them after a fresh query with confirmed idle request leases at both
   -- boundaries. A gap during that query invalidates the idle evidence too.
-  local idle = ARGV[6] == '1' and get('coverage') == 1 and get('gap_revision') == get('fetch_gap_revision')
+  local idle = ARGV[6] == '1' and get('coverage') == 1
   -- Keep live attempts, asynchronous jobs and query-window completions. Scan
   -- a bounded batch with a cursor so long-running requests cannot starve the
   -- cleanup of later unresolved attempts. This also handles existing records.
   local cursor = get('reconcile_cursor')
-  if cursor >= redis.call('ZCARD', KEYS[3]) then cursor = 0 end
+  if cursor >= indexed then cursor = 0 end
   local pending = redis.call('ZRANGE', KEYS[3], cursor, cursor + 127, 'WITHSCORES')
   local removed = 0
   for i = 1, #pending, 2 do
@@ -129,14 +147,23 @@ elseif op == 'sync_commit' then
     end
   end
   cursor = cursor + #pending / 2 - removed
-  if cursor >= redis.call('ZCARD', KEYS[3]) then cursor = 0 end
+  local remaining = indexed - removed
+  if cursor >= remaining then cursor = 0 end
   put('reconcile_cursor', cursor)
-  if ARGV[5] == '1' and get('active') == 0 then redis.call('HDEL', state, 'damaged') end
-  redis.call('HDEL', state, 'fetch_id', 'cut_completed', 'cut_unknown')
+  -- Recheck coverage after reconciliation: subtracting a corrupt reservation
+  -- can itself damage a counter. Indexed async work also prevents repair.
+  if idle and remaining == 0 and get('damaged') == 1 and get('coverage') == 1 then
+    -- Fence any surviving attempt records so a late callback cannot release
+    -- reservations created after this repair.
+    redis.call('HSET', state, 'epoch', ARGV[2], 'inflight', '0', 'active', '0',
+      'average_active', '0', 'budget_active', '0', 'unknown_active', '0')
+    redis.call('HDEL', state, 'damaged')
+  end
+  redis.call('HDEL', state, 'fetch_id', 'cut_completed', 'cut_unknown', 'fetch_unindexed')
 elseif op == 'sync_fail' then
   if redis.call('HGET', state, 'fetch_id') ~= ARGV[2] or get('revision') ~= tonumber(ARGV[3]) then return 'stale' end
   redis.call('HSET', state, 'sync_failed', '1')
-  redis.call('HDEL', state, 'fetch_id', 'cut_completed', 'cut_unknown')
+  redis.call('HDEL', state, 'fetch_id', 'cut_completed', 'cut_unknown', 'fetch_unindexed')
 elseif op == 'start' then
   local existing = redis.call('GET', KEYS[2])
   if not existing then
@@ -191,8 +218,11 @@ elseif op == 'finish' or op == 'release' or op == 'reconcile' then
       if attempt.source == 'average' then add('average_active', -1) end
       if attempt.source == 'budget' then add('budget_active', -1) end
       redis.call('ZREM', KEYS[3], ARGV[4])
-    elseif attempt then
+    elseif attempt and op == 'finish' then
+      -- Only a late debit can invalidate the new baseline. A release from
+      -- the previous epoch has no effect on current reservations.
       redis.call('HSET', state, 'coverage', '0')
+      redis.call('HINCRBY', state, 'gap_revision', 1)
     end
     local at = tonumber(ARGV[6])
     if at <= 0 then at = now end
@@ -246,16 +276,6 @@ elseif op == 'gap' then
   redis.call('HINCRBY', state, 'gap_revision', 1)
 end
 
--- Expired request records are not evidence of a free request. Keep the state
--- incomplete until a new snapshot can establish complete active coverage.
-local expired = redis.call('ZRANGEBYSCORE', KEYS[3], '-inf', now - ttl * 1000, 'LIMIT', 0, 128)
-if #expired > 0 then
-  for _, id in ipairs(expired) do redis.call('ZREM', KEYS[3], id) end
-  redis.call('HSET', state, 'coverage', '0', 'damaged', '1')
-  if redis.call('ZCARD', KEYS[3]) == 0 then
-    for _, field in ipairs({'inflight','active','average_active','budget_active','unknown_active'}) do put(field, 0) end
-  end
-end
 local available = redis.call('HEXISTS', state, 'balance') == 1 and get('damaged') == 0
 local complete = available and get('coverage') == 1 and get('unknown_active') == 0 and get('unknown_completed') == 0 and get('uncertain') == 0 and get('sync_failed') == 0
 local balance = get('balance')

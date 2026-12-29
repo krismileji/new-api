@@ -54,6 +54,116 @@ func TestChannelBalanceSyncReclaimsIdleOrphan(t *testing.T) {
 	assert.Nil(t, model.DB)
 }
 
+func TestChannelBalanceSyncRecoversAfterReservationExpiry(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		overlap bool
+	}{
+		{name: "overlapping request", overlap: true},
+		{name: "expired index with retained balance"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newChannelBalanceFixture(t)
+			ctx := t.Context()
+			require.NoError(t, f.client.HSet(ctx, channelConcurrencyRedisConfigKey, channelConcurrencyRedisLoadedField, 1).Err())
+			require.True(t, f.sync(24).Complete)
+			f.operation("start", "lost", "model", 3_000_000, false, 0)
+
+			// Advance both Redis expiry and the clock used by the Lua script.
+			beforeExpiry := 48*time.Hour - time.Second
+			f.server.FastForward(beforeExpiry)
+			f.advance(beforeExpiry)
+			leaseKey := channelConcurrencyRedisActivePrefix + fmt.Sprint(f.config.ChannelID)
+			if tc.overlap {
+				require.NoError(t, f.client.ZAdd(ctx, leaseKey, &redis.Z{Score: float64(f.now.UnixMilli()), Member: "live"}).Err())
+				f.operation("start", "live", "model", 2_000_000, false, 0)
+			} else {
+				// Reading the estimate extends the aggregate lifetime only.
+				_, err := GetChannelBalanceEstimate(ctx, f.config)
+				require.NoError(t, err)
+			}
+			f.server.FastForward(2 * time.Second)
+			f.advance(2 * time.Second)
+			estimate, err := GetChannelBalanceEstimate(ctx, f.config)
+			require.NoError(t, err)
+			assert.False(t, estimate.Complete, "an expired reservation requires a fresh balance")
+
+			if tc.overlap {
+				estimate = f.sync(22)
+				assert.False(t, estimate.Complete)
+				assert.Equal(t, 5.0, estimate.InFlightConsumption, "expiry cannot release the live or missing reservation")
+				f.operation("finish", "live", "model", 1_000_000, false, 0)
+				require.NoError(t, f.client.ZRem(ctx, leaseKey, "live").Err())
+			}
+			require.True(t, ChannelBalanceConfigHasIdleRequestCoverage(ctx, f.config))
+			estimate = f.sync(20)
+			assert.True(t, estimate.Available)
+			assert.True(t, estimate.Complete)
+			assert.Zero(t, estimate.InFlightCount)
+			assert.Zero(t, estimate.InFlightConsumption)
+			assert.Equal(t, 20.0, estimate.EstimatedBalance)
+			assert.Equal(t, "ok", estimate.Decision)
+		})
+	}
+}
+
+func TestChannelBalanceRepairRequiresFreshIdleSnapshot(t *testing.T) {
+	f := newChannelBalanceFixture(t)
+	ctx := t.Context()
+	require.NoError(t, f.client.HSet(ctx, channelConcurrencyRedisConfigKey, channelConcurrencyRedisLoadedField, 1).Err())
+	require.True(t, f.sync(24).Complete)
+	f.operation("start", "lost", "model", 3_000_000, false, 0)
+	f.operation("start", "async", "model", -1, false, 0)
+	// A stale aggregate and an unrelated, still indexed job share a balance.
+	index := f.config.key() + ":active"
+	require.NoError(t, f.client.ZRem(ctx, index, "lost").Err())
+	estimate := f.sync(23)
+	assert.False(t, estimate.Available)
+	assert.EqualValues(t, 1, estimate.UnknownCount)
+
+	sync, err := BeginChannelBalanceSync(ctx, f.monitor)
+	require.NoError(t, err)
+	require.NoError(t, f.client.Del(ctx, index).Err())
+	estimate, err = CommitChannelBalanceSync(ctx, sync, 22, true)
+	require.NoError(t, err)
+	assert.False(t, estimate.Available, "a second loss during the query invalidates this snapshot")
+	assert.EqualValues(t, 2, estimate.InFlightCount)
+
+	sync, err = BeginChannelBalanceSync(ctx, f.monitor)
+	require.NoError(t, err)
+	require.NoError(t, FailChannelBalanceSync(ctx, sync))
+	estimate, err = GetChannelBalanceEstimate(ctx, f.config)
+	require.NoError(t, err)
+	assert.False(t, estimate.Available)
+	assert.Equal(t, 3.0, estimate.InFlightConsumption)
+
+	estimate = f.sync(20)
+	require.True(t, estimate.Complete)
+	assert.Zero(t, estimate.UnknownCount)
+	assert.Zero(t, estimate.BudgetCount)
+	f.operation("start", "new", "model", 4_000_000, false, 0)
+	estimate = f.operation("release", "lost", "model", 0, false, 0)
+	assert.EqualValues(t, 1, estimate.InFlightCount, "a late release cannot consume a new reservation")
+	assert.Equal(t, 4.0, estimate.InFlightConsumption)
+	assert.True(t, estimate.Complete, "releasing an old reservation creates no new debit")
+}
+
+func TestChannelBalanceQueryCannotRepairNewCounterDamage(t *testing.T) {
+	f := newChannelBalanceFixture(t)
+	ctx := t.Context()
+	require.NoError(t, f.client.HSet(ctx, channelConcurrencyRedisConfigKey, channelConcurrencyRedisLoadedField, 1).Err())
+	f.sync(24)
+	f.operation("finish", "before", "model", channelBalanceMaxMicro, false, 0)
+	sync, err := BeginChannelBalanceSync(ctx, f.monitor)
+	require.NoError(t, err)
+	f.operation("finish", "during", "model", 1, false, 0)
+	estimate, err := CommitChannelBalanceSync(ctx, sync, 20, true)
+	require.NoError(t, err)
+	assert.False(t, estimate.Available, "the balance query predates the lost consumption")
+	assert.Equal(t, "unknown", estimate.Decision)
+	assert.True(t, f.sync(19).Complete)
+}
+
 func TestChannelBalanceSyncOrphanRequiresConfirmedSynchronousRequest(t *testing.T) {
 	for _, test := range []struct {
 		name   string
@@ -211,4 +321,27 @@ func TestChannelBalanceRealRedisReclaimsIdleOrphan(t *testing.T) {
 	require.NoError(t, err)
 	assert.Zero(t, estimate.CompletedConsumption)
 	assert.Equal(t, 49.740274, estimate.EstimatedBalance)
+
+	// Older releases could leave counters behind after the last indexed
+	// request finished. A failed refresh or an active probe must not heal them.
+	require.NoError(t, client.HSet(t.Context(), config.key()+":state",
+		"damaged", 1, "coverage", 0, "active", 1, "average_active", 1, "inflight", 3_000_000).Err())
+	lease, err := AcquireChannelBalanceProbeLease(t.Context(), monitor.ChannelId)
+	require.NoError(t, err)
+	require.NotNil(t, lease)
+	t.Cleanup(lease.Release)
+	sync, err = BeginChannelBalanceSync(t.Context(), monitor)
+	require.NoError(t, err)
+	lease.Release()
+	estimate, err = CommitChannelBalanceSync(t.Context(), sync, 22, true)
+	require.NoError(t, err)
+	assert.False(t, estimate.Available)
+	assert.Equal(t, 3.0, estimate.InFlightConsumption)
+	sync, err = BeginChannelBalanceSync(t.Context(), monitor)
+	require.NoError(t, err)
+	estimate, err = CommitChannelBalanceSync(t.Context(), sync, 20, true)
+	require.NoError(t, err)
+	assert.True(t, estimate.Complete)
+	assert.Zero(t, estimate.AverageCount)
+	assert.Equal(t, 20.0, estimate.EstimatedBalance)
 }

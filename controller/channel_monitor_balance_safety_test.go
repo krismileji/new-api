@@ -2,7 +2,9 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -11,9 +13,11 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
@@ -42,6 +46,7 @@ func TestChannelMonitorBalanceSafetyDatabaseMatrix(t *testing.T) {
 				{"failed_balance_recovery", verifyChannelMonitorFailedBalanceRecovery},
 				{"partial_failure", verifyChannelMonitorPartialBalanceFailure},
 				{"retry_guards", verifyChannelMonitorBalanceRetryGuards},
+				{"balance_timeout_with_traffic", verifyChannelMonitorBalanceTimeoutWithTraffic},
 				{"disable_notification", verifyChannelMonitorBalanceDisableNotification},
 			} {
 				t.Run(test.name, func(t *testing.T) {
@@ -377,6 +382,120 @@ func verifyChannelMonitorBalanceRetryGuards(t *testing.T, db *gorm.DB) {
 	}
 }
 
+func verifyChannelMonitorBalanceTimeoutWithTraffic(t *testing.T, db *gorm.DB) {
+	disableChannelMonitorSSRFProtection(t)
+	useChannelMonitorOptionMap(t, map[string]string{
+		channelMonitorAutoUpdateRetryCountOption:        "1",
+		channelMonitorAutoUpdateRetryDelaySecondsOption: "0",
+		channelMonitorAutoDisableOnUpdateFailureOption:  "true",
+		channelMonitorAutoDisableFailureRoundsOption:    "1",
+		channelMonitorSyncFailureAlertThresholdOption:   "1",
+		channelMonitorEmailNotificationOption:           "true",
+		channelMonitorNotificationEmailOption:           "alerts@example.com",
+		channelMonitorEmailNotificationTypesOption:      `["upstream_sync_failed"]`,
+	})
+	for index, test := range []struct {
+		name        string
+		successes   []bool
+		stale       bool
+		ratioFailed bool
+		balanceErr  error
+		statusCode  int
+		keepEnabled bool
+	}{
+		{name: "healthy", successes: []bool{true}, balanceErr: context.DeadlineExceeded, keepEnabled: true},
+		{name: "response body timeout", successes: []bool{true}, statusCode: http.StatusOK, balanceErr: context.DeadlineExceeded, keepEnabled: true},
+		{name: "no business samples", balanceErr: context.DeadlineExceeded},
+		{name: "mixed results", successes: []bool{true, false}, balanceErr: context.DeadlineExceeded},
+		{name: "old success", successes: []bool{true}, stale: true, balanceErr: context.DeadlineExceeded},
+		{name: "ratio failed", successes: []bool{true}, ratioFailed: true, balanceErr: context.DeadlineExceeded},
+		{name: "timeout text only", successes: []bool{true}, balanceErr: errors.New("context deadline exceeded")},
+		{name: "upstream rejected before body timeout", successes: []bool{true}, statusCode: http.StatusServiceUnavailable, balanceErr: context.DeadlineExceeded},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			// Give this channel its own client before the parallel balance and
+			// ratio requests start. Never mutate the shared default transport.
+			proxy := httptest.NewServer(http.NotFoundHandler())
+			t.Cleanup(proxy.Close)
+			client, err := service.GetHttpClientWithProxy(proxy.URL)
+			require.NoError(t, err)
+			t.Cleanup(func() { service.InvalidateProxyClient(proxy.URL) })
+			client.Transport = emailHTTPTransport(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Path == "/v1/usage" {
+					if test.statusCode != 0 {
+						return &http.Response{StatusCode: test.statusCode, Body: io.NopCloser(iotest.ErrReader(test.balanceErr))}, nil
+					}
+					return nil, test.balanceErr
+				}
+				if req.URL.Path != "/v1/sub2api/billing" || test.ratioFailed {
+					return nil, errors.New("ratio unavailable")
+				}
+				response := httptest.NewRecorder()
+				_, _ = response.WriteString(`{"effective_rate_multiplier":0.8}`)
+				return response.Result(), nil
+			})
+			id := index + 1
+			channel := model.Channel{Id: id, Name: "余额超时", Key: "sk-test", Status: common.ChannelStatusEnabled}
+			channel.SetSetting(dto.ChannelSettings{Proxy: proxy.URL})
+			require.NoError(t, db.Create(&channel).Error)
+			require.NoError(t, db.Create(&model.ChannelRatioMonitor{
+				ChannelId: id, UpstreamRevision: 1, UpstreamType: service.Sub2APIUpstreamType,
+				UpstreamAuthType: service.Sub2APIAuthAPIKey, UpstreamBaseURL: "https://upstream.example", UpstreamGroup: "vip",
+			}).Error)
+			t.Cleanup(func() { assert.NoError(t, db.Delete(&model.ChannelRatioMonitor{}, "channel_id = ?", id).Error) })
+			at := common.GetTimestamp() - 1
+			if test.stale {
+				at -= 3600
+			}
+			if len(test.successes) == 0 {
+				probe := model.NewChannelMonitorEvent(id, model.ChannelMonitorEventSourceStatusProbe, model.ChannelMonitorEventOutcomeSuccess, at)
+				probe.ModelName, probe.RequestDispatched = "gpt-5", true
+				require.NoError(t, projectChannelSmartScheduleTestEvent(probe))
+				require.NoError(t, projectChannelSmartScheduleMetricEventForTest(id+1000, "vip", "gpt-5", at, true, nil, nil, nil, true))
+			}
+			for _, success := range test.successes {
+				require.NoError(t, projectChannelSmartScheduleMetricEventForTest(id, "vip", "gpt-5", at, success, nil, nil, nil, false))
+			}
+			emails := 0
+			notify := func(_, _, _ string) error {
+				emails++
+				return nil
+			}
+			result, err := runChannelRatioMonitorTaskOnce(t.Context(), nil, notify)
+			require.NoError(t, err)
+			assert.Equal(t, 1, result.Retried)
+			assert.Equal(t, 1, result.Failed)
+			stored, err := model.GetChannelById(id, true)
+			require.NoError(t, err)
+			if !test.keepEnabled {
+				assert.Equal(t, 1, result.ChannelsDisabled)
+				assert.Equal(t, common.ChannelStatusAutoDisabled, stored.Status)
+				return
+			}
+			require.Equal(t, common.ChannelStatusEnabled, stored.Status)
+			assert.Zero(t, result.ChannelsDisabled)
+			assert.Equal(t, 1, result.Updated)
+			require.Len(t, result.Failures, 1)
+			assert.Equal(t, model.ChannelRatioFailureAlertBalance, result.Failures[0].Kind)
+			assert.Equal(t, 1, emails)
+			result, err = runChannelRatioMonitorTaskOnce(t.Context(), nil, notify)
+			require.NoError(t, err)
+			assert.Zero(t, result.ChannelsDisabled)
+			assert.Equal(t, 1, emails, "continued timeouts must not duplicate the alert")
+			monitor, err := model.GetChannelRatioMonitor(id)
+			require.NoError(t, err)
+			assert.Equal(t, 2, monitor.BalanceConsecutiveFailures)
+			assert.True(t, monitor.BalanceFailureAlertNotified)
+			assert.NotEmpty(t, monitor.LastBalanceError)
+
+			require.NoError(t, projectChannelSmartScheduleMetricEventForTest(id, "vip", "gpt-5", common.GetTimestamp(), false, nil, nil, nil, false))
+			result, err = runChannelRatioMonitorTaskOnce(t.Context(), nil, notify)
+			require.NoError(t, err)
+			assert.Equal(t, 1, result.ChannelsDisabled, "a failed model request must end the exemption in the next round")
+		})
+	}
+}
+
 func verifyChannelMonitorBalanceDisableNotification(t *testing.T, db *gorm.DB) {
 	useChannelMonitorOptionMap(t, map[string]string{
 		channelMonitorAutoUpdateRetryCountOption:       "0",
@@ -398,6 +517,7 @@ func verifyChannelMonitorBalanceDisableNotification(t *testing.T, db *gorm.DB) {
 		UpstreamAuthType: service.CustomUpstreamAuthType, CustomUpstreamConfig: customConfig,
 		BalanceAutoDisableThreshold: &threshold,
 	}).Error)
+	require.NoError(t, projectChannelSmartScheduleMetricEventForTest(1, "vip", "gpt-5", common.GetTimestamp(), true, nil, nil, nil, false))
 	emailCalls := 0
 	sendEmail := func(subject, receiver, body string) error {
 		emailCalls++
