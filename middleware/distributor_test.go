@@ -41,6 +41,10 @@ func TestJSONModelRoutingUsesReadersForDiskBodies(t *testing.T) {
 	large := strings.Repeat("image-data", 32<<10)
 	prefix := `{"model":"model-a",`
 	acrossRead := prefix + strings.Repeat(" ", (64<<10)-len(prefix)-3) + `"\u006d\u006f\u0064\u0065\u006c":"model-b"}`
+	input := prefix + `"input":"`
+	// The first read ends with three backslashes. The next byte is either
+	// an escaped quote or a fourth backslash before the closing quote.
+	splitEscape := input + strings.Repeat("x", (64<<10)-len(input)-3) + `\\\`
 	for _, disk := range []bool{false, true} {
 		storageName := "memory"
 		if disk {
@@ -58,6 +62,8 @@ func TestJSONModelRoutingUsesReadersForDiskBodies(t *testing.T) {
 				{"long unrelated key", `{"` + large + `":"x","model":"model-a"}`, "model-a", "", ""},
 				{"duplicate model", `{"model":"model-a","model":"model-b"}`, "", "", "model must be provided once"},
 				{"duplicate key across reads", acrossRead, "", "", "model must be provided once"},
+				{"escaped quote across reads", splitEscape + `",{\"model\":\"inside\"","model":"model-b"}`, "", "", "model must be provided once"},
+				{"even backslashes across reads", splitEscape + `\","\u006dodel":"model-b"}`, "", "", "model must be provided once"},
 				{"wrong model type", `{"model":false}`, "", "", "field model must be a string"},
 				{"wrong group type", `{"model":"model-a","group":[]}`, "", "", "field group must be a string"},
 				{"trailing JSON", `{"model":"model-a"} {}`, "", "", "invalid JSON request body"},
@@ -96,6 +102,34 @@ func TestJSONModelRoutingUsesReadersForDiskBodies(t *testing.T) {
 					require.NoError(t, err)
 					assert.Equal(t, tt.body, string(replayed))
 				})
+			}
+		})
+	}
+}
+
+func BenchmarkJSONModelRouting(b *testing.B) {
+	previous := common.GetDiskCacheConfig()
+	b.Cleanup(func() { common.SetDiskCacheConfig(previous) })
+	common.SetDiskCacheConfig(common.DiskCacheConfig{})
+	for _, size := range []int{1 << 10, 256 << 10, 1 << 20} {
+		b.Run(fmt.Sprintf("%dKiB", size>>10), func(b *testing.B) {
+			const line = `func run(ctx context.Context) error {\n\treturn check(ctx, \"id\")\n}\n`
+			body := `{"model":"gpt-5-codex","input":[{"type":"function_call_output","output":"` +
+				strings.Repeat(line, size/len(line)) + `"}],"stream":true}`
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
+			c.Request.Header.Set("Content-Type", "application/json")
+			_, err := common.GetBodyStorage(c)
+			require.NoError(b, err)
+			b.Cleanup(func() { common.CleanupBodyStorage(c) })
+
+			b.SetBytes(int64(len(body)))
+			b.ReportAllocs()
+			for b.Loop() {
+				model, err := getModelFromJSONBody(c)
+				if err != nil || model.Model != "gpt-5-codex" || isNonStreamingGenerationRequest(c) {
+					b.Fatalf("incorrect routing: %v, %v", model, err)
+				}
 			}
 		})
 	}

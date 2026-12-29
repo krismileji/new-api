@@ -134,6 +134,57 @@ func buildSSEBody(n int) string {
 
 // ---------- Basic correctness ----------
 
+func TestStreamEventWireFormat(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	require.NoError(t, ResponseChunkData(c, dto.ResponsesStreamResponse{}, ""))
+	assert.Equal(t, "event: \ndata: \n\n", recorder.Body.String())
+	assert.Equal(t, "text/event-stream", recorder.Result().Header.Get("Content-Type"))
+	assert.Equal(t, "no-cache", recorder.Result().Header.Get("Cache-Control"))
+	assert.True(t, recorder.Flushed)
+
+	recorder = httptest.NewRecorder()
+	recorder.Header().Set("Cache-Control", "no-store")
+	c, _ = gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	require.NoError(t, ClaudeChunkData(c, dto.ClaudeResponse{Type: "test\rchunk"}, "汉字\r\nnext"))
+	assert.Equal(t, "event: test\\rchunk\ndata: 汉字\\r\nnext\n\n", recorder.Body.String())
+	assert.Equal(t, "no-store", recorder.Result().Header.Get("Cache-Control"))
+	assert.True(t, recorder.Flushed)
+}
+
+type shortStreamWriter struct{ gin.ResponseWriter }
+
+func (w shortStreamWriter) Write(data []byte) (int, error) {
+	return w.ResponseWriter.Write(data[:len(data)-1])
+}
+
+func TestStreamEventShortWrite(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	c.Writer = shortStreamWriter{c.Writer}
+	err := ResponseChunkData(c, dto.ResponsesStreamResponse{Type: "response.completed"}, "{}")
+	require.ErrorIs(t, err, io.ErrShortWrite)
+	assert.False(t, recorder.Flushed)
+}
+
+func BenchmarkStreamEvent(b *testing.B) {
+	recorder := httptest.NewRecorder()
+	recorder.Body = nil
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	event := dto.ResponsesStreamResponse{Type: "response.output_text.delta"}
+	const data = `{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"hello"}`
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := ResponseChunkData(c, event, data); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func TestStreamScannerHandler_NilInputs(t *testing.T) {
 	t.Parallel()
 

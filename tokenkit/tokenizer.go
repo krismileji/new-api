@@ -46,13 +46,11 @@ func Count(model, text string) int {
 			continue
 		}
 		if class != runNumber && i-runStart >= maxRunBytes {
-			n, _ := encoder.Count(text[start:i])
-			total += n
+			total += countTextSpan(encoder, text[start:i])
 			start, runStart = i, i
 		}
 	}
-	n, _ := encoder.Count(text[start:])
-	return total + n
+	return total + countTextSpan(encoder, text[start:])
 }
 
 type runClass int

@@ -451,41 +451,45 @@ func applyTaskFundingDelta(tx *gorm.DB, task *Task, delta int) error {
 		if err := lockForUpdate(tx).Where("id = ?", task.PrivateData.SubscriptionId).First(&sub).Error; err != nil {
 			return err
 		}
-		delta64 := int64(delta)
-		if sub.AmountUsed < 0 {
-			return errors.New("subscription used quota must not be negative")
-		}
-		newUsed := sub.AmountUsed
-		if delta64 < 0 {
-			if sub.AmountUsed < -delta64 {
-				newUsed = 0
-			} else {
-				var ok bool
-				newUsed, ok = addTaskBillingInt64(sub.AmountUsed, delta64)
-				if !ok {
-					return errors.New("subscription used quota underflow")
-				}
-			}
-		} else {
-			var ok bool
-			newUsed, ok = addTaskBillingInt64(sub.AmountUsed, delta64)
-			if !ok {
-				return errors.New("subscription used quota overflow")
-			}
-		}
-		if delta > 0 && (newUsed < sub.AmountUsed || (sub.AmountTotal > 0 && newUsed > sub.AmountTotal)) {
-			return errors.New("subscription used exceeds total")
-		}
-		return tx.Model(&UserSubscription{}).Where("id = ?", sub.Id).Update("amount_used", newUsed).Error
+		return applyLockedSubscriptionDelta(tx, &sub, delta)
 	}
 	// A positive billing delta consumes wallet quota; a negative delta refunds
-	// it. Subscription usage below follows the opposite (consume-positive)
+	// it. Subscription usage follows the opposite (consume-positive)
 	// convention, so keep the wallet expression explicit here.
 	var user User
 	if err := lockForUpdate(tx).Select("id", "quota").Where("id = ?", task.UserId).First(&user).Error; err != nil {
 		return err
 	}
 	return applyLockedWalletDelta(tx, &user, delta)
+}
+
+func applyLockedSubscriptionDelta(tx *gorm.DB, sub *UserSubscription, delta int) error {
+	delta64 := int64(delta)
+	if sub.AmountUsed < 0 {
+		return errors.New("subscription used quota must not be negative")
+	}
+	newUsed := sub.AmountUsed
+	if delta64 < 0 {
+		if sub.AmountUsed < -delta64 {
+			newUsed = 0
+		} else {
+			var ok bool
+			newUsed, ok = addTaskBillingInt64(sub.AmountUsed, delta64)
+			if !ok {
+				return errors.New("subscription used quota underflow")
+			}
+		}
+	} else {
+		var ok bool
+		newUsed, ok = addTaskBillingInt64(sub.AmountUsed, delta64)
+		if !ok {
+			return errors.New("subscription used quota overflow")
+		}
+	}
+	if delta > 0 && (newUsed < sub.AmountUsed || (sub.AmountTotal > 0 && newUsed > sub.AmountTotal)) {
+		return errors.New("subscription used exceeds total")
+	}
+	return tx.Model(&UserSubscription{}).Where("id = ?", sub.Id).Update("amount_used", newUsed).Error
 }
 
 func applyLockedWalletDelta(tx *gorm.DB, user *User, delta int) error {

@@ -123,20 +123,17 @@ func ReserveChannelMonitorIncome(ctx context.Context, record *ChannelMonitorInco
 		}
 		if record.BillingSource == "subscription" {
 			var err error
-			subscription, err = preConsumeUserSubscription(tx, requestID, record.UserID, record.Quota, now, true)
+			var periodStart int64
+			subscription, periodStart, err = preConsumeUserSubscription(tx, requestID, record.UserID, record.Quota, now, true)
 			if err != nil {
 				return err
 			}
 			record.FundingSubscriptionID = subscription.UserSubscriptionId
-			var sub UserSubscription
-			if err := tx.First(&sub, subscription.UserSubscriptionId).Error; err != nil {
-				return err
-			}
-			record.SubscriptionPeriod = &sub.LastResetTime
+			record.SubscriptionPeriod = &periodStart
 			record.SubscriptionReserved = record.Quota
 			if err := tx.Model(record).Updates(map[string]any{
 				"funding_subscription_id": record.FundingSubscriptionID,
-				"subscription_period":     sub.LastResetTime, "subscription_reserved": record.Quota,
+				"subscription_period":     periodStart, "subscription_reserved": record.Quota,
 			}).Error; err != nil {
 				return err
 			}
@@ -201,8 +198,7 @@ func AdjustChannelMonitorReservation(ctx context.Context, key string, userID, ex
 			}
 			saved.SubscriptionPeriod = &sub.LastResetTime
 			saved.SubscriptionReserved += int64(delta)
-			task := Task{UserId: userID, PrivateData: TaskPrivateData{BillingSource: saved.BillingSource, SubscriptionId: saved.FundingSubscriptionID}}
-			if err := applyTaskFundingDelta(tx, &task, delta); err != nil {
+			if err := applyLockedSubscriptionDelta(tx, &sub, delta); err != nil {
 				return err
 			}
 		} else if delta > 0 {

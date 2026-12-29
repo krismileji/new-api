@@ -167,11 +167,18 @@ test.each([null, undefined])(
 test('the unified table preserves date and search when expanding a user to API keys', async () => {
   const { requests } = renderAnalyticsQuery(
     'profit',
-    overviewResponse,
+    (params) => {
+      const response = overviewResponse(params)
+      if (params.group_by === 'channel') response.total = 21
+      return response
+    },
     undefined,
     { showRequestOverview: true }
   )
-  await screen.findByRole('table')
+  await screen.findByText('所选日期暂无利润记录')
+  fireEvent.click(await screen.findByRole('button', { name: '下一页' }))
+  await screen.findByText('第 2 / 2 页')
+  const beforeDateChange = requests.length
   fireEvent.click(screen.getByRole('button', { name: '统计日期范围' }))
   fireEvent.change(screen.getByLabelText('开始日期'), {
     target: { value: '2026-09-01' },
@@ -180,6 +187,17 @@ test('the unified table preserves date and search when expanding a user to API k
     target: { value: '2026-09-03' },
   })
   fireEvent.click(screen.getByRole('button', { name: '应用' }))
+  await screen.findByText('第 1 / 2 页')
+  const changed = requests.slice(beforeDateChange)
+  expect(changed).toHaveLength(2)
+  expect(changed).toContainEqual(
+    expect.objectContaining({
+      metric: 'profit',
+      group_by: 'day',
+      from: '2026-09-01',
+      to: '2026-09-04',
+    })
+  )
   fireEvent.click(screen.getByRole('button', { name: 'API Key 明细' }))
   fireEvent.change(screen.getByLabelText('搜索分析明细'), {
     target: { value: 'alice' },
@@ -263,6 +281,48 @@ test('sorting request metrics and changing pages applies to the whole overview',
         page: 1,
         only_loss: true,
       })
+    )
+  )
+  expect(requests.filter((request) => request.only_loss)).toHaveLength(1)
+})
+
+test('reversing sort on page two requests only page one and keeps the daily trend until refresh', async () => {
+  const { requests } = renderAnalyticsQuery(
+    'profit',
+    (params) => ({ ...overviewResponse(params), total: 21 }),
+    undefined,
+    { showRequestOverview: true }
+  )
+  await screen.findByText('所选日期暂无利润记录')
+  fireEvent.click(await screen.findByRole('button', { name: '下一页' }))
+  await screen.findByText('第 2 / 2 页')
+  const beforeSort = requests.length
+  fireEvent.click(screen.getByRole('button', { name: /按流式缓存利用率排序/ }))
+  await screen.findByText('第 1 / 2 页')
+  expect(
+    screen.getByRole('columnheader', { name: /流式缓存利用率/ })
+  ).toHaveAttribute('aria-sort', 'ascending')
+  expect(requests.slice(beforeSort)).toEqual([
+    expect.objectContaining({
+      metric: 'overview',
+      sort: 'cache_utilization',
+      direction: 'asc',
+      page: 1,
+    }),
+  ])
+
+  const beforeRefresh = requests.length
+  fireEvent.click(screen.getByRole('button', { name: '刷新核对' }))
+  await waitFor(() =>
+    expect(requests.slice(beforeRefresh)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          metric: 'overview',
+          direction: 'asc',
+          page: 1,
+        }),
+        expect.objectContaining({ metric: 'profit', group_by: 'day' }),
+      ])
     )
   )
 })

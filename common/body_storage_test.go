@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -16,6 +17,97 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestCreateBodyStorageFromReaderLengthHint(t *testing.T) {
+	previous := GetDiskCacheConfig()
+	SetDiskCacheConfig(DiskCacheConfig{})
+	t.Cleanup(func() { SetDiskCacheConfig(previous) })
+	const size = 256 << 10
+	payload := bytes.Repeat([]byte("input..."), size/8)
+	interrupted := io.MultiReader(bytes.NewReader(payload), iotest.ErrReader(io.ErrUnexpectedEOF))
+	for _, tc := range []struct {
+		name    string
+		reader  io.Reader
+		hint    int64
+		limit   int64
+		wantErr error
+	}{
+		{"fragmented at limit", iotest.HalfReader(bytes.NewReader(payload)), size, size, nil},
+		{"early EOF", iotest.DataErrReader(bytes.NewReader(payload)), 1 << 20, 1 << 20, nil},
+		{"decoded past hint", bytes.NewReader(payload), size / 2, size, nil},
+		{"unknown length", bytes.NewReader(payload), -1, size, nil},
+		{"hint exceeds limit", bytes.NewReader(payload), 1 << 40, size, nil},
+		{"over limit", bytes.NewReader(payload), size / 2, size - 1, ErrRequestBodyTooLarge},
+		{"one extra byte", bytes.NewReader(payload), size - 1, size - 1, ErrRequestBodyTooLarge},
+		{"error with last bytes", iotest.DataErrReader(interrupted), size, size, io.ErrUnexpectedEOF},
+		{"error after hint", io.MultiReader(bytes.NewReader(payload), iotest.ErrReader(io.ErrUnexpectedEOF)), size, size, io.ErrUnexpectedEOF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			storage, err := CreateBodyStorageFromReader(tc.reader, tc.hint, tc.limit)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				assert.Nil(t, storage)
+				return
+			}
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, storage.Close()) })
+			assert.Equal(t, int64(size), storage.Size())
+			got, err := storage.Bytes()
+			require.NoError(t, err)
+			assert.Equal(t, payload, got)
+		})
+	}
+
+	// The decompression middleware can signal a 413 alongside the last bytes.
+	limited := http.MaxBytesReader(httptest.NewRecorder(), io.NopCloser(bytes.NewReader(payload)), size-1)
+	storage, err := CreateBodyStorageFromReader(limited, size/2, size)
+	require.True(t, IsRequestBodyTooLargeError(err))
+	assert.Nil(t, storage)
+	require.NoError(t, limited.Close())
+
+	// A decoded body can cross the disk threshold after the initial check.
+	SetDiskCacheConfig(DiskCacheConfig{Enabled: true, ThresholdMB: 1, MaxSizeMB: 16, Path: t.TempDir()})
+	decoded := bytes.Repeat(payload, 4)
+	storage, err = CreateBodyStorageFromReader(bytes.NewReader(decoded), size, 1<<20)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, storage.Close()) })
+	require.True(t, storage.IsDisk())
+	got, err := io.ReadAll(storage)
+	require.NoError(t, err)
+	assert.Equal(t, decoded, got)
+}
+
+func BenchmarkCreateBodyStorageFromReader(b *testing.B) {
+	previous := GetDiskCacheConfig()
+	SetDiskCacheConfig(DiskCacheConfig{})
+	b.Cleanup(func() { SetDiskCacheConfig(previous) })
+	for _, tc := range []struct {
+		name string
+		size int
+		hint int64
+	}{
+		{"1KiB", 1 << 10, 1 << 10},
+		{"256KiB", 256 << 10, 256 << 10},
+		{"1MiB", 1 << 20, 1 << 20},
+		{"1MiB_unknown", 1 << 20, -1},
+		{"1MiB_decoded", 1 << 20, 128 << 10},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			payload := make([]byte, tc.size)
+			b.SetBytes(int64(tc.size))
+			b.ReportAllocs()
+			for b.Loop() {
+				storage, err := CreateBodyStorageFromReader(bytes.NewReader(payload), tc.hint, 128<<20)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if err := storage.Close(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
 
 func TestReplayableBodiesOverOneStorageKeepOwnCursors(t *testing.T) {
 	previous := GetDiskCacheConfig()

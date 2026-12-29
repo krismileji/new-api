@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -242,13 +244,18 @@ func writeStreamEvent(c *gin.Context, eventType, data string) error {
 		return fmt.Errorf("request context done: %w", c.Request.Context().Err())
 	}
 
-	event := common.CustomEvent{Data: fmt.Sprintf("event: %s\n", eventType)}
-	if err := event.Render(c.Writer); err != nil {
+	// Match CustomEvent's CR escaping and write one complete frame through
+	// the current writer so observers and write deadlines cover every byte.
+	common.CustomEvent{}.WriteContentType(c.Writer)
+	eventType = strings.ReplaceAll(eventType, "\r", `\r`)
+	data = strings.ReplaceAll(publicStreamData(c, data), "\r", `\r`)
+	frame := []byte("event: " + eventType + "\ndata: " + data + "\n\n")
+	n, err := c.Writer.Write(frame)
+	if err != nil {
 		return err
 	}
-	event.Data = fmt.Sprintf("data: %s", publicStreamData(c, data))
-	if err := event.Render(c.Writer); err != nil {
-		return err
+	if n != len(frame) {
+		return io.ErrShortWrite
 	}
 	return FlushWriter(c)
 }

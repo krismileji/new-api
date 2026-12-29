@@ -65,6 +65,32 @@ func TestChannelSmallInputResponseThresholdAndManualBoundary(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("policy changes during admission", func(t *testing.T) {
+		policy, err := model.GetChannelProbePolicy(t.Context(), 17)
+		require.NoError(t, err)
+		policy.AutoProbeDisabled = true
+		policy.SmallInputResponseEnabled = true
+		policy.SmallInputThresholdTokens = tokens
+		policy.SmallInputResponseText = "旧策略"
+		_, current, err := model.SaveChannelProbePolicy(t.Context(), 17, policy)
+		require.NoError(t, err)
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
+		handled, apiErr := tryChannelSmallInputResponse(c, info, 17)
+		require.Nil(t, apiErr)
+		require.False(t, handled)
+
+		current.SmallInputThresholdTokens = tokens + 1
+		current.SmallInputResponseText = "更新后的策略"
+		_, _, err = model.SaveChannelProbePolicy(t.Context(), 17, current)
+		require.NoError(t, err)
+		handled, apiErr = tryChannelSmallInputResponse(c, info, 17)
+		require.Nil(t, apiErr)
+		assert.True(t, handled)
+		assert.Contains(t, recorder.Body.String(), current.SmallInputResponseText)
+	})
 }
 
 func TestChannelSmallInputResponseAfterConcurrencyReselection(t *testing.T) {
@@ -75,7 +101,9 @@ func TestChannelSmallInputResponseAfterConcurrencyReselection(t *testing.T) {
 		{Id: 102, Name: "local", Key: "test", Group: "vip", Models: "gpt-4o", Status: common.ChannelStatusEnabled, Priority: &low, Weight: &weight},
 	}).Error)
 	require.NoError(t, db.Create(&[]model.Ability{{ChannelId: 101, Group: "vip", Model: "gpt-4o", Enabled: true, Priority: &high, Weight: weight}, {ChannelId: 102, Group: "vip", Model: "gpt-4o", Enabled: true, Priority: &low, Weight: weight}}).Error)
-	_, _, err := model.SaveChannelProbePolicy(t.Context(), 102, model.ChannelProbePolicy{AutoProbeDisabled: true, SmallInputResponseEnabled: true, SmallInputThresholdTokens: 1000, SmallInputResponseText: "备用渠道本地响应"})
+	_, _, err := model.SaveChannelProbePolicy(t.Context(), 101, model.ChannelProbePolicy{AutoProbeDisabled: true, SmallInputResponseEnabled: true, SmallInputThresholdTokens: 1, SmallInputResponseText: "首选渠道本地响应"})
+	require.NoError(t, err)
+	_, _, err = model.SaveChannelProbePolicy(t.Context(), 102, model.ChannelProbePolicy{AutoProbeDisabled: true, SmallInputResponseEnabled: true, SmallInputThresholdTokens: 1000, SmallInputResponseText: "备用渠道本地响应"})
 	require.NoError(t, err)
 	common.MemoryCacheEnabled = true
 	model.InitChannelCache()
@@ -94,6 +122,9 @@ func TestChannelSmallInputResponseAfterConcurrencyReselection(t *testing.T) {
 	retry := &service.RetryParam{Ctx: c, TokenGroup: "vip", ModelName: "gpt-4o", RequestPath: c.Request.URL.Path, Retry: common.GetPointer(0)}
 	channel, err := model.GetChannelById(101, true)
 	require.NoError(t, err)
+	handled, apiErr := tryChannelSmallInputResponse(c, info, channel.Id)
+	require.Nil(t, apiErr)
+	require.False(t, handled)
 	selected, lease, apiErr := acquireRelayChannelConcurrency(c, info, retry, newRelayRetryRouting(), channel, true)
 	require.Nil(t, apiErr)
 	require.Nil(t, lease)
@@ -103,4 +134,8 @@ func TestChannelSmallInputResponseAfterConcurrencyReselection(t *testing.T) {
 	assert.True(t, c.GetBool(service.ChannelLocalResponseContextKey))
 	assert.Contains(t, recorder.Body.String(), "备用渠道本地响应")
 	assert.Equal(t, perfmetrics.OutcomeIgnored, perfmetrics.ClassifyRelayOutcome(c.Request.Context(), info, nil))
+	snapshot, err := service.GetChannelConcurrencySnapshotWithRPM(t.Context())
+	require.NoError(t, err)
+	require.Contains(t, snapshot, 102)
+	assert.Zero(t, snapshot[102].CurrentRPM)
 }

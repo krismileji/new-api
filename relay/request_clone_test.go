@@ -16,6 +16,8 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/jinzhu/copier"
@@ -127,6 +129,26 @@ func populateResponsesCloneFixture(t *testing.T, value reflect.Value, raw json.R
 	default:
 		require.FailNow(t, "extend clone fixture for new field type", "%s", value.Type())
 	}
+}
+
+func TestResponsesParsedInputOwnsValues(t *testing.T) {
+	request := dto.OpenAIResponsesRequest{Input: []byte(`[
+		{"type":"function_call","name":"read_file","arguments":"{\"path\":\"main.go\"}"},
+		{"type":"function_call_output","output":"package main\n"},
+		{"type":"message","role":"user","content":[
+			{"type":"input_text","text":"explain this"},
+			{"type":"input_image","image_url":{"url":"https://example.com/image.png"}}
+		]}
+	]`)}
+	inputs := request.ParseInput()
+	clear(request.Input)
+	assert.Equal(t, []dto.MediaInput{
+		{Type: "input_text", Text: "read_file"},
+		{Type: "input_text", Text: `{"path":"main.go"}`},
+		{Type: "input_text", Text: "package main\n"},
+		{Type: "input_text", Text: "explain this"},
+		{Type: "input_image", ImageUrl: "https://example.com/image.png"},
+	}, inputs)
 }
 
 func TestRequestDeepCopyRawMutation(t *testing.T) {
@@ -283,6 +305,75 @@ func assertRequestCloneIsolation[T any](t *testing.T, body string, mutate func(*
 	assert.Equal(t, &want, retry)
 }
 
+func TestClaudePassThroughRetryBodies(t *testing.T) {
+	disableGlobalPassThrough(t)
+	const body = `{"model":"client-model", "max_tokens":128, "temperature":0,
+		"system":[{"type":"text","text":"original"}],"output_config":{"effort":"low"},
+		"messages":[{"role":"user","content":[{"type":"text","text":"hello"}]}],
+		"tools":[{"name":"read","input_schema":{"type":"object"}}],"vendor_field":true}`
+	channel := dto.ChannelSettings{Proxy: "http://claude-pass.invalid:8080", SystemPrompt: "prefix", SystemPromptOverride: true}
+	client, err := service.GetHttpClientWithProxySettings(channel.Proxy, channel)
+	require.NoError(t, err)
+	t.Cleanup(func() { service.InvalidateProxyClient(channel.Proxy) })
+	probe := &cacheProbeTransport{}
+	client.Transport = probe
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+	t.Cleanup(func() { common.CleanupBodyStorage(c) })
+	common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeAnthropic)
+	common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, "https://upstream.invalid")
+	common.SetContextKey(c, constant.ContextKeyOriginalModel, "client-model")
+	req, err := helper.GetAndValidateClaudeRequest(c)
+	require.NoError(t, err)
+	var want dto.ClaudeRequest
+	require.NoError(t, common.UnmarshalJsonStr(body, &want))
+	info := relaycommon.GenRelayInfoClaude(c, req)
+	state, err := relaycommon.NewRelayAttemptState(c, info)
+	require.NoError(t, err)
+	for _, global := range []bool{false, true} {
+		model_setting.GetGlobalSettings().PassThroughRequestEnabled = global
+		channel.PassThroughBodyEnabled = !global
+		common.SetContextKey(c, constant.ContextKeyChannelSetting, channel)
+		c.Set("model_mapping", `{"client-model":"claude-opus-4-8-high"}`)
+		probe.body = nil
+		require.ErrorContains(t, ClaudeHelper(c, info), "end of capture")
+		assert.Equal(t, body, string(probe.body))
+		assert.Equal(t, "claude-opus-4-8-high", info.UpstreamModelName)
+		assert.Empty(t, info.ReasoningEffort)
+		assert.Nil(t, info.ReasoningState())
+		assert.True(t, common.GetContextKeyBool(c, constant.ContextKeySystemPromptOverride))
+		assert.Equal(t, &want, req, "retry must see the original request")
+		require.NoError(t, state.Reset(c, info))
+	}
+	c.Set("model_mapping", `{"client-model":"other","other":"client-model"}`)
+	probe.body = nil
+	apiErr := ClaudeHelper(c, info)
+	require.NotNil(t, apiErr)
+	assert.Equal(t, types.ErrorCodeChannelModelMappedError, apiErr.GetErrorCode())
+	assert.Nil(t, probe.body)
+
+	// A later converting channel still receives the complete history and
+	// applies its own model and system prompt to a separate request.
+	require.NoError(t, state.Reset(c, info))
+	model_setting.GetGlobalSettings().PassThroughRequestEnabled = false
+	channel.PassThroughBodyEnabled = false
+	common.SetContextKey(c, constant.ContextKeyChannelSetting, channel)
+	c.Set("model_mapping", `{"client-model":"claude-sonnet-4-5"}`)
+	require.ErrorContains(t, ClaudeHelper(c, info), "end of capture")
+	var sent dto.ClaudeRequest
+	require.NoError(t, common.Unmarshal(probe.body, &sent))
+	assert.Equal(t, "claude-sonnet-4-5", sent.Model)
+	assert.Equal(t, want.Messages, sent.Messages)
+	assert.Equal(t, want.Tools, sent.Tools)
+	system := sent.ParseSystem()
+	require.Len(t, system, 2)
+	assert.Equal(t, "prefix", system[0].GetText())
+	assert.Equal(t, "original", system[1].GetText())
+	require.NoError(t, state.Reset(c, info))
+	assert.Equal(t, &want, req)
+}
+
 func TestBorrowedResponsesRequestRetryBodies(t *testing.T) {
 	previous := common.GetDiskCacheConfig()
 	t.Cleanup(func() { common.SetDiskCacheConfig(previous) })
@@ -347,6 +438,24 @@ func TestBorrowedResponsesRequestRetryBodies(t *testing.T) {
 			assert.Equal(t, "replacement-model", next.Model)
 			assert.Equal(t, json.RawMessage(`"replacement input"`), next.Input)
 		})
+	}
+}
+
+func BenchmarkResponsesToolOutputMeta(b *testing.B) {
+	const line = "func readConfig() error { return load(configPath) }\n"
+	output := strings.Repeat(line, (4<<20)/len(line)+1)
+	input, err := common.Marshal([]map[string]string{
+		{"type": "function_call", "name": "read_file", "arguments": `{"path":"config.go"}`},
+		{"type": "function_call_output", "output": output},
+	})
+	require.NoError(b, err)
+	request := dto.OpenAIResponsesRequest{Input: input}
+	want := "read_file\n" + `{"path":"config.go"}` + "\n" + output
+	require.Equal(b, want, request.GetTokenCountMeta().CombineText)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(input)))
+	for b.Loop() {
+		request.GetTokenCountMeta()
 	}
 }
 

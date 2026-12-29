@@ -1329,22 +1329,26 @@ func maybeResetUserSubscriptionWithPlanTx(tx *gorm.DB, sub *UserSubscription, pl
 
 // PreConsumeUserSubscription pre-consumes from any active subscription total quota.
 func PreConsumeUserSubscription(requestId string, userId int, modelName string, quotaType int, amount int64) (*SubscriptionPreConsumeResult, error) {
-	return preConsumeUserSubscription(DB, requestId, userId, amount, GetDBTimestamp(), false)
+	result, _, err := preConsumeUserSubscription(DB, requestId, userId, amount, GetDBTimestamp(), false)
+	return result, err
 }
 
 // A caller may supply its transaction to commit the reservation together with
 // other accounting facts. The public entry point retains its own transaction.
-func preConsumeUserSubscription(db *gorm.DB, requestId string, userId int, amount, now int64, requireNew bool) (*SubscriptionPreConsumeResult, error) {
+// New reservations also return the locked subscription's post-reset period.
+// A replayed receipt cannot prove its original period and returns zero.
+func preConsumeUserSubscription(db *gorm.DB, requestId string, userId int, amount, now int64, requireNew bool) (*SubscriptionPreConsumeResult, int64, error) {
 	if userId <= 0 {
-		return nil, errors.New("invalid userId")
+		return nil, 0, errors.New("invalid userId")
 	}
 	if strings.TrimSpace(requestId) == "" {
-		return nil, errors.New("requestId is empty")
+		return nil, 0, errors.New("requestId is empty")
 	}
 	if amount <= 0 {
-		return nil, errors.New("amount must be > 0")
+		return nil, 0, errors.New("amount must be > 0")
 	}
 	returnValue := &SubscriptionPreConsumeResult{}
+	var periodStart int64
 
 	err := db.Transaction(func(tx *gorm.DB) error {
 		var existing SubscriptionPreConsumeRecord
@@ -1431,14 +1435,15 @@ func preConsumeUserSubscription(db *gorm.DB, requestId string, userId int, amoun
 			returnValue.AmountTotal = sub.AmountTotal
 			returnValue.AmountUsedBefore = usedBefore
 			returnValue.AmountUsedAfter = sub.AmountUsed
+			periodStart = sub.LastResetTime
 			return nil
 		}
 		return fmt.Errorf("subscription quota insufficient, need=%d", amount)
 	})
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return returnValue, nil
+	return returnValue, periodStart, nil
 }
 
 // RefundSubscriptionPreConsume is idempotent and refunds pre-consumed subscription quota by requestId.

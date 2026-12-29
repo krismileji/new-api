@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -388,7 +389,8 @@ type jsonModelKeyCounter struct {
 }
 
 func (c *jsonModelKeyCounter) Write(data []byte) (int, error) {
-	for _, current := range data {
+	for i := 0; i < len(data); i++ {
+		current := data[i]
 		if c.inString {
 			if c.isKey {
 				if c.keyLen < len(c.key) {
@@ -405,16 +407,37 @@ func (c *jsonModelKeyCounter) Write(data []byte) (int, error) {
 				continue
 			}
 			if current != '"' {
+				if c.isKey || i+1 == len(data) || data[i+1] == '"' {
+					continue
+				}
+				// Skip values and nested keys up to the next quote or read boundary.
+				n := bytes.IndexByte(data[i:], '"')
+				if n < 0 {
+					n = len(data) - i
+				}
+				// An odd run of backslashes escapes the next byte, even across reads.
+				for j := i + n - 1; j > i && data[j] == '\\'; j-- {
+					c.escaped = !c.escaped
+				}
+				i += n - 1
 				continue
 			}
 			c.inString = false
 			if c.isKey {
-				var key string
-				if c.keyLen <= len(c.key) && common.Unmarshal(c.key[:c.keyLen], &key) == nil && key == "model" {
-					c.count++
-				}
 				c.expectingKey = false
 				c.isKey = false
+				if c.keyLen > len(c.key) {
+					continue
+				}
+				raw := c.key[:c.keyLen]
+				if string(raw) == `"model"` {
+					c.count++
+				} else if bytes.IndexByte(raw, '\\') >= 0 {
+					var key string
+					if common.Unmarshal(raw, &key) == nil && key == "model" {
+						c.count++
+					}
+				}
 			}
 			continue
 		}

@@ -369,16 +369,16 @@ function formatRate(value: number, denominator: number) {
 function ChannelMonitorAnalyticsPanel(
   props: ChannelMonitorAnalyticsDialogProps & {
     tab: AnalyticsTab
-    dateFrom: string
-    dateThrough: string
+    dateRange: ReturnType<typeof getDateRange>
     search: string
+    page: number
+    onPageChange: (page: number) => void
     onSelectCompleteDates: (from: string) => void
   }
 ) {
   const queryClient = useQueryClient()
   const isProfit = props.metric === 'profit' || props.metric === 'overview'
   const [refreshingProfit, setRefreshingProfit] = useState(false)
-  const [page, setPage] = useState(1)
   const [onlyLoss, setOnlyLoss] = useState(false)
   const [sort, setSort] = useState<ChannelMonitorAnalyticsSort>(() =>
     getDefaultAnalyticsSort(props.metric)
@@ -397,7 +397,6 @@ function ChannelMonitorAnalyticsPanel(
       ),
     [props.channels]
   )
-  const dateRange = getDateRange(props.dateFrom, props.dateThrough)
   let rootGroupBy: ChannelMonitorAnalyticsGroupBy = 'channel'
   if (props.tab === 'api_keys') {
     rootGroupBy = 'user'
@@ -405,8 +404,8 @@ function ChannelMonitorAnalyticsPanel(
   const rootRequest: ChannelMonitorAnalyticsQuery = {
     metric: props.metric,
     groupBy: rootGroupBy,
-    from: props.rangeMinutes == null ? dateRange.from : undefined,
-    to: props.rangeMinutes == null ? dateRange.to : undefined,
+    from: props.rangeMinutes == null ? props.dateRange.from : undefined,
+    to: props.rangeMinutes == null ? props.dateRange.to : undefined,
     minutes: props.rangeMinutes,
     group: props.initialGroup,
     successMode: props.successMode,
@@ -415,7 +414,7 @@ function ChannelMonitorAnalyticsPanel(
     search: props.search || undefined,
     sort,
     direction,
-    page,
+    page: props.page,
     pageSize: 20,
     onlyLoss: isProfit && onlyLoss ? true : undefined,
   }
@@ -446,25 +445,8 @@ function ChannelMonitorAnalyticsPanel(
     onlyLoss: rootRequest.onlyLoss,
   }
 
-  useEffect(() => {
-    setPage(1)
-  }, [
-    rootGroupBy,
-    props.dateFrom,
-    props.dateThrough,
-    props.search,
-    sort,
-    direction,
-    onlyLoss,
-  ])
-
-  useEffect(() => {
-    setSort(getDefaultAnalyticsSort(props.metric))
-    setOnlyLoss(false)
-    setDirection('desc')
-  }, [props.metric, props.open])
-
   const handleSort = (nextSort: ChannelMonitorAnalyticsSort) => {
+    props.onPageChange(1)
     if (sort === nextSort) {
       setDirection((value) => (value === 'desc' ? 'asc' : 'desc'))
       return
@@ -537,9 +519,7 @@ function ChannelMonitorAnalyticsPanel(
   const profitTrend =
     isProfit && props.open ? (
       <Suspense fallback={<Skeleton className='h-48 w-full' />}>
-        <ChannelMonitorProfitTrend
-          request={{ ...rootRequest, metric: 'profit', sort: 'profit' }}
-        />
+        <ChannelMonitorProfitTrend request={rootRequest} />
       </Suspense>
     ) : null
 
@@ -560,7 +540,7 @@ function ChannelMonitorAnalyticsPanel(
         <>
           <ChannelMonitorProfitStatus
             response={response}
-            today={dateRange.today}
+            today={props.dateRange.today}
             refreshing={refreshingProfit || rootQuery.isFetching}
             onRefresh={async () => {
               setRefreshingProfit(true)
@@ -582,10 +562,7 @@ function ChannelMonitorAnalyticsPanel(
                 setRefreshingProfit(false)
               }
             }}
-            onSelectCompleteDates={(from) => {
-              props.onSelectCompleteDates(from)
-              setPage(1)
-            }}
+            onSelectCompleteDates={props.onSelectCompleteDates}
           />
           <p className='text-muted-foreground text-xs'>
             钱包扣费{' '}
@@ -648,7 +625,10 @@ function ChannelMonitorAnalyticsPanel(
             size='sm'
             aria-pressed={onlyLoss}
             title='仅显示已确认的亏损行；待确认或未解析的行不计入筛选。顶部汇总和趋势仍展示完整范围。'
-            onClick={() => setOnlyLoss((value) => !value)}
+            onClick={() => {
+              props.onPageChange(1)
+              setOnlyLoss((value) => !value)
+            }}
           >
             仅看已确认亏损
           </Button>
@@ -696,15 +676,15 @@ function ChannelMonitorAnalyticsPanel(
       </div>
       <div className='flex items-center justify-between gap-3 border-t pt-3'>
         <span className='text-muted-foreground text-xs'>
-          第 {response?.page ?? page} / {pageCount} 页
+          第 {response?.page ?? props.page} / {pageCount} 页
         </span>
         <div className='flex items-center gap-2'>
           <Button
             type='button'
             variant='outline'
             size='sm'
-            disabled={page <= 1 || rootQuery.isFetching}
-            onClick={() => setPage((value) => Math.max(1, value - 1))}
+            disabled={props.page <= 1 || rootQuery.isFetching}
+            onClick={() => props.onPageChange(Math.max(1, props.page - 1))}
             aria-label='上一页'
             title='上一页'
           >
@@ -714,8 +694,10 @@ function ChannelMonitorAnalyticsPanel(
             type='button'
             variant='outline'
             size='sm'
-            disabled={page >= pageCount || rootQuery.isFetching}
-            onClick={() => setPage((value) => Math.min(pageCount, value + 1))}
+            disabled={props.page >= pageCount || rootQuery.isFetching}
+            onClick={() =>
+              props.onPageChange(Math.min(pageCount, props.page + 1))
+            }
             aria-label='下一页'
             title='下一页'
           >
@@ -748,16 +730,32 @@ function ChannelMonitorAnalyticsPanel(
 export function ChannelMonitorAnalyticsDialog(
   props: ChannelMonitorAnalyticsDialogProps
 ) {
-  const [tab, setTab] = useState<AnalyticsTab>('channels')
-  const initialDate = formatChannelMonitorBeijingDate(new Date())
-  const [dateFrom, setDateFrom] = useState(initialDate)
-  const [dateThrough, setDateThrough] = useState(initialDate)
-  const [searchInput, setSearchInput] = useState('')
-  const [search, setSearch] = useState('')
+  if (!props.open) return null
   const showRequestOverview =
     props.showRequestOverview === true &&
     props.metric === 'profit' &&
     props.rangeMinutes == null
+  const metric = showRequestOverview ? 'overview' : props.metric
+  return (
+    <ChannelMonitorAnalyticsSession
+      key={metric}
+      {...props}
+      metric={metric}
+      showRequestOverview={showRequestOverview}
+    />
+  )
+}
+
+function ChannelMonitorAnalyticsSession(
+  props: ChannelMonitorAnalyticsDialogProps
+) {
+  const [tab, setTab] = useState<AnalyticsTab>('channels')
+  const [dates, setDates] = useState(() => getPresetDateRange(1))
+  const dateRange = getDateRange(dates.from, dates.through)
+  const [searchInput, setSearchInput] = useState('')
+  const [search, setSearch] = useState('')
+  // Reset pagination with the filter change, before issuing a query for the new scope.
+  const [page, setPage] = useState(1)
   const scopeLabels: string[] = []
   if (props.rangeMinutes != null) {
     scopeLabels.push(`近${props.rangeMinutes}分钟`)
@@ -777,48 +775,39 @@ export function ChannelMonitorAnalyticsDialog(
   }
 
   useEffect(() => {
-    const timer = window.setTimeout(() => setSearch(searchInput.trim()), 300)
+    const nextSearch = searchInput.trim()
+    if (nextSearch === search) return
+    const timer = window.setTimeout(() => {
+      setSearch(nextSearch)
+      setPage(1)
+    }, 300)
     return () => window.clearTimeout(timer)
-  }, [searchInput])
-
-  useEffect(() => {
-    const today = formatChannelMonitorBeijingDate(new Date())
-    setDateFrom(today)
-    setDateThrough(today)
-    if (!props.open) {
-      setTab('channels')
-      setSearchInput('')
-      setSearch('')
-    }
-  }, [props.metric, props.open])
+  }, [searchInput, search])
 
   const handleTabChange = (nextTab: AnalyticsTab) => {
+    if (nextTab !== tab || search) setPage(1)
     setTab(nextTab)
     setSearchInput('')
     setSearch('')
   }
 
   const selectCompleteDates = (from: string) => {
-    setDateFrom(from)
-    setDateThrough(initialDate)
+    setDates({ from, through: dateRange.today })
+    setPage(1)
   }
 
   return (
     <Dialog
       open={props.open}
       onOpenChange={props.onOpenChange}
-      title={
-        showRequestOverview
-          ? '成本、利润与请求概览'
-          : analyticsTitles[props.metric]
-      }
+      title={analyticsTitles[props.metric]}
       description={
         scopeLabels.length > 0
           ? scopeLabels.join(' · ')
           : '按北京时间查看全部用户及 API Key 的汇总'
       }
       contentClassName={
-        showRequestOverview ? 'sm:max-w-[96rem]' : 'sm:max-w-6xl'
+        props.showRequestOverview ? 'sm:max-w-[96rem]' : 'sm:max-w-6xl'
       }
       headerClassName='pr-10'
       descriptionClassName='[overflow-wrap:anywhere] break-words'
@@ -867,23 +856,28 @@ export function ChannelMonitorAnalyticsDialog(
           </span>
         ) : (
           <ChannelMonitorAnalyticsDateRangeControl
-            from={dateFrom}
-            through={dateThrough}
-            today={initialDate}
+            from={dates.from}
+            through={dates.through}
+            today={dateRange.today}
             onChange={(range) => {
-              setDateFrom(range.from)
-              setDateThrough(range.through)
+              if (
+                range.from !== dates.from ||
+                range.through !== dates.through
+              ) {
+                setPage(1)
+              }
+              setDates(range)
             }}
           />
         )}
       </div>
       <ChannelMonitorAnalyticsPanel
         {...props}
-        metric={showRequestOverview ? 'overview' : props.metric}
         tab={tab}
-        dateFrom={dateFrom}
-        dateThrough={dateThrough}
+        dateRange={dateRange}
         search={search}
+        page={page}
+        onPageChange={setPage}
         onSelectCompleteDates={selectCompleteDates}
       />
     </Dialog>

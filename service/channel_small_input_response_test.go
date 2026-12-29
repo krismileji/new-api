@@ -1,6 +1,7 @@
 package service
 
 import (
+	"fmt"
 	"github.com/QuantumNous/new-api/tokenkit"
 	"strings"
 	"testing"
@@ -10,6 +11,8 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -57,6 +60,88 @@ func TestChannelSmallInputResponseCompleteContextAndUnknownInputs(t *testing.T) 
 	info.IsChannelTest = true
 	_, _, valid = EstimateChannelSmallInput(info)
 	assert.False(t, valid)
+}
+
+func TestChannelSmallInputRechecksChangedRequest(t *testing.T) {
+	c := &gin.Context{}
+	request := &dto.OpenAIResponsesRequest{Input: []byte(`"hello"`), MaxOutputTokens: common.GetPointer(uint(5))}
+	info := &relaycommon.RelayInfo{Request: request, OriginModelName: "gpt-4o", RelayFormat: types.RelayFormatOpenAIResponses, RelayMode: relayconstant.RelayModeResponses}
+	short, limit, valid := EstimateChannelSmallInputForRequest(c, info)
+	require.True(t, valid)
+	require.NotNil(t, limit)
+	*limit = 0
+	again, limit, valid := EstimateChannelSmallInputForRequest(c, info)
+	require.True(t, valid)
+	assert.Equal(t, short, again)
+	require.NotNil(t, limit)
+	assert.Equal(t, 5, *limit)
+
+	// A retry can reuse the same DTO while changing its content or limits.
+	request.Input = []byte(`[{"type":"function_call_output","output":"` + strings.Repeat("code ", 100) + `"}]`)
+	*request.MaxOutputTokens = 0
+	long, limit, valid := EstimateChannelSmallInputForRequest(c, info)
+	require.True(t, valid)
+	assert.Greater(t, long, short)
+	require.NotNil(t, limit)
+	assert.Zero(t, *limit)
+
+	info.OriginModelName = "claude-sonnet-4-5"
+	want, _, valid := EstimateChannelSmallInput(info)
+	require.True(t, valid)
+	require.NotEqual(t, long, want)
+	got, _, valid := EstimateChannelSmallInputForRequest(c, info)
+	require.True(t, valid)
+	assert.Equal(t, want, got)
+
+	request.PreviousResponseID = "resp_previous"
+	_, _, valid = EstimateChannelSmallInputForRequest(c, info)
+	assert.False(t, valid)
+	request.PreviousResponseID = ""
+	request.MaxOutputTokens = nil
+	got, limit, valid = EstimateChannelSmallInputForRequest(c, info)
+	assert.True(t, valid)
+	assert.Equal(t, want, got)
+	assert.Nil(t, limit)
+}
+
+func BenchmarkChannelSmallInputAdmission(b *testing.B) {
+	var items []map[string]string
+	for i := range 384 {
+		var code strings.Builder
+		for j := range 24 {
+			fmt.Fprintf(&code, "func handleResult%d(ctx context.Context, item Item) error {\n    // 读取记录\n    return persist(ctx, item.ID, %d)\n}\n", i*24+j, 1000+j)
+		}
+		items = append(items, map[string]string{"type": "function_call_output", "call_id": fmt.Sprintf("call_%d", i), "output": code.String()})
+	}
+	input, err := common.Marshal(items)
+	require.NoError(b, err)
+	info := &relaycommon.RelayInfo{
+		Request:         &dto.OpenAIResponsesRequest{Input: input, MaxOutputTokens: common.GetPointer(uint(4096))},
+		OriginModelName: "gpt-5-codex",
+		RelayFormat:     types.RelayFormatOpenAIResponses,
+		RelayMode:       relayconstant.RelayModeResponses,
+	}
+	want, _, valid := EstimateChannelSmallInput(info)
+	require.True(b, valid)
+	for _, name := range []string{"independent", "request_scoped"} {
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(input)))
+			for b.Loop() {
+				var c *gin.Context
+				if name == "request_scoped" {
+					c = &gin.Context{}
+				}
+				// Check before reservation and again at admission.
+				for range 2 {
+					got, limit, ok := EstimateChannelSmallInputForRequest(c, info)
+					if !ok || got != want || limit == nil || *limit != 4096 {
+						b.Fatal("unexpected small input estimate")
+					}
+				}
+			}
+		})
+	}
 }
 
 func TestChannelSmallInputResponseHonorsOutputLimit(t *testing.T) {

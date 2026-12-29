@@ -356,8 +356,7 @@ func CreateBodyStorageFromReader(reader io.Reader, contentLength int64, maxBytes
 		return storage, nil
 	}
 
-	// 使用内存读取
-	data, err := io.ReadAll(io.LimitReader(reader, maxBytes+1))
+	data, err := readMemoryBody(io.LimitReader(reader, maxBytes+1), min(contentLength, maxBytes))
 	if err != nil {
 		return nil, err
 	}
@@ -376,6 +375,58 @@ func CreateBodyStorageFromReader(reader io.Reader, contentLength int64, maxBytes
 		IncrementDiskCacheHits()
 	}
 	return storage, nil
+}
+
+// readMemoryBody reads a size-limited stream. Content-Length can still describe
+// the compressed input, so use it only to size allocations, never to stop reading.
+func readMemoryBody(reader io.Reader, lengthHint int64) ([]byte, error) {
+	if lengthHint < 64<<10 || lengthHint > 4<<20 {
+		return io.ReadAll(reader)
+	}
+
+	// Require actual bytes before reserving a large buffer. Grow in stages
+	// to bound the memory held for slow uploads.
+	data := make([]byte, 0, 16<<10)
+	var chunks [][]byte
+	total := 0
+	for {
+		n, err := reader.Read(data[len(data):cap(data)])
+		data = data[:len(data)+n]
+		total += n
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		if len(data) < cap(data) {
+			continue
+		}
+		if int64(total) > lengthHint {
+			// A larger decoded body needs only one final copy of each chunk.
+			chunks = append(chunks, data)
+			data = make([]byte, 0, 64<<10)
+			continue
+		}
+
+		// Leave one byte to detect a longer body or the final read error.
+		size := int(lengthHint) + 1
+		if int(lengthHint) > 16*len(data) {
+			size = 8 * len(data)
+		}
+		next := make([]byte, len(data), size)
+		copy(next, data)
+		data = next
+	}
+
+	if len(chunks) == 0 && len(data) >= cap(data)/2 {
+		return data, nil
+	}
+	body := make([]byte, 0, total)
+	for _, chunk := range chunks {
+		body = append(body, chunk...)
+	}
+	return append(body, data...), nil
 }
 
 // replayableBodyReader is the body of one outbound request. It reads through a

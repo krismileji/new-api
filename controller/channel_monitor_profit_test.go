@@ -371,6 +371,46 @@ func runChannelMonitorProfitAnalyticsCases(t *testing.T, db *gorm.DB, day int64)
 		result = httptest.NewRecorder()
 		router.ServeHTTP(result, httptest.NewRequest(http.MethodPut, "/settings", strings.NewReader(`{"cost_only_api_key_ids":[201]}`)))
 		require.Equal(t, http.StatusOK, result.Code)
+		t.Run("daily_totals_keep_unmatched_costs_and_pending_self_use", func(t *testing.T) {
+			nextDay := day + 86400
+			incomes := []model.ChannelMonitorIncome{
+				{DayStart: nextDay, ChannelID: firstChannel, SettlementKey: "daily-wallet", APIKeyID: 202, BillingSource: "wallet", IncomeNanoCNY: 70, Status: "settled", CostRecorded: 1},
+				{DayStart: nextDay, ChannelID: firstChannel, SettlementKey: "daily-subscription", APIKeyID: 203, BillingSource: "subscription", IncomeNanoCNY: 30, Status: "settled", CostRecorded: 1},
+				{DayStart: nextDay, ChannelID: firstChannel, SettlementKey: "daily-self-use", APIKeyID: 201, BillingSource: "wallet", IncomeNanoCNY: 40, Status: "pending", CostRecorded: 0},
+			}
+			cost := model.ChannelDailyCost{DayStart: nextDay, ChannelId: secondChannel, CostNanoCNY: 45, SettledCount: 1}
+			require.NoError(t, db.Create(&incomes).Error)
+			t.Cleanup(func() { assert.NoError(t, db.Delete(&incomes).Error) })
+			require.NoError(t, db.Create(&cost).Error)
+			t.Cleanup(func() { assert.NoError(t, db.Delete(&cost).Error) })
+
+			next := query
+			next.From, next.To = nextDay, nextDay+86400
+			channels, err := queryChannelMonitorProfitAnalytics(t.Context(), next)
+			require.NoError(t, err)
+			require.Len(t, channels.Items, 2)
+			assert.Equal(t, firstChannel, channels.Items[0]["channel_id"])
+			assert.EqualValues(t, 100, channels.Items[0]["profit_nano_cny"])
+			assert.EqualValues(t, 0, channels.Items[0]["pending_income_count"])
+			assert.Equal(t, false, channels.Items[0]["profit_confirmed"])
+			assert.EqualValues(t, -45, channels.Items[1]["profit_nano_cny"])
+			assert.Equal(t, true, channels.Items[1]["profit_confirmed"])
+
+			next.GroupBy = "day"
+			days, err := queryChannelMonitorProfitAnalytics(t.Context(), next)
+			require.NoError(t, err)
+			require.Len(t, days.Items, 1)
+			assert.Equal(t, channels.ScopeSummary, days.ScopeSummary)
+			assert.EqualValues(t, 55, days.Items[0]["profit_nano_cny"])
+			assert.EqualValues(t, 70, days.Items[0]["wallet_income_nano_cny"])
+			assert.EqualValues(t, 30, days.Items[0]["subscription_income_nano_cny"])
+			assert.Contains(t, days.Coverage.Reasons, "cost_projection_pending")
+			next.Channel = secondChannel
+			scoped, err := queryChannelMonitorProfitAnalytics(t.Context(), next)
+			require.NoError(t, err)
+			assert.EqualValues(t, -45, scoped.ScopeSummary["profit_nano_cny"])
+			assert.Equal(t, true, scoped.ScopeSummary["profit_confirmed"])
+		})
 		lossQuery := query
 		lossQuery.OnlyLoss, lossQuery.PageSize = true, 1
 		losses, err := queryChannelMonitorProfitAnalytics(ctx, lossQuery)

@@ -31,7 +31,10 @@ export function ChannelMonitorProfitTrend({
 }) {
   const query = useChannelMonitorAnalytics({
     ...request,
+    metric: 'profit',
     groupBy: 'day',
+    sort: 'profit',
+    direction: 'desc',
     onlyLoss: undefined,
     page: 1,
     pageSize: 200,

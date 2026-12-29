@@ -1,11 +1,16 @@
 package service
 
 import (
+	"crypto/sha256"
+	"reflect"
+
 	"github.com/QuantumNous/new-api/common"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/tokenkit"
+	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
 
@@ -16,10 +21,31 @@ type ChannelSmallInputText struct {
 	Truncated    bool
 }
 
+type channelSmallInputKey struct {
+	model       string
+	format      types.RelayFormat
+	mode        int
+	requestType reflect.Type
+	body        [sha256.Size]byte
+}
+
+type channelSmallInputEstimate struct {
+	key         channelSmallInputKey
+	tokens      int
+	outputLimit *int
+	valid       bool
+}
+
 // EstimateChannelSmallInput counts a complete, locally available text context.
 // Serializing the selected context also counts tool schemas and message structure;
 // it deliberately does not depend on the global billing CountToken switch.
 func EstimateChannelSmallInput(info *relaycommon.RelayInfo) (tokens int, outputLimit *int, ok bool) {
+	return EstimateChannelSmallInputForRequest(nil, info)
+}
+
+// EstimateChannelSmallInputForRequest reuses the estimate during admission and
+// retries. Each WebSocket generation runs with a separate request context.
+func EstimateChannelSmallInputForRequest(c *gin.Context, info *relaycommon.RelayInfo) (tokens int, outputLimit *int, ok bool) {
 	if info == nil || info.Request == nil || info.IsChannelTest {
 		return
 	}
@@ -48,6 +74,30 @@ func EstimateChannelSmallInput(info *relaycommon.RelayInfo) (tokens int, outputL
 	if err != nil {
 		return
 	}
+	if c == nil {
+		return estimateChannelSmallInputBody(info.OriginModelName, body, fields, maxPaths)
+	}
+
+	// A retry can restore or edit the DTO in place. Match the exact serialized
+	// input to the estimator without keeping a second copy of the conversation.
+	const cacheKey = "channel_small_input_estimate"
+	key := channelSmallInputKey{
+		model: info.OriginModelName, format: info.RelayFormat, mode: info.RelayMode,
+		requestType: reflect.TypeOf(info.Request), body: sha256.Sum256(body),
+	}
+	estimate, found := common.GetContextKeyType[channelSmallInputEstimate](c, cacheKey)
+	if !found || estimate.key != key {
+		estimate.key = key
+		estimate.tokens, estimate.outputLimit, estimate.valid = estimateChannelSmallInputBody(key.model, body, fields, maxPaths)
+		c.Set(cacheKey, estimate)
+	}
+	if estimate.outputLimit != nil {
+		outputLimit = common.GetPointer(*estimate.outputLimit)
+	}
+	return estimate.tokens, outputLimit, estimate.valid
+}
+
+func estimateChannelSmallInputBody(model string, body []byte, fields, maxPaths []string) (tokens int, outputLimit *int, ok bool) {
 	root := gjson.ParseBytes(body)
 	for _, path := range []string{"previous_response_id", "conversation", "prompt", "cachedContent", "mcp_servers", "container", "context_management", "requests", "response_format", "text.format", "output_format", "output_config.format", "generationConfig.responseSchema", "generationConfig.responseJsonSchema", "generationConfig.responseMimeType", "generationConfig.responseModalities", "modalities", "audio", "prediction", "stop", "stop_sequences", "generationConfig.stopSequences"} {
 		value := root.Get(path)
@@ -89,7 +139,7 @@ func EstimateChannelSmallInput(info *relaycommon.RelayInfo) (tokens int, outputL
 	if err != nil {
 		return
 	}
-	tokens = tokenkit.Count(info.OriginModelName, string(encoded))
+	tokens = tokenkit.Count(model, string(encoded))
 	for _, path := range maxPaths {
 		if value := root.Get(path); value.Exists() {
 			limit := value.Int()

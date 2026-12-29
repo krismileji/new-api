@@ -23,7 +23,7 @@ func tryChannelSmallInputResponse(c *gin.Context, info *relaycommon.RelayInfo, c
 	if !policy.AutoProbeDisabled || !policy.SmallInputResponseEnabled {
 		return false, nil
 	}
-	tokens, outputLimit, valid := service.EstimateChannelSmallInput(info)
+	tokens, outputLimit, valid := service.EstimateChannelSmallInputForRequest(c, info)
 	if !valid || tokens >= policy.SmallInputThresholdTokens {
 		return false, nil
 	}

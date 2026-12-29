@@ -195,13 +195,15 @@ func TestChannelMonitorIncomeReservationDatabase(t *testing.T) {
 			require.NoError(t, SettleChannelMonitorIncomeFunding(t.Context(), entry.SettlementKey, walletID, 0, 0, -20))
 			require.NoError(t, db.First(&wallet, walletID).Error)
 			assert.Equal(t, 20, wallet.Quota)
-			plan := SubscriptionPlan{Id: 98721, Title: "reservation", QuotaResetPeriod: "never"}
+			plan := SubscriptionPlan{Id: 98721, Title: "reservation", QuotaResetPeriod: SubscriptionResetCustom, QuotaResetCustomSeconds: 86400}
 			require.NoError(t, db.Create(&plan).Error)
+			periodStart := GetDBTimestamp() - 3600
 			for i, source := range []string{"wallet", "subscription"} {
 				id := 98721 + i
 				user := User{Id: id, Username: fmt.Sprintf("reserve-%d", id), AffCode: fmt.Sprint(id), Quota: 10000}
 				token := Token{Id: id, UserId: id, Key: fmt.Sprintf("reserve-%d", id), RemainQuota: 10000}
-				sub := UserSubscription{Id: id, UserId: id, PlanId: plan.Id, AmountTotal: 10000, Status: "active", EndTime: time.Now().Unix() + 86400}
+				sub := UserSubscription{Id: id, UserId: id, PlanId: plan.Id, AmountTotal: 10000, Status: "active", EndTime: time.Now().Unix() + 86400,
+					LastResetTime: periodStart - plan.QuotaResetCustomSeconds, NextResetTime: periodStart}
 				require.NoError(t, db.Create(&user).Error)
 				require.NoError(t, db.Create(&token).Error)
 				require.NoError(t, db.Create(&sub).Error)
@@ -231,6 +233,14 @@ func TestChannelMonitorIncomeReservationDatabase(t *testing.T) {
 				record.ID = 0
 				_, err = ReserveChannelMonitorIncome(t.Context(), &record, requestID)
 				require.NoError(t, err)
+				if source == "subscription" {
+					var reservation ChannelMonitorIncome
+					require.NoError(t, db.First(&reservation, record.ID).Error)
+					require.NotNil(t, reservation.SubscriptionPeriod)
+					assert.Equal(t, periodStart, *reservation.SubscriptionPeriod, "reservation must use the period after automatic renewal")
+					assert.EqualValues(t, 100, reservation.SubscriptionReserved)
+					require.ErrorContains(t, AdjustChannelMonitorReservation(t.Context(), record.SettlementKey, id, 100, 10001, true), "subscription used exceeds total")
+				}
 				duplicate := record
 				duplicate.ID = 0
 				_, err = ReserveChannelMonitorIncome(t.Context(), &duplicate, requestID)
