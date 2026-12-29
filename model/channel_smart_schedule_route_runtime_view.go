@@ -10,6 +10,11 @@ import (
 	"gorm.io/gorm"
 )
 
+// ChannelSmartSchedulePoolKey identifies the group and model that share one routing policy.
+type ChannelSmartSchedulePoolKey struct {
+	Group, Model string
+}
+
 // Runtime views retain configuration/history separately from the fields that
 // actually control selection. Every routing field comes from one published pool.
 type ChannelSmartScheduleRouteRuntimeView struct {
@@ -37,7 +42,7 @@ type ChannelSmartScheduleRouteRuntimeView struct {
 
 func GetChannelSmartScheduleRouteRuntimeViewsWithContext(
 	ctx context.Context, routes []ChannelSmartScheduleRoute,
-	cooldownOptions ...map[string][]int,
+	cooldownOptions ...map[ChannelSmartSchedulePoolKey][]int,
 ) (map[ChannelSmartScheduleRouteKey]ChannelSmartScheduleRouteRuntimeView, error) {
 	views := make(map[ChannelSmartScheduleRouteKey]ChannelSmartScheduleRouteRuntimeView, len(routes))
 	for _, route := range routes {
@@ -112,10 +117,10 @@ func applyChannelSmartScheduleCachedRuntimeViews(
 	runtime *LogicalChannelRuntimeSnapshot,
 	routings map[channelLogicalSmartScheduleRouteKey]channelLogicalSmartScheduleRouteOverlay,
 	policy *channelSmartScheduleTrafficPolicy,
-	cooldownOptions ...map[string][]int,
+	cooldownOptions ...map[ChannelSmartSchedulePoolKey][]int,
 ) {
 	now := common.GetTimestamp()
-	var cooldowns map[string][]int
+	var cooldowns map[ChannelSmartSchedulePoolKey][]int
 	if len(cooldownOptions) > 0 {
 		cooldowns = cooldownOptions[0]
 	}
@@ -129,8 +134,9 @@ func applyChannelSmartScheduleCachedRuntimeViews(
 	fixed := make(map[channelSmartScheduleRoutePool]map[int]ChannelSmartScheduleFixedOrderStatus)
 	for pool := range pools {
 		managed := policy != nil && policy.managesPool(pool.group, pool.model)
-		coolingIDs := make(map[int]bool, len(cooldowns[pool.model]))
-		for _, id := range cooldowns[pool.model] {
+		poolCooldowns := cooldowns[ChannelSmartSchedulePoolKey{Group: pool.group, Model: pool.model}]
+		coolingIDs := make(map[int]bool, len(poolCooldowns))
+		for _, id := range poolCooldowns {
 			coolingIDs[id] = true
 		}
 		available := make([]channelSmartScheduleCachedRoute, 0)
@@ -384,7 +390,7 @@ func channelSmartScheduleMonitorEligibleCandidates(
 
 // The row inventory, effective fields and version are projected under one lock.
 // A route removed in SQL may still serve requests until the next publication.
-func GetChannelSmartScheduleMonitorRuntimeSnapshot(ctx context.Context, routes []ChannelSmartScheduleRoute, cooldownOptions ...map[string][]int) (
+func GetChannelSmartScheduleMonitorRuntimeSnapshot(ctx context.Context, routes []ChannelSmartScheduleRoute, cooldownOptions ...map[ChannelSmartSchedulePoolKey][]int) (
 	[]ChannelSmartScheduleRoute, map[ChannelSmartScheduleRouteKey]ChannelSmartScheduleRouteRuntimeView,
 	ChannelSmartScheduleRouteSnapshotStatus, error,
 ) {

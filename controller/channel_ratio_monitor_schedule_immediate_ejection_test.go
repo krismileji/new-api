@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -148,7 +149,7 @@ func TestChannelSmartScheduleFixedOrderProtectionDatabaseMatrix(t *testing.T) {
 				func(context.Context, int, string) (service.ChannelMonitorRedisRouteHealthWindow, bool, error) {
 					return healthyScheduleWindow(now, 100, 20), true, nil
 				},
-				func(context.Context, int, string) (int64, error) { return 0, nil }, now, 0,
+				func(context.Context, int, string, string) (int64, error) { return 0, nil }, now, 0,
 			)
 			require.NoError(t, err)
 			require.False(t, conflict)
@@ -294,6 +295,83 @@ func TestChannelSmartScheduleFixedOrderProtectionDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, model.ChannelSmartScheduleStabilityProbing, automatic.StabilityState)
 			assert.Equal(t, 2000, automatic.StabilityReleaseMaxPromptTokens)
 			assert.Equal(t, now+121, automatic.StabilitySince)
+		})
+	}
+}
+
+func TestChannelSmartScheduleFixedOrderGroupProtectionDatabaseMatrix(t *testing.T) {
+	const name = "gpt-6-astra"
+	for _, engine := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(engine, func(t *testing.T) {
+			db := setupImmediateEjectionDatabase(t, engine)
+			service.ClearChannelRateLimitCooldowns()
+			t.Cleanup(service.ClearChannelRateLimitCooldowns)
+			strict := channelSmartScheduleTestGroupPolicy(
+				"strict", channelMonitorSmartScheduleStrategyRatio, true,
+				channelMonitorSmartScheduleApplyPriorityWeight, []string{name}, 3, 80, 30,
+			)
+			strict.FixedOrder = &model.ChannelSmartScheduleFixedOrder{Mode: "manual", ChannelIDs: []int{6, 14}}
+			strict.ConsecutiveFailureThreshold = common.GetPointer(2)
+			strict.BurstFailureThreshold = common.GetPointer(10)
+			relaxed := strict
+			relaxed.Group = "relaxed"
+			relaxed.ConsecutiveFailureThreshold = common.GetPointer(5)
+			usePersistedChannelMonitorOptions(t, db, map[string]string{
+				channelMonitorSmartScheduleEnabledOption:           "true",
+				channelMonitorSmartScheduleGroupPoliciesOption:     channelSmartScheduleTestGroupPoliciesJSON(t, strict, relaxed),
+				channelMonitorSmartScheduleControlRevisionOption:   "group-protection",
+				channelMonitorSmartScheduleRateLimitCooldownOption: "60",
+			})
+			for _, id := range strict.FixedOrder.ChannelIDs {
+				require.NoError(t, db.Create(&model.Channel{
+					Id: id, Name: "shared", Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled,
+					Group: "strict,relaxed", Models: name,
+				}).Error)
+				for _, group := range []string{strict.Group, relaxed.Group} {
+					require.NoError(t, db.Create(&model.Ability{
+						ChannelId: id, Group: group, Model: name, Enabled: true, Priority: common.GetPointer(int64(3)), Weight: 100,
+					}).Error)
+					require.NoError(t, db.Create(&model.ChannelSmartScheduleRouteState{
+						ChannelId: id, GroupName: group, ModelName: name, ParticipationSet: true, Revision: 1,
+					}).Error)
+				}
+			}
+
+			checkSelection := func(group string, want int) {
+				t.Helper()
+				ctx, _ := newChannelMonitorControllerContext(t, http.MethodPost, "/v1/responses", nil)
+				selected, _, err := service.CacheGetRandomSatisfiedChannel(&service.RetryParam{
+					Ctx: ctx, TokenGroup: group, ModelName: name, RequestPath: ctx.Request.URL.Path,
+				})
+				require.NoError(t, err)
+				require.NotNil(t, selected)
+				assert.Equal(t, want, selected.Id, "first request in %s", group)
+				rows, err := model.GetChannelSmartScheduleRoutePool(group, name)
+				require.NoError(t, err)
+				limits := service.LoadChannelRateLimitMonitorSnapshot(t.Context())
+				views, err := model.GetChannelSmartScheduleRouteRuntimeViewsWithContext(t.Context(), rows, limits.CooldownExclusions(rows))
+				require.NoError(t, err)
+				order := views[model.ChannelSmartScheduleRouteKey{ChannelId: want, Group: group, Model: name}].FixedOrder
+				require.NotNil(t, order)
+				assert.True(t, order.Active, "monitor primary in %s", group)
+			}
+			checkSelection(strict.Group, 6)
+			checkSelection(relaxed.Group, 6)
+			now := common.GetTimestamp()
+			limited := types.NewErrorWithStatusCode(errors.New("upstream rate limited"), types.ErrorCodeBadResponseStatusCode, http.StatusTooManyRequests)
+			require.NoError(t, applyChannelSmartScheduleRuntimeFailureWithSource(6, name, limited, false, false, false, nil, false, now, 0))
+			checkSelection(strict.Group, 14)
+			checkSelection(relaxed.Group, 14)
+			service.ClearChannelRateLimitCooldowns()
+
+			health := channelSmartScheduleRuntimeHealthSnapshot{
+				CoverageStart: now - 60,
+				RequestEvents: []channelSmartScheduleRuntimeRequestEvent{{Timestamp: now - 2, Failure: true}, {Timestamp: now - 1, Failure: true}},
+			}
+			failure := types.NewErrorWithStatusCode(errors.New("upstream unavailable"), types.ErrorCodeBadResponseStatusCode, http.StatusServiceUnavailable)
+			require.NoError(t, applyChannelSmartScheduleRuntimeFailureWithSource(6, name, failure, false, false, false, &health, false, now, 0))
+			checkSelection(strict.Group, 14)
+			checkSelection(relaxed.Group, 6)
 		})
 	}
 }

@@ -117,11 +117,20 @@ func TestSmartScheduleMonitorFixedOrderFollowsSelectionAndTrafficWindow(t *testi
 	assert.Equal(t, 9452, ch.Id)
 	assert.Equal(t, before.Distribution, decision.Distribution)
 
+	// A different group's protection must not move this pool's primary.
+	cooldowns := map[ChannelSmartSchedulePoolKey][]int{{Group: "other", Model: "model-a"}: {9453}}
+	views, err = GetChannelSmartScheduleRouteRuntimeViewsWithContext(t.Context(), routes, cooldowns)
+	require.NoError(t, err)
+	require.NotNil(t, views[keyA].FixedOrder)
+	assert.True(t, views[keyA].FixedOrder.Active)
+	assert.Equal(t, before.Distribution, views[keyA].TrafficWindow.Distribution)
+
 	// A pool-wide cooldown changes both the prediction and the observed decision.
 	options.CooldownChannelIDs = []int{9453}
 	_, err = GetRandomSatisfiedChannel("vip", "model-a", 0, nil, options)
 	require.NoError(t, err)
-	views, err = GetChannelSmartScheduleRouteRuntimeViewsWithContext(t.Context(), routes, map[string][]int{"model-a": {9453}})
+	cooldowns[ChannelSmartSchedulePoolKey{Group: "vip", Model: "model-a"}] = options.CooldownChannelIDs
+	views, err = GetChannelSmartScheduleRouteRuntimeViewsWithContext(t.Context(), routes, cooldowns)
 	require.NoError(t, err)
 	assert.False(t, views[keyA].FixedOrder.Eligible)
 	assert.NotEmpty(t, views[keyA].FixedOrder.Reason)
@@ -174,7 +183,9 @@ func TestSmartScheduleMonitorFixedOrderFollowsLogicalMemberWeights(t *testing.T)
 	}
 
 	// Filtering out the only positive member leaves an all-zero group.
-	views, err := GetChannelSmartScheduleRouteRuntimeViewsWithContext(t.Context(), rows, map[string][]int{"model-a": {9452}})
+	views, err := GetChannelSmartScheduleRouteRuntimeViewsWithContext(t.Context(), rows, map[ChannelSmartSchedulePoolKey][]int{
+		{Group: "vip", Model: "model-a"}: {9452},
+	})
 	require.NoError(t, err)
 	only := views[channelSmartScheduleRouteKey(9451, "vip", "model-a")].FixedOrder
 	require.NotNil(t, only)

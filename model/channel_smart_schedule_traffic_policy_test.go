@@ -792,7 +792,9 @@ func TestChannelSmartScheduleDegradedFallbackDatabaseMatrix(t *testing.T) {
 						assert.Equal(t, channels[tc.want].Id, selected.Id, "mode=%s", mode)
 						rows, err := GetChannelSmartScheduleRouteSummariesWithContext(context.Background())
 						require.NoError(t, err)
-						_, views, _, err := GetChannelSmartScheduleMonitorRuntimeSnapshot(context.Background(), rows, map[string][]int{"model-a": tc.cooling})
+						_, views, _, err := GetChannelSmartScheduleMonitorRuntimeSnapshot(context.Background(), rows, map[ChannelSmartSchedulePoolKey][]int{
+							{Group: "vip", Model: "model-a"}: tc.cooling,
+						})
 						require.NoError(t, err)
 						for i, channel := range channels {
 							wantFallback := i == tc.want && (tc.stability == [3]string{} || tc.stability[i] == ChannelSmartScheduleStabilityDegraded)

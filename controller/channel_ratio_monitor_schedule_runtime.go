@@ -45,6 +45,7 @@ type channelSmartScheduleCooldownReader func(
 	ctx context.Context,
 	channelId int,
 	modelName string,
+	group string,
 ) (int64, error)
 
 type channelSmartScheduleAdaptiveRefreshEvent struct {
@@ -409,11 +410,10 @@ func logChannelSmartScheduleRuntimeEffectError(err error) {
 	}
 }
 
-// protectChannelSmartScheduleRuntimeFailureWithSource protects every
-// configured group that exposes the same channel/model route because the
-// upstream failure is shared across groups. A scheduled probe failure renews
-// an active degraded route immediately instead of waiting for traffic failure
-// thresholds that may be shorter than the configured probe interval.
+// applyChannelSmartScheduleRuntimeFailureWithSource evaluates the shared
+// upstream failure against each group's policy. Only protected pools need a
+// stability bridge. A scheduled probe failure immediately renews protection
+// for a degraded route, even if the probe interval exceeds the failure window.
 func applyChannelSmartScheduleRuntimeFailureWithSource(
 	channelId int,
 	modelName string,
@@ -566,8 +566,7 @@ func applyChannelSmartScheduleRuntimeFailureWithSource(
 		})
 		health.ConsecutiveFailures = channelSmartScheduleRuntimeConsecutiveFailures(health.RequestEvents)
 	}
-	routingChanged := false
-	protectedModels := make(map[string]struct{})
+	protectedPools := make(map[channelSmartScheduleRoutePoolKey]struct{})
 	changedPools := make(map[channelSmartScheduleRoutePoolKey]struct{})
 	for _, matched := range matchingPolicies {
 		policy := matched.configured.policy()
@@ -649,39 +648,32 @@ func applyChannelSmartScheduleRuntimeFailureWithSource(
 		if message := strings.TrimSpace(err.MaskSensitiveErrorWithStatusCode()); message != "" {
 			reason += "：" + message
 		}
-		if redisEventSequence > 0 {
-			changedPools[channelSmartScheduleRoutePoolKey{
-				group: matched.configured.Group, model: matched.route.ModelName,
-			}] = struct{}{}
-		}
+		pool := channelSmartScheduleRoutePoolKey{group: matched.configured.Group, model: matched.route.ModelName}
 		result, protectErr := matched.route.ProtectOnFailure(
-			channelId, matched.configured.Group, now+int64(cooldownMinutes)*60, reason,
+			channelId, pool.group, now+int64(cooldownMinutes)*60, reason,
 			settings.SmartScheduleControlRevision, degradedProbe, redisEventSequence,
 		)
 		if protectErr != nil {
 			return fmt.Errorf("智能调度运行时错误保护失败: %w", protectErr)
 		}
 		if result.Handled {
-			protectedModels[matched.route.ModelName] = struct{}{}
+			protectedPools[pool] = struct{}{}
 		}
-		routingChanged = routingChanged || result.RoutingChanged
-		if result.RoutingChanged {
-			changedPools[channelSmartScheduleRoutePoolKey{
-				group: matched.configured.Group, model: matched.route.ModelName,
-			}] = struct{}{}
+		if result.RoutingChanged || redisEventSequence > 0 {
+			changedPools[pool] = struct{}{}
 		}
 	}
 	// A zero cooldown setting disables all route-level rate-limit cooldowns,
 	// including the short bridge cooldown used after stability protection.
 	// The stability protection state itself is still persisted above.
-	if len(protectedModels) > 0 && settings.SmartScheduleRateLimitCooldownSeconds > 0 {
+	if len(protectedPools) > 0 && settings.SmartScheduleRateLimitCooldownSeconds > 0 {
 		bridgeSeconds := common.SyncFrequency + 5
 		if common.SyncFrequency <= 0 {
 			bridgeSeconds = 65
 		}
-		for poolModel := range protectedModels {
-			if _, err := service.StartChannelStabilityBridgeCooldownUntilIfControlRevision(
-				context.Background(), channelId, poolModel, now+int64(bridgeSeconds),
+		for pool := range protectedPools {
+			if _, err := service.StartChannelGroupStabilityBridgeCooldownUntilIfControlRevision(
+				context.Background(), channelId, pool.model, pool.group, now+int64(bridgeSeconds),
 				settings.SmartScheduleControlRevision, redisEventSequence,
 			); err != nil {
 				if redisEventSequence > 0 {
@@ -691,12 +683,10 @@ func applyChannelSmartScheduleRuntimeFailureWithSource(
 			}
 		}
 	}
-	if routingChanged || (redisEventSequence > 0 && len(changedPools) > 0) {
-		for pool := range changedPools {
-			if err := model.RefreshChannelSmartScheduleRoutePoolCache(pool.group, pool.model); err != nil {
-				model.InitChannelCache()
-				return fmt.Errorf("刷新运行时保护路由池缓存失败: %w", err)
-			}
+	for pool := range changedPools {
+		if err := model.RefreshChannelSmartScheduleRoutePoolCache(pool.group, pool.model); err != nil {
+			model.InitChannelCache()
+			return fmt.Errorf("刷新运行时保护路由池缓存失败: %w", err)
 		}
 	}
 	return nil
@@ -1064,7 +1054,7 @@ func readChannelSmartScheduleAdaptiveRouteCooldown(
 	}
 	combined := int64(0)
 	for index, channelID := range memberIDs {
-		cooldownUntil, err := readCooldown(ctx, channelID, route.Model)
+		cooldownUntil, err := readCooldown(ctx, channelID, route.Model, route.Group)
 		if err != nil {
 			return 0, err
 		}
@@ -1082,8 +1072,9 @@ func channelSmartScheduleLocalCooldown(
 	_ context.Context,
 	channelId int,
 	modelName string,
+	group string,
 ) (int64, error) {
-	return service.ChannelRateLimitCooldownUntilMatching(channelId, modelName), nil
+	return service.ChannelRateLimitCooldownUntilMatchingForGroup(channelId, modelName, group), nil
 }
 
 func channelSmartScheduleLocalAdaptiveMetric(

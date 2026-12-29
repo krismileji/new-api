@@ -46,7 +46,7 @@ func TestChannelSmartScheduleRouteResponsesDistinguishFixedOrderCooldowns(t *tes
 			Enabled: true, State: model.ChannelSmartScheduleRouteState{ParticipationSet: true},
 		})
 		if id != 13 {
-			accepted, err := service.StartChannelStabilityBridgeCooldownUntilIfControlRevision(t.Context(), id, "model-a", now+120, "cooldown", 0)
+			accepted, err := service.StartChannelGroupStabilityBridgeCooldownUntilIfControlRevision(t.Context(), id, "model-a", "vip", now+120, "cooldown", 0)
 			require.NoError(t, err)
 			require.True(t, accepted)
 		}

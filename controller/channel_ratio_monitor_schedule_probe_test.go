@@ -516,6 +516,25 @@ func TestRunChannelSmartScheduleProbeRecordsMetricsAndConsumeLog(t *testing.T) {
 	})
 	require.NoError(t, err)
 
+	// Only vip is due. Its protection must not trigger an early zeta probe.
+	service.ClearChannelRateLimitCooldowns()
+	t.Cleanup(service.ClearChannelRateLimitCooldowns)
+	protected, err := service.StartChannelGroupStabilityBridgeCooldownUntilIfControlRevision(
+		t.Context(), channel.Id, channel.Models, "vip", common.GetTimestamp()+90, "", 0,
+	)
+	require.NoError(t, err)
+	require.True(t, protected)
+	skipped, err := runChannelSmartScheduleProbeOnce(t.Context(), nil)
+	require.NoError(t, err)
+	assert.Equal(t, 1, skipped.Skipped)
+	require.Zero(t, requestCount)
+
+	// Once zeta is due, it may send the shared probe while vip is still protected.
+	zetaPolicy.ProbeIntervalMinutes = &probeInterval
+	useChannelMonitorOptionMap(t, map[string]string{
+		channelMonitorSmartScheduleEnabledOption:       "true",
+		channelMonitorSmartScheduleGroupPoliciesOption: channelSmartScheduleTestGroupPoliciesJSON(t, policy, zetaPolicy),
+	})
 	result, err := runChannelSmartScheduleProbeOnce(context.Background(), nil)
 	require.NoError(t, err)
 	assert.Equal(t, 1, result.Total)
@@ -548,7 +567,7 @@ func TestRunChannelSmartScheduleProbeRecordsMetricsAndConsumeLog(t *testing.T) {
 	require.NoError(t, db.Where("type = ?", model.LogTypeConsume).First(&consumeLog).Error)
 	assert.Equal(t, "智能调度探测", consumeLog.TokenName)
 	assert.Equal(t, "智能调度定时探测", consumeLog.Content)
-	assert.Equal(t, "vip", consumeLog.Group)
+	assert.Equal(t, "zeta", consumeLog.Group)
 	var other map[string]any
 	require.NoError(t, common.UnmarshalJsonStr(consumeLog.Other, &other))
 	assert.Equal(t, true, other[model.ChannelMonitorSmartScheduleProbeLogKey])

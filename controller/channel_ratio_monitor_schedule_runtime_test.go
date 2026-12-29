@@ -56,7 +56,7 @@ func TestProtectChannelSmartScheduleRuntimeFailureIgnoresMinimumSamples(t *testi
 
 	runtimeError := types.NewErrorWithStatusCode(errors.New("上游返回 503"), types.ErrorCodeGetChannelFailed, 503)
 	projectAndProtectChannelSmartScheduleRuntimeFailureForTest(1501, "model-a", runtimeError)
-	assert.Zero(t, service.ChannelRateLimitCooldownUntil(1501, "model-a"))
+	assert.Zero(t, service.ChannelRateLimitCooldownUntilMatchingForGroup(1501, "model-a", "vip"))
 
 	var ability model.Ability
 	require.NoError(t, db.Where(&model.Ability{ChannelId: 1501, Group: "vip", Model: "model-a"}).First(&ability).Error)
@@ -66,7 +66,7 @@ func TestProtectChannelSmartScheduleRuntimeFailureIgnoresMinimumSamples(t *testi
 
 	now := common.GetTimestamp()
 	projectAndProtectChannelSmartScheduleRuntimeFailureForTest(1501, "model-a", runtimeError)
-	assert.Greater(t, service.ChannelRateLimitCooldownUntil(1501, "model-a"), now)
+	assert.Greater(t, service.ChannelRateLimitCooldownUntilMatchingForGroup(1501, "model-a", "vip"), now)
 	require.NoError(t, db.Where(&model.Ability{ChannelId: 1501, Group: "vip", Model: "model-a"}).First(&ability).Error)
 	require.NotNil(t, ability.Priority)
 	assert.Zero(t, *ability.Priority)
@@ -232,7 +232,7 @@ func TestAdaptiveRefreshTreatsLogicalMembersAsOneSharedSubject(t *testing.T) {
 			windowReads[channelId]++
 			return healthyScheduleWindow(now, 100, 0), true, nil
 		},
-		func(context.Context, int, string) (int64, error) { return 0, nil },
+		func(context.Context, int, string, string) (int64, error) { return 0, nil },
 		now,
 		0,
 	)
@@ -452,7 +452,7 @@ func TestAdaptiveRefreshRatioStrategyExploresCheapestHealthyBackupWithoutSampleD
 			}
 			return healthyScheduleWindow(now, 1000, 10), true, nil
 		},
-		func(context.Context, int, string) (int64, error) { return 0, nil },
+		func(context.Context, int, string, string) (int64, error) { return 0, nil },
 		now,
 		0,
 	)
@@ -1443,7 +1443,7 @@ func TestProtectChannelSmartScheduleRuntimeFailureCanDisableBridgeCooldown(t *te
 	runtimeError := types.NewErrorWithStatusCode(errors.New("上游返回 503"), types.ErrorCodeGetChannelFailed, 503)
 	projectAndProtectChannelSmartScheduleRuntimeFailureForTest(1903, "model-a", runtimeError)
 
-	assert.Zero(t, service.ChannelRateLimitCooldownUntil(1903, "model-a"))
+	assert.Zero(t, service.ChannelRateLimitCooldownUntilMatchingForGroup(1903, "model-a", "vip"))
 	var state model.ChannelSmartScheduleRouteState
 	require.NoError(t, db.Where(&model.ChannelSmartScheduleRouteState{
 		ChannelId: 1903, GroupName: "vip", ModelName: "model-a",

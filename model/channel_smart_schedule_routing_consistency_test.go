@@ -159,7 +159,9 @@ func TestSmartScheduleMonitorCoalescesAfterPhysicalCooldownExclusion(t *testing.
 	}
 	channelSmartScheduleRouteCache["vip"]["model-a"][1].priority = 10
 	channelSmartScheduleRouteCache["vip"]["model-a"][1].weight = 100
-	views, err := GetChannelSmartScheduleRouteRuntimeViewsWithContext(context.Background(), routes, map[string][]int{"model-a": {9451}})
+	views, err := GetChannelSmartScheduleRouteRuntimeViewsWithContext(context.Background(), routes, map[ChannelSmartSchedulePoolKey][]int{
+		{Group: "vip", Model: "model-a"}: {9451},
+	})
 	require.NoError(t, err)
 	view := views[channelSmartScheduleRouteKey(9452, "vip", "model-a")]
 	assert.Equal(t, int64(10), view.Priority)
@@ -229,7 +231,9 @@ func TestSmartScheduleTrafficWindowTracksOnlyFirstChoiceDistribution(t *testing.
 	options.CooldownChannelIDs = []int{9451}
 	_, err = GetRandomSatisfiedChannel("vip", "model-a", 0, nil, options)
 	require.NoError(t, err)
-	views, err := GetChannelSmartScheduleRouteRuntimeViewsWithContext(t.Context(), routes, map[string][]int{"model-a": {9451}})
+	views, err := GetChannelSmartScheduleRouteRuntimeViewsWithContext(t.Context(), routes, map[ChannelSmartSchedulePoolKey][]int{
+		{Group: "vip", Model: "model-a"}: {9451},
+	})
 	require.NoError(t, err)
 	assert.NotEqual(t, first.Distribution, alternate.Distribution)
 	assert.Equal(t, views[key].TrafficWindow.Distribution, alternate.Distribution)

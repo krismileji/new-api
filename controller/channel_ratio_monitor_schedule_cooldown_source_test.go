@@ -67,7 +67,7 @@ func TestSmartScheduleCooldownResponseDistinguishesStabilityProtectionFrom429(t 
 				))
 
 				// Both failures must still defer traffic while their respective protection is active.
-				assert.Greater(t, service.ChannelRateLimitCooldownUntilMatching(1904, "model-a"), now)
+				assert.Greater(t, service.ChannelRateLimitCooldownUntilMatchingForGroup(1904, "model-a", "vip"), now)
 				var state model.ChannelSmartScheduleRouteState
 				require.NoError(t, db.Where(&model.ChannelSmartScheduleRouteState{
 					ChannelId: 1904, GroupName: "vip", ModelName: "model-a",

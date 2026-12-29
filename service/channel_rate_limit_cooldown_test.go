@@ -210,12 +210,12 @@ func TestChannelRateLimitCooldownAppliesOnlyToMatchingModelAndPreservesExclusion
 	StartChannelRateLimitCooldown(12, "model-a", 30)
 	StartChannelRateLimitCooldown(13, "model-b", 30)
 
-	options := applyChannelRateLimitCooldowns("model-a", model.ChannelSelectionOptions{
+	options := applyChannelRateLimitCooldownsForGroup("vip", "model-a", model.ChannelSelectionOptions{
 		ExcludedChannelIds: []int{14, 12},
 	})
 	assert.Equal(t, []int{12, 14}, options.ExcludedChannelIds)
 
-	otherModelOptions := applyChannelRateLimitCooldowns("model-c", model.ChannelSelectionOptions{
+	otherModelOptions := applyChannelRateLimitCooldownsForGroup("vip", "model-c", model.ChannelSelectionOptions{
 		ExcludedChannelIds: []int{14},
 	})
 	assert.Equal(t, []int{14}, otherModelOptions.ExcludedChannelIds)
@@ -230,7 +230,7 @@ func TestChannelRateLimitCooldownExpiresAndCannotBeShortened(t *testing.T) {
 	StartChannelRateLimitCooldown(21, "model-a", 10)
 	assert.Equal(t, firstUntil, ChannelRateLimitCooldownUntil(21, "model-a"))
 
-	assert.Empty(t, channelCooldownsForRequest("model-a", common.GetTimestamp()+61).shared)
+	assert.Empty(t, channelCooldownsForRequest("vip", "model-a", common.GetTimestamp()+61).shared)
 }
 
 func TestUpdateChannelRateLimitCooldownAllowsManualPauseAndRouteClear(t *testing.T) {
@@ -253,7 +253,7 @@ func TestUpdateChannelRateLimitCooldownAllowsManualPauseAndRouteClear(t *testing
 	require.NoError(t, err)
 	assert.True(t, paused.Changed)
 	assert.Greater(t, paused.CooldownUntil, common.GetTimestamp())
-	assert.Contains(t, channelCooldownsForRequest("model-manual", common.GetTimestamp()).shared, 31)
+	assert.Contains(t, channelCooldownsForRequest("vip", "model-manual", common.GetTimestamp()).shared, 31)
 
 	cleared, err := UpdateChannelRateLimitCooldown(
 		context.Background(), 31, "model-manual", 0,
@@ -261,7 +261,7 @@ func TestUpdateChannelRateLimitCooldownAllowsManualPauseAndRouteClear(t *testing
 	require.NoError(t, err)
 	assert.True(t, cleared.Changed)
 	assert.Zero(t, cleared.CooldownUntil)
-	assert.NotContains(t, channelCooldownsForRequest("model-manual", common.GetTimestamp()).shared, 31)
+	assert.NotContains(t, channelCooldownsForRequest("vip", "model-manual", common.GetTimestamp()).shared, 31)
 }
 
 func TestChannelRateLimitBypassClearsAndPreventsCooldown(t *testing.T) {
@@ -432,8 +432,8 @@ func TestChannelRateLimitBypassImmediatelyOverridesRemoteCooldown(t *testing.T) 
 	ClearChannelRateLimitBypasses()
 	t.Cleanup(ClearChannelRateLimitBypasses)
 	StartChannelRateLimitCooldown(36, "model-a", 60)
-	require.Equal(t, []int{36}, applyChannelRateLimitCooldowns(
-		"model-a", model.ChannelSelectionOptions{},
+	require.Equal(t, []int{36}, applyChannelRateLimitCooldownsForGroup(
+		"vip", "model-a", model.ChannelSelectionOptions{},
 	).ExcludedChannelIds)
 
 	now := common.GetTimestamp()
@@ -453,8 +453,8 @@ func TestChannelRateLimitBypassImmediatelyOverridesRemoteCooldown(t *testing.T) 
 	channelRateLimitBypassGeneration.Add(1)
 	channelRateLimitBypasses.Unlock()
 
-	assert.Empty(t, applyChannelRateLimitCooldowns(
-		"model-a", model.ChannelSelectionOptions{},
+	assert.Empty(t, applyChannelRateLimitCooldownsForGroup(
+		"vip", "model-a", model.ChannelSelectionOptions{},
 	).ExcludedChannelIds)
 	StartChannelRateLimitCooldown(36, "model-a", 300)
 	assert.Zero(t, ChannelRateLimitCooldownUntilMatching(36, "model-a"))
@@ -536,9 +536,9 @@ func TestChannelRateLimitMonitorSnapshotReadsBypassesOnce(t *testing.T) {
 	view := LoadChannelRateLimitMonitorSnapshot(t.Context())
 	require.NoError(t, common.RDB.ZRem(t.Context(), channelRateLimitBypassRedisKey, "39|model-*").Err())
 	exclusions := view.CooldownExclusions(routes)
-	assert.Empty(t, exclusions["model-a"])
-	assert.Equal(t, []int{40}, exclusions["model-b"])
-	assert.Equal(t, []int{40}, exclusions["model-*"])
+	assert.Empty(t, exclusions[model.ChannelSmartSchedulePoolKey{Model: "model-a"}])
+	assert.Equal(t, []int{40}, exclusions[model.ChannelSmartSchedulePoolKey{Model: "model-b"}])
+	assert.Equal(t, []int{40}, exclusions[model.ChannelSmartSchedulePoolKey{Model: "model-*"}])
 	cooldown, bypass := view.RouteTimes(39, "model-a")
 	assert.Zero(t, cooldown)
 	assert.Equal(t, until, bypass)
@@ -548,7 +548,7 @@ func TestChannelRateLimitMonitorSnapshotReadsBypassesOnce(t *testing.T) {
 	assert.Equal(t, int64(1), hook.calls.Load())
 
 	next := LoadChannelRateLimitMonitorSnapshot(t.Context())
-	assert.Equal(t, []int{39, 40}, next.CooldownExclusions(routes)["model-*"])
+	assert.Equal(t, []int{39, 40}, next.CooldownExclusions(routes)[model.ChannelSmartSchedulePoolKey{Model: "model-*"}])
 	assert.Equal(t, int64(2), hook.calls.Load())
 }
 
@@ -568,9 +568,9 @@ func TestChannelRateLimitBypassReadFailureFailsSafe(t *testing.T) {
 	view := LoadChannelRateLimitMonitorSnapshot(t.Context())
 	cooldown, _ := view.RouteTimes(38, "model-a")
 	assert.Zero(t, cooldown)
-	assert.Empty(t, view.CooldownExclusions([]model.ChannelSmartScheduleRoute{{ChannelId: 38, Model: "model-a"}})["model-a"])
-	assert.Empty(t, applyChannelRateLimitCooldowns(
-		"model-a", model.ChannelSelectionOptions{},
+	assert.Empty(t, view.CooldownExclusions([]model.ChannelSmartScheduleRoute{{ChannelId: 38, Model: "model-a"}})[model.ChannelSmartSchedulePoolKey{Model: "model-a"}])
+	assert.Empty(t, applyChannelRateLimitCooldownsForGroup(
+		"vip", "model-a", model.ChannelSelectionOptions{},
 	).ExcludedChannelIds)
 }
 
@@ -580,20 +580,20 @@ func TestChannelRateLimitCooldownMatchesAndClearsWildcardRoutes(t *testing.T) {
 
 	StartChannelRateLimitCooldown(32, "model-wild-*", 30)
 	StartChannelRateLimitCooldown(32, "model-other", 30)
-	assert.Contains(t, channelCooldownsForRequest("model-wild-v2", common.GetTimestamp()).shared, 32)
+	assert.Contains(t, channelCooldownsForRequest("vip", "model-wild-v2", common.GetTimestamp()).shared, 32)
 	clearedExact, err := ClearChannelRateLimitCooldownRoute(
 		context.Background(), 32, "model-other",
 	)
 	require.NoError(t, err)
 	assert.True(t, clearedExact.Changed)
-	assert.Contains(t, channelCooldownsForRequest("model-wild-v2", common.GetTimestamp()).shared, 32)
+	assert.Contains(t, channelCooldownsForRequest("vip", "model-wild-v2", common.GetTimestamp()).shared, 32)
 
 	cleared, err := ClearChannelRateLimitCooldownRoute(
 		context.Background(), 32, "model-wild-*",
 	)
 	require.NoError(t, err)
 	assert.True(t, cleared.Changed)
-	assert.Empty(t, channelCooldownsForRequest("model-wild-v2", common.GetTimestamp()).shared)
+	assert.Empty(t, channelCooldownsForRequest("vip", "model-wild-v2", common.GetTimestamp()).shared)
 }
 
 func TestPruneExpiredChannelRateLimitCooldownsPublishesBoundedSnapshot(t *testing.T) {
@@ -681,8 +681,8 @@ func TestChannelRateLimitCooldownUsesTheSharedMatchingModelName(t *testing.T) {
 	StartChannelRateLimitCooldown(31, "gemini-2.5-pro-thinking-128", 30)
 
 	assert.Positive(t, ChannelRateLimitCooldownUntil(31, "gemini-2.5-pro-thinking-512"))
-	options := applyChannelRateLimitCooldowns(
-		"gemini-2.5-pro-thinking-1024",
+	options := applyChannelRateLimitCooldownsForGroup(
+		"vip", "gemini-2.5-pro-thinking-1024",
 		model.ChannelSelectionOptions{},
 	)
 	assert.Equal(t, []int{31}, options.ExcludedChannelIds)
@@ -697,14 +697,14 @@ func TestChannelRateLimitCooldownIsSharedAcrossInstances(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return ChannelRateLimitCooldownUntil(41, "model-a") > 0
 	}, 2*time.Second, 10*time.Millisecond)
-	options := applyChannelRateLimitCooldowns("model-a", model.ChannelSelectionOptions{})
+	options := applyChannelRateLimitCooldownsForGroup("vip", "model-a", model.ChannelSelectionOptions{})
 	assert.Equal(t, []int{41}, options.ExcludedChannelIds)
 
 	require.NoError(t, common.RDB.Del(context.Background(), channelRateLimitCooldownRedisKey).Err())
 	require.Eventually(t, func() bool {
 		return ChannelRateLimitCooldownUntil(41, "model-a") == 0
 	}, 2*time.Second, 10*time.Millisecond)
-	assert.Empty(t, applyChannelRateLimitCooldowns("model-a", model.ChannelSelectionOptions{}).ExcludedChannelIds)
+	assert.Empty(t, applyChannelRateLimitCooldownsForGroup("vip", "model-a", model.ChannelSelectionOptions{}).ExcludedChannelIds)
 }
 
 func TestChannelRateLimitCooldownCannotBeShortenedInRedis(t *testing.T) {
@@ -861,8 +861,8 @@ func TestChannelRateLimitCooldownRepairsMismatchedRedisRevision(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return ChannelRateLimitCooldownUntil(47, "model-a") > 0
 	}, 2*time.Second, 10*time.Millisecond)
-	assert.Equal(t, []int{47}, applyChannelRateLimitCooldowns(
-		"model-a", model.ChannelSelectionOptions{},
+	assert.Equal(t, []int{47}, applyChannelRateLimitCooldownsForGroup(
+		"vip", "model-a", model.ChannelSelectionOptions{},
 	).ExcludedChannelIds)
 }
 
@@ -962,13 +962,13 @@ func TestChannelRateLimitCooldownStrictRedisReaderIgnoresLocalSnapshot(t *testin
 	StartChannelRateLimitCooldown(52, "gpt-4o-mini", 60)
 	localUntil := ChannelRateLimitCooldownUntilMatching(52, "gpt-4o*")
 	require.Positive(t, localUntil)
-	strictExactUntil, err := ChannelRateLimitCooldownUntilMatchingFromRedis(
-		context.Background(), 52, "gpt-4o-mini",
+	strictExactUntil, err := ChannelRateLimitCooldownUntilMatchingFromRedisForGroup(
+		context.Background(), 52, "gpt-4o-mini", "vip",
 	)
 	require.NoError(t, err)
 	assert.Equal(t, localUntil, strictExactUntil)
-	strictWildcardUntil, err := ChannelRateLimitCooldownUntilMatchingFromRedis(
-		context.Background(), 52, "gpt-4o*",
+	strictWildcardUntil, err := ChannelRateLimitCooldownUntilMatchingFromRedisForGroup(
+		context.Background(), 52, "gpt-4o*", "vip",
 	)
 	require.NoError(t, err)
 	assert.Equal(t, localUntil, strictWildcardUntil)
@@ -981,8 +981,8 @@ func TestChannelRateLimitCooldownStrictRedisReaderIgnoresLocalSnapshot(t *testin
 		}),
 	).Err())
 
-	strictUntil, err := ChannelRateLimitCooldownUntilMatchingFromRedis(
-		context.Background(), 52, "gpt-4o*",
+	strictUntil, err := ChannelRateLimitCooldownUntilMatchingFromRedisForGroup(
+		context.Background(), 52, "gpt-4o*", "vip",
 	)
 	require.NoError(t, err)
 	assert.Zero(t, strictUntil)
@@ -998,8 +998,8 @@ func TestChannelRateLimitCooldownStrictRedisReaderReturnsReadErrors(t *testing.T
 
 	readErr := errors.New("redis cooldown read failed")
 	common.RDB.AddHook(&channelRateLimitCooldownPipelineErrorHook{err: readErr})
-	_, err = ChannelRateLimitCooldownUntilMatchingFromRedis(
-		context.Background(), 53, "model-a",
+	_, err = ChannelRateLimitCooldownUntilMatchingFromRedisForGroup(
+		context.Background(), 53, "model-a", "vip",
 	)
 	assert.ErrorIs(t, err, readErr)
 }
@@ -1020,8 +1020,8 @@ func TestChannelRateLimitCooldownStrictRedisReaderRequiresRedis(t *testing.T) {
 	})
 
 	assert.Positive(t, ChannelRateLimitCooldownUntilMatching(54, "model-a"))
-	_, err := ChannelRateLimitCooldownUntilMatchingFromRedis(
-		context.Background(), 54, "model-a",
+	_, err := ChannelRateLimitCooldownUntilMatchingFromRedisForGroup(
+		context.Background(), 54, "model-a", "vip",
 	)
 	assert.ErrorIs(t, err, ErrChannelRateLimitCooldownRedisUnavailable)
 }

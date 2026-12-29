@@ -142,7 +142,7 @@ func TestRedisAdaptiveRefreshConfigurationConflictDatabaseMatrix(t *testing.T) {
 			readWindow := func(context.Context, int, string) (service.ChannelMonitorRedisRouteHealthWindow, bool, error) {
 				return healthyScheduleWindow(1750000000, 100, 0), true, nil
 			}
-			readCooldown := func(context.Context, int, string) (int64, error) { return 0, nil }
+			readCooldown := func(context.Context, int, string, string) (int64, error) { return 0, nil }
 			pool := channelSmartScheduleRoutePoolKey{group: "vip", model: "model-a"}
 			t.Run("canceled_event_does_not_advance_state", func(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())

@@ -340,7 +340,7 @@ func refreshChannelSmartScheduleRedisAdaptiveRoute(
 			settings.SmartScheduleControlRevision,
 			model.DB,
 			service.GetChannelMonitorRedisRouteHealthWindow,
-			service.ChannelRateLimitCooldownUntilMatchingFromRedis,
+			service.ChannelRateLimitCooldownUntilMatchingFromRedisForGroup,
 			effectAt,
 			redisEventSequence,
 		)

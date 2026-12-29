@@ -302,7 +302,9 @@ func TestRedisAdaptiveRefreshPropagatesCooldownReadError(t *testing.T) {
 			windowCalled = true
 			return service.ChannelMonitorRedisRouteHealthWindow{}, false, nil
 		},
-		func(context.Context, int, string) (int64, error) {
+		func(_ context.Context, _ int, modelName, group string) (int64, error) {
+			assert.Equal(t, "model-a", modelName)
+			assert.Equal(t, "vip", group)
 			return 0, readErr
 		},
 		common.GetTimestamp(),

@@ -52,11 +52,18 @@ func applyChannelSmartScheduleProbeTestContext(source context.Context, target *g
 }
 
 func isChannelSmartScheduleProbeTest(ctx context.Context) bool {
+	return channelSmartScheduleProbeTestGroup(ctx) != ""
+}
+
+func channelSmartScheduleProbeTestGroup(ctx context.Context) string {
 	if ctx == nil {
-		return false
+		return ""
 	}
-	options, ok := ctx.Value(channelSmartScheduleProbeTestContextKey{}).(channelSmartScheduleProbeTestOptions)
-	return ok && options.Group != "" && options.ScheduledProbe
+	options, _ := ctx.Value(channelSmartScheduleProbeTestContextKey{}).(channelSmartScheduleProbeTestOptions)
+	if !options.ScheduledProbe {
+		return ""
+	}
+	return options.Group
 }
 
 type channelSmartScheduleProbeTaskHandler struct{}
@@ -363,14 +370,9 @@ func runChannelSmartScheduleProbeOnce(
 			result.Skipped++
 			continue
 		}
-		if probe.logicalSnapshot == nil && service.ChannelRateLimitCooldownUntilMatching(
-			probe.identity.ChannelID, probe.requestModel,
-		) > 0 {
-			result.Skipped++
-			continue
-		}
 		eligibleRoutes := make([]model.ChannelSmartScheduleRoute, 0, len(probe.routes))
-		minimumIntervalMinutes := 0
+		lastSampleTime := lastSampleTimeBySubject[key]
+		hasDueRoute := false
 		for _, route := range probe.routes {
 			if route.ChannelStatus != common.ChannelStatusEnabled || !route.Enabled || !route.State.Participates() {
 				continue
@@ -387,17 +389,17 @@ func runChannelSmartScheduleProbeOnce(
 				continue
 			}
 			eligibleRoutes = append(eligibleRoutes, route)
+			// A cooled group cannot shorten another group's probe interval.
+			// All participants are rechecked before sharing the sample.
 			intervalMinutes := policyByGroup[route.Group].ProbeIntervalMinutes
-			if minimumIntervalMinutes == 0 || intervalMinutes < minimumIntervalMinutes {
-				minimumIntervalMinutes = intervalMinutes
+			if hasDueRoute || (lastSampleTime > 0 && now-lastSampleTime < int64(intervalMinutes*60)) {
+				continue
 			}
+			hasDueRoute = service.ChannelRateLimitCooldownUntilMatchingForGroup(
+				route.ChannelId, probe.requestModel, route.Group,
+			) <= 0
 		}
-		if len(eligibleRoutes) == 0 {
-			result.Skipped++
-			continue
-		}
-		lastSampleTime := lastSampleTimeBySubject[key]
-		if lastSampleTime > 0 && now-lastSampleTime < int64(minimumIntervalMinutes*60) {
+		if !hasDueRoute {
 			result.Skipped++
 			continue
 		}
@@ -506,7 +508,7 @@ func runChannelSmartScheduleProbeOnce(
 				)
 				eligible = found && currentRoute.Model == candidateRoute.Model && currentRoute.State.Participates() &&
 					currentRoute.ChannelStatus == common.ChannelStatusEnabled && currentRoute.Enabled &&
-					service.ChannelRateLimitCooldownUntilMatching(currentRoute.ChannelId, item.requestModel) <= 0
+					service.ChannelRateLimitCooldownUntilMatchingForGroup(currentRoute.ChannelId, item.requestModel, currentRoute.Group) <= 0
 			}
 			if eligibilityErr != nil {
 				return result, eligibilityErr
@@ -760,7 +762,7 @@ func channelSmartScheduleProbeEligibility(route model.ChannelSmartScheduleRoute,
 		!channelSmartScheduleProbeRouteEnabled(current.State.StabilityState, policy) {
 		return model.ChannelSmartScheduleRoute{}, nil, channelSmartSchedulePolicy{}, false, nil
 	}
-	if service.ChannelRateLimitCooldownUntilMatching(current.ChannelId, requestModel) > 0 {
+	if service.ChannelRateLimitCooldownUntilMatchingForGroup(current.ChannelId, requestModel, current.Group) > 0 {
 		return model.ChannelSmartScheduleRoute{}, nil, channelSmartSchedulePolicy{}, false, nil
 	}
 	return current, channel, policy, true, nil
