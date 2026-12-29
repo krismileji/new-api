@@ -40,8 +40,13 @@ export function ChannelMonitorProfitOverview(props: {
       <span className='text-muted-foreground text-xs font-normal'>
         扣费 {formatProfitMoney(props.summary?.income_nano_cny)} · 利润率{' '}
         {formatProfitRate(props.summary, props.coverage)}
+        {props.loading ? (
+          <span role='status' className='ms-2 whitespace-nowrap'>
+            正在核对…
+          </span>
+        ) : null}
       </span>
-      {props.failed ? (
+      {!props.loading && props.failed ? (
         <span
           role='status'
           className='text-muted-foreground text-xs font-normal'

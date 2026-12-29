@@ -32,6 +32,7 @@ import { formatChannelMonitorBeijingDate } from '../lib/cost-date'
 import { isChannelMonitorAnalyticsCoverageIncomplete } from '../lib/coverage'
 import { formatChannelMonitorCost } from '../lib/format'
 import { formatProfitMoney, formatProfitRate } from '../lib/profit-format'
+import { refetchChannelMonitorAnalytics } from '../lib/query-options'
 import type { ChannelMonitorSuccessMode } from '../types'
 import type {
   ChannelMonitorAnalyticsChannel,
@@ -545,19 +546,7 @@ function ChannelMonitorAnalyticsPanel(
             onRefresh={async () => {
               setRefreshingProfit(true)
               try {
-                await queryClient.refetchQueries(
-                  {
-                    queryKey: ['channel-monitor', 'analytics'],
-                    type: 'active',
-                    predicate: (query) => {
-                      const metric = (
-                        query.queryKey[2] as ChannelMonitorAnalyticsQuery
-                      )?.metric
-                      return metric === 'profit' || metric === 'overview'
-                    },
-                  },
-                  { cancelRefetch: false }
-                )
+                await refetchChannelMonitorAnalytics(queryClient, 'profit')
               } finally {
                 setRefreshingProfit(false)
               }

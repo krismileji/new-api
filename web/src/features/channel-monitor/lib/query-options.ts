@@ -28,6 +28,7 @@ import type {
   ChannelMonitorPerformanceRangeMinutes,
   ChannelMonitorPerformanceRangeSource,
 } from '../types'
+import type { ChannelMonitorAnalyticsQuery } from '../types-analytics'
 
 export const CHANNEL_MONITOR_MANUAL_REFRESH_QUERY_OPTIONS = {
   retry: false,
@@ -119,7 +120,6 @@ function getChannelMonitorManualRefreshTargets(
     { queryKey: ['channel-monitor-performance'] },
     { queryKey: ['channel-monitor', 'success', 'today'], exact: true },
     { queryKey: CHANNEL_MONITOR_SMART_SCHEDULE_QUERY_KEY },
-    { queryKey: ['channel-monitor', 'analytics'] },
   ]
   if (scope.view === 'status-probe') {
     targets.push({ queryKey: ['channel-monitor', 'status-probe'] })
@@ -138,18 +138,44 @@ function getChannelMonitorManualRefreshTargets(
   return targets
 }
 
+export function refetchChannelMonitorAnalytics(
+  queryClient: QueryClient,
+  scope: 'profit' | 'other'
+) {
+  return queryClient.refetchQueries(
+    {
+      queryKey: ['channel-monitor', 'analytics'],
+      type: 'active',
+      predicate: (query) => {
+        const metric = (query.queryKey[2] as ChannelMonitorAnalyticsQuery)
+          ?.metric
+        const includesProfit = metric === 'profit' || metric === 'overview'
+        return scope === 'profit' ? includesProfit : !includesProfit
+      },
+    },
+    { cancelRefetch: false }
+  )
+}
+
 export async function refetchChannelMonitorQueries(
   queryClient: QueryClient,
-  scope: ChannelMonitorManualRefreshScope
+  scope: ChannelMonitorManualRefreshScope,
+  onDashboardSettled?: () => void
 ) {
-  await Promise.all(
-    getChannelMonitorManualRefreshTargets(scope).map(({ queryKey, exact }) =>
+  const dashboard = getChannelMonitorManualRefreshTargets(scope).map(
+    ({ queryKey, exact }) =>
       queryClient.refetchQueries(
         { queryKey, exact, type: 'active' },
         { cancelRefetch: false }
       )
-    )
   )
+  dashboard.push(refetchChannelMonitorAnalytics(queryClient, 'other'))
+  // The toolbar only waits for live data. An action that changes the data
+  // still needs the full promise to queue a fresh read after this snapshot.
+  await Promise.all([
+    Promise.all(dashboard).finally(onDashboardSettled),
+    refetchChannelMonitorAnalytics(queryClient, 'profit'),
+  ])
 }
 
 export function getChannelMonitorOverviewQueryOptions() {

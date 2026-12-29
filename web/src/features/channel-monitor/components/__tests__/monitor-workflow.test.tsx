@@ -179,6 +179,82 @@ test('分组视图开启截图隐私后收起业务周期卡片和已打开的�
   expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
 })
 
+test('渠道总览刷新完成后可再次刷新，未完成的利润查询不会重复发起', async () => {
+  let releaseOverview!: () => void
+  let releaseProfit!: () => void
+  const overview = new Promise<void>((resolve) => {
+    releaseOverview = resolve
+  })
+  const profit = new Promise<void>((resolve) => {
+    releaseProfit = resolve
+  })
+  let overviewRefreshes = 0
+  let profitRefreshes = 0
+  let refreshing = false
+  api.defaults.adapter = async (config) => {
+    let data: unknown
+    if (config.url === '/api/channel_monitor/') {
+      if (refreshing) {
+        overviewRefreshes++
+        await overview
+      }
+      data = { channels: [], groups: [] }
+    } else if (config.params?.metric === 'profit') {
+      if (refreshing) {
+        profitRefreshes++
+        await profit
+      }
+      data = {
+        items: [],
+        scope_summary: { cost_nano_cny: refreshing ? 2e9 : 1e9 },
+        coverage: { status: 'complete', reasons: [] },
+      }
+    } else {
+      throw new Error('offline')
+    }
+    return {
+      config,
+      status: 200,
+      statusText: 'OK',
+      headers: {},
+      data: { success: true, data },
+    }
+  }
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  render(
+    <QueryClientProvider client={client}>
+      <ChannelMonitor />
+    </QueryClientProvider>
+  )
+  const user = userEvent.setup()
+  await screen.findByText('¥1.0000')
+  const refresh = await screen.findByRole('button', { name: '刷新' })
+  await waitFor(() => expect(refresh).toBeEnabled())
+  refreshing = true
+  try {
+    await user.click(refresh)
+    await waitFor(() => expect(profitRefreshes).toBe(1))
+    expect(overviewRefreshes).toBe(1)
+    expect(refresh).toBeDisabled()
+    expect(refresh).toHaveAttribute('aria-busy', 'true')
+
+    releaseOverview()
+    await waitFor(() => expect(refresh).toBeEnabled())
+    expect(refresh).toHaveAttribute('aria-busy', 'false')
+    expect(screen.getByText('¥1.0000')).toBeVisible()
+    expect(screen.getByText('正在核对…')).toBeVisible()
+    await user.click(refresh)
+    await waitFor(() => expect(overviewRefreshes).toBe(2))
+    await waitFor(() => expect(refresh).toBeEnabled())
+    expect(profitRefreshes).toBe(1)
+  } finally {
+    releaseOverview()
+    releaseProfit()
+  }
+  expect(await screen.findByText('¥2.0000')).toBeVisible()
+  expect(screen.queryByText('正在核对…')).not.toBeInTheDocument()
+})
+
 test('刷新失败保留时间提示，编辑设置不因总览刷新而丢失', async () => {
   let failing = false
   api.defaults.adapter = async (config) => {
@@ -237,6 +313,8 @@ test('刷新失败保留时间提示，编辑设置不因总览刷新而丢失',
     await client.refetchQueries({ queryKey: ['channel-monitor'], exact: true })
   })
   expect(await screen.findByText(/总览刷新失败，当前显示/)).toBeVisible()
-  await act(async () => { await client.refetchQueries({ queryKey: ['channel-monitor-performance'] }) })
+  await act(async () => {
+    await client.refetchQueries({ queryKey: ['channel-monitor-performance'] })
+  })
   expect(await screen.findByText(/性能统计刷新失败，当前显示/)).toBeVisible()
 })

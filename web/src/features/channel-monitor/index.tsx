@@ -588,11 +588,12 @@ function ChannelMonitorContent() {
   }, [queryClient, view])
 
   const refreshChannelMonitor = () => {
-    const refreshScope = getChannelMonitorManualRefreshScopeKey({
+    const scope = {
       view,
       taskHistoryOpen,
       smartScheduleHistoryOpen,
-    })
+    }
+    const refreshScope = getChannelMonitorManualRefreshScopeKey(scope)
     if (
       shouldCoalesceChannelMonitorManualRefresh({
         currentScope: refreshScope,
@@ -604,14 +605,18 @@ function ChannelMonitorContent() {
     }
     manualRefreshScopeRef.current = refreshScope
     setManualRefreshPending(true)
-    const refreshPromise = refetchChannelMonitorQueries(queryClient, {
-      view,
-      taskHistoryOpen,
-      smartScheduleHistoryOpen,
-    }).finally(() => {
-      if (manualRefreshPromiseRef.current !== refreshPromise) return
-      manualRefreshPromiseRef.current = null
-      setManualRefreshPending(false)
+    const refreshPromise = refetchChannelMonitorQueries(
+      queryClient,
+      scope,
+      () => {
+        if (manualRefreshPromiseRef.current !== refreshPromise) return
+        manualRefreshScopeRef.current = null
+        setManualRefreshPending(false)
+      }
+    ).finally(() => {
+      if (manualRefreshPromiseRef.current === refreshPromise) {
+        manualRefreshPromiseRef.current = null
+      }
     })
     manualRefreshPromiseRef.current = refreshPromise
     return refreshPromise
@@ -1154,7 +1159,7 @@ function ChannelMonitorContent() {
                 <ChannelMonitorProfitOverview
                   summary={profitSummary}
                   coverage={profitOverview?.coverage}
-                  loading={profitQuery.isLoading}
+                  loading={profitQuery.isFetching}
                   failed={profitQuery.isError}
                 />
               }

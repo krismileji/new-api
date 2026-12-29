@@ -127,6 +127,20 @@ test('overview shows cost, income and profit from one snapshot and retains it on
   expect(screen.getByRole('status')).toHaveTextContent(
     '刷新失败，显示上次核对结果'
   )
+  view.rerender(
+    <ChannelMonitorProfitOverview summary={summary} loading failed />
+  )
+  expect(screen.getByRole('status')).toHaveTextContent('正在核对')
+  expect(screen.getByText('¥7.0000')).toBeVisible()
+  expect(screen.queryByText(/刷新失败/)).not.toBeInTheDocument()
+  view.rerender(
+    <ChannelMonitorProfitOverview
+      summary={summary}
+      loading={false}
+      failed={false}
+    />
+  )
+  expect(screen.queryByRole('status')).not.toBeInTheDocument()
 })
 
 test('overview does not invent zero cost while the shared snapshot is loading or unavailable', () => {
