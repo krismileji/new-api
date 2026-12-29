@@ -240,6 +240,11 @@ type channelMonitorSettings struct {
 	CostRetentionDays                     int                        `json:"cost_retention_days"`
 	RouteMetricRetentionDays              int                        `json:"route_metric_retention_days"`
 	DurationBucketRetentionDays           int                        `json:"duration_bucket_retention_days"`
+	EventOutboxRetentionDays              int                        `json:"event_outbox_retention_days"`
+	CostOutboxRetentionDays               int                        `json:"cost_outbox_retention_days"`
+	QuotaDataRetentionDays                int                        `json:"quota_data_retention_days"`
+	AuditLogRetentionDays                 int                        `json:"audit_log_retention_days"`
+	SubscriptionPreConsumeRetentionDays   int                        `json:"subscription_pre_consume_retention_days"`
 	DailyMetricRetentionDays              int                        `json:"daily_metric_retention_days"`
 	APIKeyMetricRetentionDays             int                        `json:"api_key_metric_retention_days"`
 	ExecutionDetailRetentionDays          int                        `json:"execution_detail_retention_days"`
@@ -313,6 +318,11 @@ type channelMonitorSettingsUpdateRequest struct {
 	CostRetentionDays                     *int                        `json:"cost_retention_days"`
 	RouteMetricRetentionDays              *int                        `json:"route_metric_retention_days"`
 	DurationBucketRetentionDays           *int                        `json:"duration_bucket_retention_days"`
+	EventOutboxRetentionDays              *int                        `json:"event_outbox_retention_days"`
+	CostOutboxRetentionDays               *int                        `json:"cost_outbox_retention_days"`
+	QuotaDataRetentionDays                *int                        `json:"quota_data_retention_days"`
+	AuditLogRetentionDays                 *int                        `json:"audit_log_retention_days"`
+	SubscriptionPreConsumeRetentionDays   *int                        `json:"subscription_pre_consume_retention_days"`
 	DailyMetricRetentionDays              *int                        `json:"daily_metric_retention_days"`
 	APIKeyMetricRetentionDays             *int                        `json:"api_key_metric_retention_days"`
 	ExecutionDetailRetentionDays          *int                        `json:"execution_detail_retention_days"`
@@ -399,6 +409,11 @@ func loadChannelMonitorSettings(ctx context.Context) (channelMonitorSettings, er
 		channelMonitorCostRetentionDaysOption,
 		channelMonitorRouteMetricRetentionDaysOption,
 		channelMonitorDurationBucketRetentionDaysOption,
+		model.MonitorEventRetention.Key,
+		model.CostEventRetention.Key,
+		model.QuotaDataRetention.Key,
+		model.AuditLogRetention.Key,
+		model.SubscriptionPreConsumeRetention.Key,
 		channelMonitorDailyMetricRetentionDaysOption,
 		channelMonitorAPIKeyMetricRetentionDaysOption,
 		channelMonitorExecutionDetailRetentionDaysOption,
@@ -473,6 +488,12 @@ func parseChannelConcurrencyWaitSeconds(raw string) int {
 }
 
 func channelMonitorSettingsFromOptions(options map[string]string) channelMonitorSettings {
+	retentionDays := func(policy model.RetentionPolicy) int {
+		if days, err := policy.Parse(options[policy.Key]); err == nil {
+			return days
+		}
+		return policy.DefaultDays
+	}
 	rawInterval := options[channelMonitorAutoUpdateIntervalOption]
 	rawRetryCount := options[channelMonitorAutoUpdateRetryCountOption]
 	rawRetryDelaySeconds := options[channelMonitorAutoUpdateRetryDelaySecondsOption]
@@ -709,6 +730,11 @@ func channelMonitorSettingsFromOptions(options map[string]string) channelMonitor
 		CostRetentionDays:                     costRetentionDays,
 		RouteMetricRetentionDays:              routeMetricRetentionDays,
 		DurationBucketRetentionDays:           durationBucketRetentionDays,
+		EventOutboxRetentionDays:              retentionDays(model.MonitorEventRetention),
+		CostOutboxRetentionDays:               retentionDays(model.CostEventRetention),
+		QuotaDataRetentionDays:                retentionDays(model.QuotaDataRetention),
+		AuditLogRetentionDays:                 retentionDays(model.AuditLogRetention),
+		SubscriptionPreConsumeRetentionDays:   retentionDays(model.SubscriptionPreConsumeRetention),
 		DailyMetricRetentionDays:              dailyMetricRetentionDays,
 		APIKeyMetricRetentionDays:             apiKeyMetricRetentionDays,
 		ExecutionDetailRetentionDays:          executionDetailRetentionDays,
@@ -1052,6 +1078,11 @@ func UpdateChannelMonitorSettings(c *gin.Context) {
 		request.CostRetentionDays == nil &&
 		request.RouteMetricRetentionDays == nil &&
 		request.DurationBucketRetentionDays == nil &&
+		request.EventOutboxRetentionDays == nil &&
+		request.CostOutboxRetentionDays == nil &&
+		request.QuotaDataRetentionDays == nil &&
+		request.AuditLogRetentionDays == nil &&
+		request.SubscriptionPreConsumeRetentionDays == nil &&
 		request.DailyMetricRetentionDays == nil &&
 		request.APIKeyMetricRetentionDays == nil &&
 		request.ExecutionDetailRetentionDays == nil &&
@@ -1323,6 +1354,21 @@ func UpdateChannelMonitorSettings(c *gin.Context) {
 			"message": "延迟分桶保留天数必须在 1 到 3650 天之间",
 		})
 		return
+	}
+	if request.EventOutboxRetentionDays != nil {
+		values[model.MonitorEventRetention.Key] = strconv.Itoa(*request.EventOutboxRetentionDays)
+	}
+	if request.CostOutboxRetentionDays != nil {
+		values[model.CostEventRetention.Key] = strconv.Itoa(*request.CostOutboxRetentionDays)
+	}
+	if request.QuotaDataRetentionDays != nil {
+		values[model.QuotaDataRetention.Key] = strconv.Itoa(*request.QuotaDataRetentionDays)
+	}
+	if request.AuditLogRetentionDays != nil {
+		values[model.AuditLogRetention.Key] = strconv.Itoa(*request.AuditLogRetentionDays)
+	}
+	if request.SubscriptionPreConsumeRetentionDays != nil {
+		values[model.SubscriptionPreConsumeRetention.Key] = strconv.Itoa(*request.SubscriptionPreConsumeRetentionDays)
 	}
 	if request.DailyMetricRetentionDays != nil && (*request.DailyMetricRetentionDays < model.ChannelMonitorDailyMetricMinRetentionDays ||
 		*request.DailyMetricRetentionDays > maxChannelMonitorCostRetentionDays) {
@@ -1857,6 +1903,11 @@ func UpdateChannelMonitorSettings(c *gin.Context) {
 		"cost_retention_days":                        settings.CostRetentionDays,
 		"route_metric_retention_days":                settings.RouteMetricRetentionDays,
 		"duration_bucket_retention_days":             settings.DurationBucketRetentionDays,
+		"event_outbox_retention_days":                settings.EventOutboxRetentionDays,
+		"cost_outbox_retention_days":                 settings.CostOutboxRetentionDays,
+		"quota_data_retention_days":                  settings.QuotaDataRetentionDays,
+		"audit_log_retention_days":                   settings.AuditLogRetentionDays,
+		"subscription_pre_consume_retention_days":    settings.SubscriptionPreConsumeRetentionDays,
 		"daily_metric_retention_days":                settings.DailyMetricRetentionDays,
 		"api_key_metric_retention_days":              settings.APIKeyMetricRetentionDays,
 		"execution_detail_retention_days":            settings.ExecutionDetailRetentionDays,
@@ -1969,6 +2020,24 @@ func validateChannelMonitorRetentionRequest(request channelMonitorSettingsUpdate
 	if err := validateDays(request.DurationBucketRetentionDays, minChannelMonitorCostRetentionDays,
 		maxChannelMonitorCostRetentionDays, "延迟分桶保留天数必须在 1 到 3650 天之间"); err != nil {
 		return err
+	}
+	if request.EventOutboxRetentionDays != nil && !model.MonitorEventRetention.Valid(*request.EventOutboxRetentionDays) {
+		return errors.New("已投递监控事件保留天数必须为 3 到 3650 天")
+	}
+	if request.CostOutboxRetentionDays != nil && !model.CostEventRetention.Valid(*request.CostOutboxRetentionDays) {
+		return errors.New("已处理成本事件保留天数必须为 7 到 3650 天")
+	}
+	if request.QuotaDataRetentionDays != nil && !model.QuotaDataRetention.Valid(*request.QuotaDataRetentionDays) {
+		return errors.New("用量报表保留天数必须为 0 到 3650 天")
+	}
+	if request.AuditLogRetentionDays != nil && !model.AuditLogRetention.Valid(*request.AuditLogRetentionDays) {
+		return errors.New("审计日志保留天数必须为 0 或 90 到 3650 天")
+	}
+	if request.SubscriptionPreConsumeRetentionDays != nil && !model.SubscriptionPreConsumeRetention.Valid(*request.SubscriptionPreConsumeRetentionDays) {
+		return errors.New("订阅预扣记录保留天数必须为 7 到 3650 天")
+	}
+	if request.AuditLogRetentionDays != nil && *request.AuditLogRetentionDays > 0 && common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+		return errors.New("ClickHouse 审计日志不支持按行清理")
 	}
 	if err := validateDays(request.DailyMetricRetentionDays, model.ChannelMonitorDailyMetricMinRetentionDays,
 		maxChannelMonitorCostRetentionDays, "业务日统计保留天数必须在 2 到 3650 天之间"); err != nil {

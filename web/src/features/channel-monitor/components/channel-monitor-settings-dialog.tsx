@@ -24,6 +24,7 @@ import { useState } from 'react'
 import { useForm, type Resolver, type UseFormReturn } from 'react-hook-form'
 import { toast } from 'sonner'
 
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import {
   sideDrawerContentClassName,
   sideDrawerFooterClassName,
@@ -31,6 +32,7 @@ import {
   sideDrawerHeaderClassName,
 } from '@/components/drawer-layout'
 import { JsonEditor } from '@/components/json-editor'
+import { Accordion } from '@/components/ui/accordion'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import {
@@ -69,6 +71,7 @@ import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
 import { LogicalGroupsPanel } from '@/features/channels/components/dialogs/logical-groups-dialog'
+import { SettingsAccordion } from '@/features/system-settings/components/settings-accordion'
 import {
   ADMIN_PERMISSION_ACTIONS,
   ADMIN_PERMISSION_RESOURCES,
@@ -85,6 +88,7 @@ import {
 } from '../lib/query-options'
 import {
   createChannelMonitorSettingsSchema,
+  DEFAULT_HISTORY_RETENTION,
   DEFAULT_AUTO_DISABLE_FAILURE_ROUNDS,
   MAX_AUTO_DISABLE_FAILURE_ROUNDS,
   DEFAULT_AUTO_UPDATE_CONSECUTIVE_FAILURE_LIMIT,
@@ -192,6 +196,11 @@ type ChannelMonitorRetentionFieldName =
   | 'costRetentionDays'
   | 'routeMetricRetentionDays'
   | 'durationBucketRetentionDays'
+  | 'eventOutboxRetentionDays'
+  | 'costOutboxRetentionDays'
+  | 'quotaDataRetentionDays'
+  | 'auditLogRetentionDays'
+  | 'subscriptionPreConsumeRetentionDays'
   | 'dailyMetricRetentionDays'
   | 'apiKeyMetricRetentionDays'
   | 'executionDetailRetentionDays'
@@ -315,7 +324,7 @@ export function ChannelMonitorCostRetentionField(props: {
       form={props.form}
       name='costRetentionDays'
       label='日成本保留天数'
-      description='按天保留渠道和 API Key 的成本聚合记录；过期记录会被自动删除，不影响官方 logs 日志。'
+      description='按北京时间保留日成本、成本明细、已结算收入及已完成且对账一致的回填记录。未完成结算的收入继续保留。'
     />
   )
 }
@@ -336,112 +345,6 @@ export function ChannelMonitorRetentionFields(props: {
           />
         </div>
       </div>
-      <div className='grid gap-4 sm:grid-cols-2 lg:grid-cols-3'>
-        <ChannelMonitorCostRetentionField form={props.form} />
-        <ChannelMonitorRetentionDayField
-          form={props.form}
-          name='routeMetricRetentionDays'
-          label='路由分钟指标保留天数'
-          description='保留路由维度的分钟成功、失败、缓存和请求统计；智能调度使用的最长窗口会额外保护这段数据。'
-          min={MIN_CHANNEL_MONITOR_ROUTE_METRIC_RETENTION_DAYS}
-          max={MAX_CHANNEL_MONITOR_ROUTE_METRIC_RETENTION_DAYS}
-        />
-        <ChannelMonitorRetentionDayField
-          form={props.form}
-          name='durationBucketRetentionDays'
-          label='延迟分桶保留天数'
-          description='保留首字延迟分布的分桶统计，用于观察延迟趋势；智能调度使用的最长窗口会额外保护这段数据。'
-          min={MIN_CHANNEL_MONITOR_DURATION_BUCKET_RETENTION_DAYS}
-          max={MAX_CHANNEL_MONITOR_DURATION_BUCKET_RETENTION_DAYS}
-        />
-        <ChannelMonitorRetentionDayField
-          form={props.form}
-          name='dailyMetricRetentionDays'
-          label='业务日统计保留天数'
-          description='保留业务请求的成功率、性能与缓存日汇总，包含分组缓存率历史。按北京时间整日清理，至少保留今天和昨天；已清理的数据无法恢复。'
-          min={2}
-          max={MAX_CHANNEL_MONITOR_COST_RETENTION_DAYS}
-        />
-        <ChannelMonitorRetentionDayField
-          form={props.form}
-          name='apiKeyMetricRetentionDays'
-          label='API Key 分钟指标保留天数'
-          description='保留 API Key 维度的分钟成功、失败、缓存和 token 统计；只影响聚合指标，不影响请求日志。'
-          min={MIN_CHANNEL_MONITOR_API_KEY_METRIC_RETENTION_DAYS}
-          max={MAX_CHANNEL_MONITOR_API_KEY_METRIC_RETENTION_DAYS}
-        />
-        <ChannelMonitorRetentionDayField
-          form={props.form}
-          name='executionDetailRetentionDays'
-          label='调度执行明细保留天数'
-          description='保留智能调度每次执行的渠道评分、采样数据和最终决策，过期后删除完整明细。'
-        />
-        <ChannelMonitorRetentionDayField
-          form={props.form}
-          name='taskRetentionDays'
-          label='未分类监控任务保留天数（兼容）'
-          description='仅用于兼容旧版本选项的兜底配置：只有 system_tasks.type 没有独立保留配置时才使用它；当前已列出的渠道监控任务都有各自的保留天数。'
-        />
-        <ChannelMonitorRetentionDayField
-          form={props.form}
-          name='ratioMonitorTaskRetentionDays'
-          label='渠道比例监控任务保留天数'
-          description='保留 channel_ratio_monitor 类型的系统任务记录；任务结束并超过天数后，任务及其关联明细会被删除。'
-        />
-        <ChannelMonitorRetentionDayField
-          form={props.form}
-          name='smartScheduleTaskRetentionDays'
-          label='智能调度任务保留天数'
-          description='保留 channel_smart_schedule 类型的自动调度任务记录；只清理已结束且超过保留期的历史任务。'
-        />
-        <ChannelMonitorRetentionDayField
-          form={props.form}
-          name='smartScheduleProbeTaskRetentionDays'
-          label='智能调度探测任务保留天数'
-          description='保留 channel_smart_schedule_probe 类型的探测任务记录；只清理已结束且超过保留期的历史任务。'
-        />
-        <ChannelMonitorRetentionDayField
-          form={props.form}
-          name='cleanupTaskRetentionDays'
-          label='清理任务保留天数'
-          description='保留 channel_monitor_cost_retention 清理任务本身的执行记录；不会改变清理周期或清理范围。'
-        />
-        <ChannelMonitorRetentionDayField
-          form={props.form}
-          name='channelTestTaskRetentionDays'
-          label='渠道测试任务保留天数'
-          description='保留 channel_test 类型的渠道测试任务记录；只清理已结束且超过保留期的历史任务。'
-          min={MIN_CHANNEL_MONITOR_CHANNEL_TEST_TASK_RETENTION_DAYS}
-          max={MAX_CHANNEL_MONITOR_CHANNEL_TEST_TASK_RETENTION_DAYS}
-        />
-        <ChannelMonitorRetentionDayField
-          form={props.form}
-          name='modelUpdateTaskRetentionDays'
-          label='模型更新任务保留天数'
-          description='保留 model_update 类型的上游模型更新任务记录；只清理已结束且超过保留期的历史任务。'
-          min={MIN_CHANNEL_MONITOR_MODEL_UPDATE_TASK_RETENTION_DAYS}
-          max={MAX_CHANNEL_MONITOR_MODEL_UPDATE_TASK_RETENTION_DAYS}
-        />
-        <ChannelMonitorRetentionDayField
-          form={props.form}
-          name='ratioHistoryRetentionDays'
-          label='倍率历史保留天数'
-          description='保留渠道成本倍率的变更历史，用于追溯倍率何时被调整；超过保留期的历史变更会被删除。'
-        />
-        <ChannelMonitorRetentionDayField
-          form={props.form}
-          name='statusProbeHistoryRetentionDays'
-          label='状态探测记录保留天数'
-          description='保留渠道状态探测的执行记录，用于查看探测结果和失败原因；允许范围最多 90 天。'
-          max={MAX_CHANNEL_MONITOR_STATUS_PROBE_HISTORY_RETENTION_DAYS}
-        />
-        <ChannelMonitorRetentionDayField
-          form={props.form}
-          name='groupMonitorRetentionDays'
-          label='分组监控记录保留天数'
-          description='保留分组监控每次执行的记录，用于查看分组状态变化和探测结果。'
-        />
-      </div>
       <FormField
         control={props.form.control}
         name='cleanupEnabled'
@@ -452,7 +355,7 @@ export function ChannelMonitorRetentionFields(props: {
                 <FormLabel>启用自动清理</FormLabel>
                 <ChannelMonitorFieldInfo
                   label='启用自动清理'
-                  description='开启后按上面的保留天数定期清理历史数据；关闭后不会创建或续排清理任务，已经排队的清理任务会直接结束。'
+                  description='关闭后停止新建和续排监控清理任务。成本事件、订阅预扣记录和全局系统任务由独立任务维护。'
                 />
               </div>
             </div>
@@ -466,57 +369,225 @@ export function ChannelMonitorRetentionFields(props: {
           </FormItem>
         )}
       />
-      <div className='space-y-3' aria-labelledby='channel-monitor-cleanup'>
-        <div className='space-y-1'>
-          <div className='flex items-center gap-1'>
-            <h4 id='channel-monitor-cleanup' className='text-sm font-medium'>
-              高级清理设置
-            </h4>
-            <ChannelMonitorFieldInfo
-              label='高级清理设置'
-              description='控制单轮删除压力与未完成清理的续跑速度。'
+
+      <p className='text-muted-foreground text-sm'>
+        消费日志（logs）只支持手动清理。用量报表填 0 可永久保留。
+      </p>
+      <div className='grid gap-4 sm:grid-cols-2'>
+        <ChannelMonitorCostRetentionField form={props.form} />
+        <ChannelMonitorRetentionDayField
+          form={props.form}
+          name='dailyMetricRetentionDays'
+          label='业务日统计保留天数'
+          description='按北京时间保留日汇总、分组缓存率及已完成或跳过的请求统计快照。至少保留今天和昨天。'
+          min={2}
+          max={MAX_CHANNEL_MONITOR_COST_RETENTION_DAYS}
+        />
+        <ChannelMonitorRetentionDayField
+          form={props.form}
+          name='eventOutboxRetentionDays'
+          label='已投递监控事件'
+          description='按投递完成时间保留，至少 3 天。待投递、重试中和仍被占用的事件不会清理。'
+          min={3}
+        />
+        <ChannelMonitorRetentionDayField
+          form={props.form}
+          name='quotaDataRetentionDays'
+          label='用量报表'
+          description='影响全站用量趋势、排名和流量图。填 0 永久保留，不影响余额和消费日志。'
+          min={0}
+        />
+      </div>
+
+      <Accordion className='rounded-lg border px-3' multiple>
+        <SettingsAccordion
+          value='metrics'
+          title='分钟指标与探测历史'
+          keepMounted
+        >
+          <div className='grid gap-4 sm:grid-cols-2'>
+            <ChannelMonitorRetentionDayField
+              form={props.form}
+              name='routeMetricRetentionDays'
+              label='路由分钟指标保留天数'
+              description='保留路由维度的分钟成功、失败、缓存和请求统计；智能调度使用的最长窗口会额外保护这段数据。'
+              min={MIN_CHANNEL_MONITOR_ROUTE_METRIC_RETENTION_DAYS}
+              max={MAX_CHANNEL_MONITOR_ROUTE_METRIC_RETENTION_DAYS}
+            />
+            <ChannelMonitorRetentionDayField
+              form={props.form}
+              name='durationBucketRetentionDays'
+              label='延迟分桶保留天数'
+              description='保留首字延迟分布的分桶统计，用于观察延迟趋势；智能调度使用的最长窗口会额外保护这段数据。'
+              min={MIN_CHANNEL_MONITOR_DURATION_BUCKET_RETENTION_DAYS}
+              max={MAX_CHANNEL_MONITOR_DURATION_BUCKET_RETENTION_DAYS}
+            />
+            <ChannelMonitorRetentionDayField
+              form={props.form}
+              name='apiKeyMetricRetentionDays'
+              label='API Key 分钟指标保留天数'
+              description='保留 API Key 维度的分钟成功、失败、缓存和 token 统计；只影响聚合指标，不影响请求日志。'
+              min={MIN_CHANNEL_MONITOR_API_KEY_METRIC_RETENTION_DAYS}
+              max={MAX_CHANNEL_MONITOR_API_KEY_METRIC_RETENTION_DAYS}
+            />
+            <ChannelMonitorRetentionDayField
+              form={props.form}
+              name='statusProbeHistoryRetentionDays'
+              label='状态探测记录保留天数'
+              description='保留渠道状态探测的执行记录，用于查看探测结果和失败原因；允许范围最多 90 天。'
+              max={MAX_CHANNEL_MONITOR_STATUS_PROBE_HISTORY_RETENTION_DAYS}
+            />
+            <ChannelMonitorRetentionDayField
+              form={props.form}
+              name='groupMonitorRetentionDays'
+              label='分组监控记录保留天数'
+              description='保留分组监控每次执行的记录，用于查看分组状态变化和探测结果。'
+            />
+            <ChannelMonitorRetentionDayField
+              form={props.form}
+              name='ratioHistoryRetentionDays'
+              label='倍率历史保留天数'
+              description='保留渠道成本倍率的变更历史，用于追溯倍率何时被调整；超过保留期的历史变更会被删除。'
             />
           </div>
-        </div>
-        <div className='grid gap-4 sm:grid-cols-2 lg:grid-cols-4'>
-          <ChannelMonitorNumberField
-            form={props.form}
-            name='cleanupBatchSize'
-            label='单批删除数'
-            description='每次删除操作最多处理的记录数；数值越大清理越快，但单次数据库压力也越高。'
-            min={MIN_CHANNEL_MONITOR_CLEANUP_BATCH_SIZE}
-            max={MAX_CHANNEL_MONITOR_CLEANUP_BATCH_SIZE}
-            unit='条'
-          />
-          <ChannelMonitorNumberField
-            form={props.form}
-            name='cleanupBudgetSeconds'
-            label='单轮清理预算'
-            description='单次清理任务最多运行的时间；超出预算会标记未完成，并按续跑间隔继续清理。'
-            min={MIN_CHANNEL_MONITOR_CLEANUP_BUDGET_SECONDS}
-            max={MAX_CHANNEL_MONITOR_CLEANUP_BUDGET_SECONDS}
-            unit='秒'
-          />
-          <ChannelMonitorNumberField
-            form={props.form}
-            name='cleanupIntervalMinutes'
-            label='清理周期'
-            description='自动清理任务的调度间隔；它只控制清理任务频率，不影响渠道监控每分钟执行。保存后从下一次调度周期开始生效。'
-            min={MIN_CHANNEL_MONITOR_CLEANUP_INTERVAL_MINUTES}
-            max={MAX_CHANNEL_MONITOR_CLEANUP_INTERVAL_MINUTES}
-            unit='分钟'
-          />
-          <ChannelMonitorNumberField
-            form={props.form}
-            name='cleanupContinuationSeconds'
-            label='续跑间隔'
-            description='单轮清理因预算不足未完成时，等待多长时间再续跑；不会改变数据的保留天数。'
-            min={MIN_CHANNEL_MONITOR_CLEANUP_CONTINUATION_SECONDS}
-            max={MAX_CHANNEL_MONITOR_CLEANUP_CONTINUATION_SECONDS}
-            unit='秒'
-          />
-        </div>
-      </div>
+        </SettingsAccordion>
+        <SettingsAccordion value='tasks' title='调度明细与任务历史' keepMounted>
+          <p className='text-muted-foreground text-sm'>
+            全局系统任务也会清理历史记录。两种规则都适用时，记录可能按较短的周期删除。
+          </p>
+          <div className='grid gap-4 sm:grid-cols-2'>
+            <ChannelMonitorRetentionDayField
+              form={props.form}
+              name='executionDetailRetentionDays'
+              label='调度执行明细保留天数'
+              description='保留智能调度每次执行的渠道评分、采样数据和最终决策，过期后删除完整明细。'
+            />
+            <ChannelMonitorRetentionDayField
+              form={props.form}
+              name='smartScheduleTaskRetentionDays'
+              label='智能调度任务保留天数'
+              description='保留 channel_smart_schedule 类型的自动调度任务记录；只清理已结束且超过保留期的历史任务。'
+            />
+            <ChannelMonitorRetentionDayField
+              form={props.form}
+              name='smartScheduleProbeTaskRetentionDays'
+              label='智能调度探测任务保留天数'
+              description='保留 channel_smart_schedule_probe 类型的探测任务记录；只清理已结束且超过保留期的历史任务。'
+            />
+            <ChannelMonitorRetentionDayField
+              form={props.form}
+              name='ratioMonitorTaskRetentionDays'
+              label='渠道比例监控任务保留天数'
+              description='保留 channel_ratio_monitor 类型的系统任务记录；任务结束并超过天数后，任务及其关联明细会被删除。'
+            />
+            <ChannelMonitorRetentionDayField
+              form={props.form}
+              name='cleanupTaskRetentionDays'
+              label='清理任务保留天数'
+              description='保留 channel_monitor_cost_retention 清理任务本身的执行记录；不会改变清理周期或清理范围。'
+            />
+            <ChannelMonitorRetentionDayField
+              form={props.form}
+              name='channelTestTaskRetentionDays'
+              label='渠道测试任务保留天数'
+              description='保留 channel_test 类型的渠道测试任务记录；只清理已结束且超过保留期的历史任务。'
+              min={MIN_CHANNEL_MONITOR_CHANNEL_TEST_TASK_RETENTION_DAYS}
+              max={MAX_CHANNEL_MONITOR_CHANNEL_TEST_TASK_RETENTION_DAYS}
+            />
+            <ChannelMonitorRetentionDayField
+              form={props.form}
+              name='modelUpdateTaskRetentionDays'
+              label='模型更新任务保留天数'
+              description='保留 model_update 类型的上游模型更新任务记录；只清理已结束且超过保留期的历史任务。'
+              min={MIN_CHANNEL_MONITOR_MODEL_UPDATE_TASK_RETENTION_DAYS}
+              max={MAX_CHANNEL_MONITOR_MODEL_UPDATE_TASK_RETENTION_DAYS}
+            />
+            <ChannelMonitorRetentionDayField
+              form={props.form}
+              name='taskRetentionDays'
+              label='未分类监控任务保留天数（兼容）'
+              description='仅用于兼容旧版本选项的兜底配置：只有 system_tasks.type 没有独立保留配置时才使用它；当前已列出的渠道监控任务都有各自的保留天数。'
+            />
+          </div>
+        </SettingsAccordion>
+        <SettingsAccordion value='audit' title='全站审计日志' keepMounted>
+          <p className='text-muted-foreground text-sm'>
+            默认永久保留（0）。开启后保留 90 到 3650
+            天。删除后无法在面板中找回。
+          </p>
+          <div className='grid gap-4 sm:grid-cols-2'>
+            <ChannelMonitorRetentionDayField
+              form={props.form}
+              name='auditLogRetentionDays'
+              label='审计日志'
+              description='填 0 永久保留。开启后至少保留 90 天，影响登录、安全和管理员操作等审计历史。'
+              min={0}
+            />
+          </div>
+        </SettingsAccordion>
+        <SettingsAccordion value='workers' title='独立维护任务' keepMounted>
+          <p className='text-muted-foreground text-sm'>
+            这两项始终由各自的后台任务清理，不受上方开关控制。缩短保留时间会缩短去重窗口。
+          </p>
+          <div className='grid gap-4 sm:grid-cols-2'>
+            <ChannelMonitorRetentionDayField
+              form={props.form}
+              name='costOutboxRetentionDays'
+              label='已处理成本事件'
+              description='从处理完成起计算，至少 7 天。仍用于收入归属的事件继续保留。缩短周期会缩短重复事件的识别窗口。'
+              min={7}
+            />
+            <ChannelMonitorRetentionDayField
+              form={props.form}
+              name='subscriptionPreConsumeRetentionDays'
+              label='订阅预扣记录'
+              description='按最后更新时间计算，至少保留 7 天，供重复请求识别与退款核对。'
+              min={7}
+            />
+          </div>
+        </SettingsAccordion>
+
+        <SettingsAccordion value='cleanup' title='高级清理设置' keepMounted>
+          <div className='grid gap-4 sm:grid-cols-2 lg:grid-cols-4'>
+            <ChannelMonitorNumberField
+              form={props.form}
+              name='cleanupBatchSize'
+              label='单批删除数'
+              description='每次删除操作最多处理的记录数；数值越大清理越快，但单次数据库压力也越高。'
+              min={MIN_CHANNEL_MONITOR_CLEANUP_BATCH_SIZE}
+              max={MAX_CHANNEL_MONITOR_CLEANUP_BATCH_SIZE}
+              unit='条'
+            />
+            <ChannelMonitorNumberField
+              form={props.form}
+              name='cleanupBudgetSeconds'
+              label='单轮清理预算'
+              description='单次清理任务最多运行的时间；超出预算会标记未完成，并按续跑间隔继续清理。'
+              min={MIN_CHANNEL_MONITOR_CLEANUP_BUDGET_SECONDS}
+              max={MAX_CHANNEL_MONITOR_CLEANUP_BUDGET_SECONDS}
+              unit='秒'
+            />
+            <ChannelMonitorNumberField
+              form={props.form}
+              name='cleanupIntervalMinutes'
+              label='清理周期'
+              description='自动清理任务的调度间隔；它只控制清理任务频率，不影响渠道监控每分钟执行。保存后从下一次调度周期开始生效。'
+              min={MIN_CHANNEL_MONITOR_CLEANUP_INTERVAL_MINUTES}
+              max={MAX_CHANNEL_MONITOR_CLEANUP_INTERVAL_MINUTES}
+              unit='分钟'
+            />
+            <ChannelMonitorNumberField
+              form={props.form}
+              name='cleanupContinuationSeconds'
+              label='续跑间隔'
+              description='单轮清理因预算不足未完成时，等待多长时间再续跑；不会改变数据的保留天数。'
+              min={MIN_CHANNEL_MONITOR_CLEANUP_CONTINUATION_SECONDS}
+              max={MAX_CHANNEL_MONITOR_CLEANUP_CONTINUATION_SECONDS}
+              unit='秒'
+            />
+          </div>
+        </SettingsAccordion>
+      </Accordion>
     </section>
   )
 }
@@ -828,6 +899,21 @@ function ChannelMonitorSettingsForm(props: ChannelMonitorSettingsFormProps) {
       routeMetricRetentionDays: props.settings.route_metric_retention_days,
       durationBucketRetentionDays:
         props.settings.duration_bucket_retention_days,
+      eventOutboxRetentionDays:
+        props.settings.event_outbox_retention_days ??
+        DEFAULT_HISTORY_RETENTION.event_outbox_retention_days,
+      costOutboxRetentionDays:
+        props.settings.cost_outbox_retention_days ??
+        DEFAULT_HISTORY_RETENTION.cost_outbox_retention_days,
+      quotaDataRetentionDays:
+        props.settings.quota_data_retention_days ??
+        DEFAULT_HISTORY_RETENTION.quota_data_retention_days,
+      auditLogRetentionDays:
+        props.settings.audit_log_retention_days ??
+        DEFAULT_HISTORY_RETENTION.audit_log_retention_days,
+      subscriptionPreConsumeRetentionDays:
+        props.settings.subscription_pre_consume_retention_days ??
+        DEFAULT_HISTORY_RETENTION.subscription_pre_consume_retention_days,
       dailyMetricRetentionDays:
         props.settings.daily_metric_retention_days ?? 30,
       apiKeyMetricRetentionDays: props.settings.api_key_metric_retention_days,
@@ -965,16 +1051,52 @@ function ChannelMonitorSettingsForm(props: ChannelMonitorSettingsFormProps) {
       props.onOpenChange(false)
     },
   })
-  const handleSubmit = form.handleSubmit((values) => {
-    if (staleDraft || mutation.isPending) return
-    mutation.mutate(
-      createChannelMonitorSettingsUpdatePayload(
+  const [pendingRetention, setPendingRetention] =
+    useState<Partial<ChannelMonitorSettings> | null>(null)
+  const handleSubmit = form.handleSubmit(
+    (values) => {
+      if (staleDraft || mutation.isPending) return
+      const payload = createChannelMonitorSettingsUpdatePayload(
         props.mode,
         values,
         draftRevision
       )
-    )
-  })
+      const shortensHistory = Object.entries(payload).some(([key, days]) => {
+        if (
+          !key.endsWith('_retention_days') ||
+          typeof days !== 'number' ||
+          days === 0
+        ) {
+          return false
+        }
+        const previous = props.settings[key as keyof ChannelMonitorSettings]
+        return (
+          typeof previous === 'number' && (previous === 0 || days < previous)
+        )
+      })
+      if (
+        shortensHistory ||
+        (payload.cleanup_enabled && !props.settings.cleanup_enabled)
+      ) {
+        setPendingRetention(payload)
+        return
+      }
+      mutation.mutate(payload)
+    },
+    (errors) => {
+      if (props.mode !== 'general') return
+      const field = Object.keys(errors).find(
+        (key) => key.endsWith('RetentionDays') || key.startsWith('cleanup')
+      )
+      if (field) {
+        setActiveSection('retention')
+        toast.error(
+          errors[field as keyof ChannelMonitorSettingsFormValues]?.message ??
+            '请检查数据保留设置'
+        )
+      }
+    }
+  )
 
   if (props.mode === 'schedule') {
     return (
@@ -1070,9 +1192,13 @@ function ChannelMonitorSettingsForm(props: ChannelMonitorSettingsFormProps) {
         </DialogHeader>
 
         <Form {...form}>
-          <form className='flex min-h-0 flex-col gap-5' onSubmit={handleSubmit}>
+          <form
+            className='flex min-h-0 flex-col gap-5'
+            noValidate
+            onSubmit={handleSubmit}
+          >
             <Tabs
-              defaultValue={props.initialSection}
+              value={activeSection}
               onValueChange={setActiveSection}
               className='min-h-0 flex-1 gap-4'
             >
@@ -1511,6 +1637,22 @@ function ChannelMonitorSettingsForm(props: ChannelMonitorSettingsFormProps) {
             ) : null}
           </form>
         </Form>
+        <ConfirmDialog
+          open={pendingRetention !== null}
+          onOpenChange={(open) => {
+            if (!open) setPendingRetention(null)
+          }}
+          title='确认调整数据保留时间？'
+          desc='保存后，后台任务会按新周期分批删除过期记录。已删除的历史无法从设置中恢复。消费日志仍需手动清理。'
+          cancelBtnText='取消'
+          confirmText='确认保存'
+          destructive
+          handleConfirm={() => {
+            if (!pendingRetention || mutation.isPending) return
+            mutation.mutate(pendingRetention)
+            setPendingRetention(null)
+          }}
+        />
       </DialogContent>
     </Dialog>
   )

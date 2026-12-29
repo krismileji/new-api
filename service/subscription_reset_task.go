@@ -82,7 +82,13 @@ func runSubscriptionQuotaResetOnce() {
 	}
 	lastCleanup := time.Unix(subscriptionCleanupLast.Load(), 0)
 	if time.Since(lastCleanup) >= subscriptionCleanupInterval {
-		if _, err := model.CleanupSubscriptionPreConsumeRecords(7 * 24 * 3600); err == nil {
+		days, err := model.SubscriptionPreConsumeRetention.LoadDays(ctx)
+		if err == nil {
+			_, err = model.CleanupSubscriptionPreConsumeRecords(int64(days) * 24 * 3600)
+		}
+		if err != nil {
+			logger.LogWarn(ctx, "清理订阅预扣记录失败: "+err.Error())
+		} else {
 			subscriptionCleanupLast.Store(time.Now().Unix())
 		}
 	}

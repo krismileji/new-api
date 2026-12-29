@@ -9,8 +9,10 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func TestChannelMonitorCostRetentionSettingsUsePersistedDays(t *testing.T) {
@@ -422,6 +424,11 @@ func TestUpdateChannelMonitorSettingsPersistsHistoryRetentionDays(t *testing.T) 
 	db := setupChannelMonitorControllerTestDB(t)
 	useChannelMonitorOptionMap(t, map[string]string{})
 	ctx, recorder := newChannelMonitorControllerContext(t, http.MethodPut, "/api/channel_monitor/settings", map[string]any{
+		"event_outbox_retention_days":              12,
+		"cost_outbox_retention_days":               45,
+		"quota_data_retention_days":                0,
+		"audit_log_retention_days":                 120,
+		"subscription_pre_consume_retention_days":  10,
 		"cost_retention_days":                      45,
 		"execution_detail_retention_days":          30,
 		"task_retention_days":                      180,
@@ -451,6 +458,22 @@ func TestUpdateChannelMonitorSettingsPersistsHistoryRetentionDays(t *testing.T) 
 	var response channelMonitorSettingsAPIResponse
 	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
 	require.True(t, response.Success)
+	assert.Equal(t, 12, response.Data.EventOutboxRetentionDays)
+	assert.Equal(t, 45, response.Data.CostOutboxRetentionDays)
+	assert.Equal(t, 0, response.Data.QuotaDataRetentionDays)
+	assert.Equal(t, 120, response.Data.AuditLogRetentionDays)
+	assert.Equal(t, 10, response.Data.SubscriptionPreConsumeRetentionDays)
+	current, err := loadChannelMonitorRetentionSettings(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, 12, current.EventOutboxRetentionDays)
+	assert.Zero(t, current.QuotaDataRetentionDays)
+	assert.Equal(t, 120, current.AuditLogRetentionDays)
+	costDays, err := model.CostEventRetention.LoadDays(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, 45, costDays)
+	preConsumeDays, err := model.SubscriptionPreConsumeRetention.LoadDays(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, 10, preConsumeDays)
 	assert.Equal(t, 45, response.Data.CostRetentionDays)
 	assert.Equal(t, 30, response.Data.ExecutionDetailRetentionDays)
 	assert.Equal(t, 180, response.Data.TaskRetentionDays)
@@ -474,6 +497,11 @@ func TestUpdateChannelMonitorSettingsPersistsHistoryRetentionDays(t *testing.T) 
 	assert.Equal(t, 360, response.Data.CleanupIntervalMinutes)
 
 	wantOptions := map[string]string{
+		model.MonitorEventRetention.Key:                         "12",
+		model.CostEventRetention.Key:                            "45",
+		model.QuotaDataRetention.Key:                            "0",
+		model.AuditLogRetention.Key:                             "120",
+		model.SubscriptionPreConsumeRetention.Key:               "10",
 		channelMonitorCostRetentionDaysOption:                   "45",
 		channelMonitorExecutionDetailRetentionDaysOption:        "30",
 		channelMonitorTaskRetentionDaysOption:                   "180",
@@ -545,6 +573,11 @@ func TestUpdateChannelMonitorSettingsRejectsInvalidHistoryRetentionDays(t *testi
 		{name: "ratio history above maximum", field: "ratio_history_retention_days", value: 3651},
 		{name: "status probe below minimum", field: "status_probe_history_retention_days", value: 0},
 		{name: "status probe above maximum", field: "status_probe_history_retention_days", value: 91},
+		{name: "event_outbox invalid", field: "event_outbox_retention_days", value: 2},
+		{name: "cost_outbox invalid", field: "cost_outbox_retention_days", value: 6},
+		{name: "quota_data invalid", field: "quota_data_retention_days", value: -1},
+		{name: "audit_log invalid", field: "audit_log_retention_days", value: 89},
+		{name: "subscription_pre_consume invalid", field: "subscription_pre_consume_retention_days", value: 6},
 		{name: "daily metric protects today and yesterday", field: "daily_metric_retention_days", value: 1},
 		{name: "daily metric above maximum", field: "daily_metric_retention_days", value: 3651},
 		{name: "route metric below minimum", field: "route_metric_retention_days", value: 0},
@@ -812,4 +845,71 @@ func TestChannelMonitorCleanupContinuationDoesNotEnqueueAfterDisable(t *testing.
 	activeTask, err := model.GetActiveSystemTask(channelMonitorCostRetentionTaskType)
 	require.NoError(t, err)
 	assert.Nil(t, activeTask)
+}
+
+func TestChannelMonitorRetentionHandlerKeepsUsageLogsAndHonorsIndependentAuditStore(t *testing.T) {
+	db := setupChannelMonitorControllerTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.ChannelMonitorEventOutbox{}, &model.ChannelMonitorRequestStatsDay{}, &model.ChannelMonitorDailyCostDetail{}, &model.QuotaData{}))
+	logDB, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := logDB.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+	model.LOG_DB = logDB
+	require.NoError(t, logDB.AutoMigrate(&model.AuditLog{}, &model.Log{}))
+	require.NoError(t, logDB.Create(&model.Log{CreatedAt: 1}).Error)
+	require.NoError(t, logDB.Create(&model.AuditLog{EventId: "audit", CreatedAt: 1}).Error)
+	require.NoError(t, db.Create(&model.AuditLog{EventId: "main", CreatedAt: 1}).Error)
+	require.NoError(t, db.Create(&model.ChannelMonitorEventOutbox{EventId: "processed", ProcessedAt: 1}).Error)
+	require.NoError(t, db.Create(&model.ChannelMonitorRequestStatsDay{DayStart: 1, Status: "completed"}).Error)
+	require.NoError(t, db.Create(&model.ChannelMonitorDailyCostDetail{DayStart: 1}).Error)
+	require.NoError(t, db.Create(&model.QuotaData{CreatedAt: 1}).Error)
+	run := func() channelMonitorCostRetentionTaskResult {
+		t.Helper()
+		task, err := model.CreateSystemTask(channelMonitorCostRetentionTaskType, nil, nil)
+		require.NoError(t, err)
+		const owner = "history-retention"
+		claimed, ok, err := model.ClaimSystemTask(task.ID, channelMonitorCostRetentionTaskType, owner, common.GetTimestamp()+60)
+		require.NoError(t, err)
+		require.True(t, ok)
+		(channelMonitorCostRetentionTaskHandler{}).Run(t.Context(), claimed, owner)
+		stored, err := model.GetSystemTaskByTaskID(task.TaskID)
+		require.NoError(t, err)
+		require.Equal(t, model.SystemTaskStatusSucceeded, stored.Status, stored.Error)
+		var result channelMonitorCostRetentionTaskResult
+		require.NoError(t, common.UnmarshalJsonStr(stored.Result, &result))
+		return result
+	}
+	result := run()
+	assert.EqualValues(t, 1, result.EventOutboxRowsDeleted)
+	assert.EqualValues(t, 1, result.RequestStatsDayRowsDeleted)
+	assert.EqualValues(t, 1, result.DailyCostDetailRowsDeleted)
+	assert.EqualValues(t, 1, result.QuotaDataRowsDeleted)
+	assert.Zero(t, result.AuditLogRowsDeleted)
+	require.NoError(t, db.Create(&model.Option{Key: model.AuditLogRetention.Key, Value: "90"}).Error)
+	assert.EqualValues(t, 1, run().AuditLogRowsDeleted)
+	var count int64
+	require.NoError(t, logDB.Model(&model.Log{}).Count(&count).Error)
+	assert.EqualValues(t, 1, count)
+	require.NoError(t, db.Model(&model.AuditLog{}).Count(&count).Error)
+	assert.EqualValues(t, 1, count)
+	require.NoError(t, logDB.Model(&model.AuditLog{}).Count(&count).Error)
+	assert.Zero(t, count)
+}
+
+func TestChannelMonitorRetentionRejectsExpiredBackfillAndMalformedDeletionPolicy(t *testing.T) {
+	db := setupChannelMonitorControllerTestDB(t)
+	ctx, recorder := newChannelMonitorControllerContext(t, http.MethodPost, "/api/channel_monitor/analytics/backfill?batch_id=old&from=2001-01-01&to=2001-01-02", nil)
+	RunChannelMonitorAnalyticsBackfill(ctx)
+	assert.Equal(t, http.StatusBadRequest, recorder.Code)
+	assert.Contains(t, recorder.Body.String(), "早于日成本保留范围")
+	require.NoError(t, db.Create(&[]model.Option{
+		{Key: model.AuditLogRetention.Key, Value: "1"},
+		{Key: model.CostEventRetention.Key, Value: "oops"},
+	}).Error)
+	_, err := loadChannelMonitorRetentionSettings(t.Context())
+	require.Error(t, err)
+	_, err = model.CostEventRetention.LoadDays(t.Context())
+	require.Error(t, err)
 }

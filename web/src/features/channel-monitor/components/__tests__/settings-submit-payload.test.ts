@@ -39,6 +39,11 @@ type StorageSettingKeys =
   | 'cost_retention_days'
   | 'route_metric_retention_days'
   | 'duration_bucket_retention_days'
+  | 'event_outbox_retention_days'
+  | 'cost_outbox_retention_days'
+  | 'quota_data_retention_days'
+  | 'audit_log_retention_days'
+  | 'subscription_pre_consume_retention_days'
   | 'daily_metric_retention_days'
   | 'api_key_metric_retention_days'
   | 'execution_detail_retention_days'
@@ -85,6 +90,11 @@ const formValues = {
   costRetentionDays: 90,
   routeMetricRetentionDays: 30,
   durationBucketRetentionDays: 30,
+  eventOutboxRetentionDays: 15,
+  costOutboxRetentionDays: 45,
+  quotaDataRetentionDays: 0,
+  auditLogRetentionDays: 120,
+  subscriptionPreConsumeRetentionDays: 14,
   dailyMetricRetentionDays: 30,
   apiKeyMetricRetentionDays: 7,
   executionDetailRetentionDays: 14,
@@ -471,6 +481,7 @@ describe('channel monitor settings submit payload', () => {
 
     assert.deepEqual(Object.keys(payload).sort(), [
       'api_key_metric_retention_days',
+      'audit_log_retention_days',
       'auto_disable_failure_rounds',
       'auto_disable_on_update_failure',
       'auto_enable_on_balance_recovery',
@@ -487,6 +498,7 @@ describe('channel monitor settings submit payload', () => {
       'cleanup_enabled',
       'cleanup_interval_minutes',
       'cleanup_task_retention_days',
+      'cost_outbox_retention_days',
       'cost_retention_days',
       'daily_metric_retention_days',
       'duration_bucket_retention_days',
@@ -495,6 +507,7 @@ describe('channel monitor settings submit payload', () => {
       'error_message_keywords',
       'error_message_mapping',
       'error_message_whitelist',
+      'event_outbox_retention_days',
       'execution_detail_retention_days',
       'group_monitor_retention_days',
       'model_update_task_retention_days',
@@ -508,6 +521,7 @@ describe('channel monitor settings submit payload', () => {
       'probe_response_min_delay_ms',
       'probe_response_output_tokens',
       'probe_response_rules',
+      'quota_data_retention_days',
       'ratio_history_retention_days',
       'ratio_monitor_task_retention_days',
       'retry_exclude_keywords',
@@ -517,6 +531,7 @@ describe('channel monitor settings submit payload', () => {
       'smart_schedule_probe_task_retention_days',
       'smart_schedule_task_retention_days',
       'status_probe_history_retention_days',
+      'subscription_pre_consume_retention_days',
       'sync_failure_alert_threshold',
       'task_retention_days',
       'upstream_request_timeout_seconds',
@@ -529,6 +544,11 @@ describe('channel monitor settings submit payload', () => {
     assert.equal(payload.execution_detail_retention_days, 14)
     assert.equal(payload.route_metric_retention_days, 30)
     assert.equal(payload.duration_bucket_retention_days, 30)
+    assert.equal(payload.event_outbox_retention_days, 15)
+    assert.equal(payload.cost_outbox_retention_days, 45)
+    assert.equal(payload.quota_data_retention_days, 0)
+    assert.equal(payload.audit_log_retention_days, 120)
+    assert.equal(payload.subscription_pre_consume_retention_days, 14)
     assert.equal(payload.daily_metric_retention_days, 30)
     assert.equal(payload.api_key_metric_retention_days, 7)
     assert.equal(payload.task_retention_days, 90)

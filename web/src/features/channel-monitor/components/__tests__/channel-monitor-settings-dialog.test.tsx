@@ -51,6 +51,11 @@ function CostRetentionFieldFixture() {
       costRetentionDays: 30,
       routeMetricRetentionDays: 30,
       durationBucketRetentionDays: 30,
+      eventOutboxRetentionDays: 7,
+      costOutboxRetentionDays: 30,
+      quotaDataRetentionDays: 180,
+      auditLogRetentionDays: 0,
+      subscriptionPreConsumeRetentionDays: 7,
       dailyMetricRetentionDays: 30,
       apiKeyMetricRetentionDays: 7,
       executionDetailRetentionDays: 3,
@@ -494,6 +499,33 @@ describe('channel monitor settings dialog', () => {
     assert.match(markup, /type="number"[^>]*min="0"[^>]*max="600"/)
     assert.match(markup, /value="8"/)
     assert.ok(markup.includes('aria-label="查看“渠道满载等待时间”说明"'))
+  })
+
+  test('常用周期直接可见，展开独立维护任务后可调整并保留输入', async () => {
+    const user = userEvent.setup()
+    render(<CostRetentionFieldFixture />)
+    expect(screen.getAllByRole('spinbutton')).toHaveLength(4)
+    expect(
+      screen.getByRole('spinbutton', { name: '已投递监控事件' })
+    ).toHaveValue(7)
+    expect(screen.getByRole('spinbutton', { name: '用量报表' })).toHaveValue(
+      180
+    )
+    const toggle = screen.getByRole('button', { name: '独立维护任务' })
+    expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    await user.click(toggle)
+    expect(toggle).toHaveAttribute('aria-expanded', 'true')
+    const cost = screen.getByRole('spinbutton', { name: '已处理成本事件' })
+    expect(cost).toHaveValue(30)
+    await user.clear(cost)
+    await user.type(cost, '21')
+    await user.click(toggle)
+    toggle.focus()
+    await user.keyboard('{Enter}')
+    expect(
+      screen.getByRole('spinbutton', { name: '已处理成本事件' })
+    ).toHaveValue(21)
+    expect(screen.getByText(/消费日志.*手动清理/)).toBeInTheDocument()
   })
 
   test('shows persisted retention settings with bounded numeric inputs', () => {

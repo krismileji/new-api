@@ -91,6 +91,11 @@ const settings = {
   cost_retention_days: 30,
   route_metric_retention_days: 30,
   duration_bucket_retention_days: 30,
+  event_outbox_retention_days: 7,
+  cost_outbox_retention_days: 30,
+  quota_data_retention_days: 180,
+  audit_log_retention_days: 0,
+  subscription_pre_consume_retention_days: 7,
   daily_metric_retention_days: 30,
   api_key_metric_retention_days: 7,
   execution_detail_retention_days: 3,
@@ -438,6 +443,11 @@ const expectedRetentionSettings = [
   ['costRetentionDays', '30'],
   ['routeMetricRetentionDays', '30'],
   ['durationBucketRetentionDays', '30'],
+  ['eventOutboxRetentionDays', '7'],
+  ['costOutboxRetentionDays', '30'],
+  ['quotaDataRetentionDays', '180'],
+  ['auditLogRetentionDays', '0'],
+  ['subscriptionPreConsumeRetentionDays', '7'],
   ['dailyMetricRetentionDays', '30'],
   ['apiKeyMetricRetentionDays', '7'],
   ['executionDetailRetentionDays', '3'],
@@ -471,6 +481,40 @@ const retentionFieldsOnlyInRetentionTab =
   retentionRetentionFieldCount ===
     expectedRetentionSettings.filter(([name]) => name.endsWith('RetentionDays'))
       .length
+let savedEventDays: number | undefined
+api.defaults.adapter = async (config) => {
+  savedEventDays = JSON.parse(config.data as string).event_outbox_retention_days
+  return {
+    config,
+    data: { success: true, data: settings },
+    headers: {},
+    status: 200,
+    statusText: 'OK',
+  }
+}
+try {
+  const days = within(document.body).getByRole('spinbutton', {
+    name: '已投递监控事件',
+  })
+  const save = within(document.body).getByRole('button', { name: '保存' })
+  await act(async () => {
+    fireEvent.change(days, { target: { value: '5' } })
+  })
+  await act(async () => save.click())
+  const dialog = within(document.body).getByRole('alertdialog')
+  assert.equal(savedEventDays, undefined)
+  await act(async () =>
+    within(dialog).getByRole('button', { name: '取消' }).click()
+  )
+  assert.equal(savedEventDays, undefined)
+  await act(async () => save.click())
+  await act(async () =>
+    within(document.body).getByRole('button', { name: '确认保存' }).click()
+  )
+  assert.equal(savedEventDays, 5)
+} finally {
+  api.defaults.adapter = generalAdapterBefore
+}
 await unmountSettingsSurface(generalSurface)
 
 const scheduleSurface = await renderSettingsSurface('schedule')

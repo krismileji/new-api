@@ -60,6 +60,10 @@ type channelMonitorCostRetentionTaskResult struct {
 	StatusProbeExecutionsDeleted        int64 `json:"status_probe_executions_deleted"`
 	GroupMonitorExecutionsDeleted       int64 `json:"group_monitor_executions_deleted"`
 	BudgetExhausted                     bool  `json:"budget_exhausted"`
+	EventOutboxRetentionDays            int   `json:"event_outbox_retention_days"`
+	QuotaDataRetentionDays              int   `json:"quota_data_retention_days"`
+	AuditLogRetentionDays               int   `json:"audit_log_retention_days"`
+	model.ChannelMonitorSupplementalRetentionResult
 	model.ChannelMonitorDailyRetentionResult
 	model.ChannelMonitorCostRetentionResult
 	model.ChannelMonitorHistoryRetentionResult
@@ -203,6 +207,9 @@ func loadChannelMonitorRetentionSettings(ctx context.Context) (channelMonitorSet
 		CostRetentionDays:                     defaultChannelMonitorCostRetentionDays,
 		RouteMetricRetentionDays:              defaultChannelMonitorRouteMetricRetentionDays,
 		DurationBucketRetentionDays:           defaultChannelMonitorDurationBucketRetentionDays,
+		EventOutboxRetentionDays:              model.MonitorEventRetention.DefaultDays,
+		QuotaDataRetentionDays:                model.QuotaDataRetention.DefaultDays,
+		AuditLogRetentionDays:                 model.AuditLogRetention.DefaultDays,
 		DailyMetricRetentionDays:              defaultChannelMonitorDailyMetricRetentionDays,
 		APIKeyMetricRetentionDays:             defaultChannelMonitorAPIKeyMetricRetentionDays,
 		ExecutionDetailRetentionDays:          defaultChannelMonitorExecutionDetailRetentionDays,
@@ -223,6 +230,9 @@ func loadChannelMonitorRetentionSettings(ctx context.Context) (channelMonitorSet
 		channelMonitorCostRetentionDaysOption,
 		channelMonitorRouteMetricRetentionDaysOption,
 		channelMonitorDurationBucketRetentionDaysOption,
+		model.MonitorEventRetention.Key,
+		model.QuotaDataRetention.Key,
+		model.AuditLogRetention.Key,
 		channelMonitorDailyMetricRetentionDaysOption,
 		channelMonitorAPIKeyMetricRetentionDaysOption,
 		channelMonitorExecutionDetailRetentionDaysOption,
@@ -265,6 +275,24 @@ func loadChannelMonitorRetentionSettings(ctx context.Context) (channelMonitorSet
 				return channelMonitorSettings{}, fmt.Errorf("渠道监控保留配置 %s 无效", option.Key)
 			}
 			settings.DurationBucketRetentionDays = days
+		case model.MonitorEventRetention.Key:
+			days, err := model.MonitorEventRetention.Parse(option.Value)
+			if err != nil {
+				return channelMonitorSettings{}, err
+			}
+			settings.EventOutboxRetentionDays = days
+		case model.QuotaDataRetention.Key:
+			days, err := model.QuotaDataRetention.Parse(option.Value)
+			if err != nil {
+				return channelMonitorSettings{}, err
+			}
+			settings.QuotaDataRetentionDays = days
+		case model.AuditLogRetention.Key:
+			days, err := model.AuditLogRetention.Parse(option.Value)
+			if err != nil {
+				return channelMonitorSettings{}, err
+			}
+			settings.AuditLogRetentionDays = days
 		case channelMonitorDailyMetricRetentionDaysOption:
 			days, err := strconv.Atoi(option.Value)
 			if err != nil || days < model.ChannelMonitorDailyMetricMinRetentionDays || days > maxChannelMonitorCostRetentionDays {
@@ -430,6 +458,9 @@ func (channelMonitorCostRetentionTaskHandler) Run(ctx context.Context, task *mod
 		RouteMetricRetentionDays:            settings.RouteMetricRetentionDays,
 		RouteMetricCutoff:                   routeMetricCutoff,
 		DurationBucketRetentionDays:         settings.DurationBucketRetentionDays,
+		EventOutboxRetentionDays:            settings.EventOutboxRetentionDays,
+		QuotaDataRetentionDays:              settings.QuotaDataRetentionDays,
+		AuditLogRetentionDays:               settings.AuditLogRetentionDays,
 		DailyMetricRetentionDays:            settings.DailyMetricRetentionDays,
 		DurationBucketCutoff:                durationBucketCutoff,
 		DailyMetricCutoff:                   dailyMetricCutoff,
@@ -483,7 +514,7 @@ func (channelMonitorCostRetentionTaskHandler) Run(ctx context.Context, task *mod
 			channelMonitorCostRetentionTaskType:      cleanupTaskCutoff,
 		},
 		batchSize,
-		cleanupBudget.Slice(4),
+		cleanupBudget.Slice(5),
 	)
 	result.ChannelMonitorHistoryRetentionResult = historyDeleted
 	if err != nil {
@@ -491,7 +522,7 @@ func (channelMonitorCostRetentionTaskHandler) Run(ctx context.Context, task *mod
 		return
 	}
 	result.BudgetExhausted = result.BudgetExhausted || historyDeleted.Incomplete
-	statusProbeBudget := cleanupBudget.Slice(3)
+	statusProbeBudget := cleanupBudget.Slice(4)
 	statusProbeDeleted, err := model.DeleteChannelStatusProbeExecutionsBefore(
 		ctx,
 		statusProbeHistoryCutoff,
@@ -515,13 +546,30 @@ func (channelMonitorCostRetentionTaskHandler) Run(ctx context.Context, task *mod
 		return
 	}
 	result.BudgetExhausted = result.BudgetExhausted || statusProbeBudget.Exhausted()
-	dailyDeleted, err := model.DeleteChannelMonitorDailyMetricsBefore(ctx, dailyMetricCutoff, batchSize, cleanupBudget.Slice(2))
+	dailyDeleted, err := model.DeleteChannelMonitorDailyMetricsBefore(ctx, dailyMetricCutoff, batchSize, cleanupBudget.Slice(3))
 	result.ChannelMonitorDailyRetentionResult = dailyDeleted
 	if err != nil {
 		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, result, err)
 		return
 	}
 	result.BudgetExhausted = result.BudgetExhausted || dailyDeleted.Incomplete
+	var quotaCutoff, auditCutoff int64
+	if settings.QuotaDataRetentionDays > 0 {
+		quotaCutoff = channelMonitorCostRetentionCutoff(now, settings.QuotaDataRetentionDays)
+	}
+	if settings.AuditLogRetentionDays > 0 {
+		auditCutoff = channelMonitorHistoryRetentionCutoff(now, settings.AuditLogRetentionDays)
+	}
+	supplemental, err := model.DeleteChannelMonitorSupplementalHistory(
+		ctx, channelMonitorHistoryRetentionCutoff(now, settings.EventOutboxRetentionDays),
+		dailyMetricCutoff, quotaCutoff, auditCutoff, batchSize, cleanupBudget.Slice(2),
+	)
+	result.ChannelMonitorSupplementalRetentionResult = supplemental
+	if err != nil {
+		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, result, err)
+		return
+	}
+	result.BudgetExhausted = result.BudgetExhausted || supplemental.Incomplete
 	costDeleted, err := model.DeleteChannelMonitorCostsBeforeWithDurationBucketCutoff(
 		ctx, costCutoff, routeMetricCutoff, durationBucketCutoff, apiKeyMetricCutoff, batchSize, cleanupBudget.Slice(1),
 	)

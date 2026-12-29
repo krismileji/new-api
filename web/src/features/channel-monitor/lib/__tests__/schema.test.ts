@@ -670,6 +670,33 @@ describe('channel monitor settings schema', () => {
         false
       )
     }
+    expect(schema.parse(baseSettings)).toMatchObject({
+      eventOutboxRetentionDays: 7,
+      costOutboxRetentionDays: 30,
+      quotaDataRetentionDays: 180,
+      auditLogRetentionDays: 0,
+      subscriptionPreConsumeRetentionDays: 7,
+    })
+    expect(
+      schema.safeParse({
+        ...baseSettings,
+        auditLogRetentionDays: 90,
+        quotaDataRetentionDays: 0,
+      }).success
+    ).toBe(true)
+    for (const change of [
+      { eventOutboxRetentionDays: 2 },
+      { costOutboxRetentionDays: 6 },
+      { quotaDataRetentionDays: -1 },
+      { auditLogRetentionDays: 89 },
+      { subscriptionPreConsumeRetentionDays: 6 },
+      { eventOutboxRetentionDays: 3651 },
+      { quotaDataRetentionDays: 3.5 },
+    ]) {
+      expect(schema.safeParse({ ...baseSettings, ...change }).success).toBe(
+        false
+      )
+    }
     assert.equal(schema.parse(baseSettings).syncFailureAlertThreshold, 3)
     assert.equal(schema.parse(baseSettings).roundTimeoutMinutes, 3)
     assert.equal(schema.parse(baseSettings).retryExcludeKeywords, '')

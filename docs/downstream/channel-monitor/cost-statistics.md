@@ -56,7 +56,9 @@ Responses WebSocket 每次发送 `response.create` 前冻结成本参数；连�
 
 ## 保留与关闭
 
-成本历史默认保留 30 天，可通过 `ChannelMonitorCostRetentionDays` 调整。尚未完成结算的记录不会按已完成历史直接清除。
+成本历史默认保留 30 天，可通过 `ChannelMonitorCostRetentionDays` 调整。尚未完成结算的记录不会按已完成历史直接清除。日成本明细跟随日成本汇总按北京时间整日清理。回填中、失败或对账不一致的日期保留汇总与明细。已完成的回填检查点和匹配的对账结果成对删除。
+
+已处理成本事件由独立任务清理，默认保留 30 天，可在「数据保留 → 独立维护任务」调整。缩短周期会缩短重复事件的识别窗口。未处理或仍被收入归属流程依赖的事件继续保留。
 
 `CHANNEL_DAILY_COST_RELIABLE_OUTBOX=false` 会切换到内存记录方式，可靠性低于默认方式；关闭前已接受的可靠记录仍继续处理。相关配置见[配置参考](../configuration-reference.md)。
 

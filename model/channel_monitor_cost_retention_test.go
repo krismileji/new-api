@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -21,6 +22,7 @@ func TestDeleteChannelMonitorCostsBeforeRemovesOnlyExpiredRows(t *testing.T) {
 	DB = db
 	require.NoError(t, db.AutoMigrate(
 		&ChannelDailyCost{},
+		&ChannelMonitorDailyCostDetail{},
 		&ChannelDailyAPIKeyCost{},
 		&ChannelTaskCostEvent{},
 		&ChannelMonitorMinuteRouteMetric{},
@@ -35,6 +37,10 @@ func TestDeleteChannelMonitorCostsBeforeRemovesOnlyExpiredRows(t *testing.T) {
 
 	const cutoff = int64(10_000)
 	const minuteCutoff = int64(9_000)
+	require.NoError(t, db.Create(&[]ChannelMonitorDailyCostDetail{
+		{ChannelId: 1, DayStart: cutoff - 1},
+		{ChannelId: 2, DayStart: cutoff},
+	}).Error)
 	require.NoError(t, db.Create(&[]ChannelDailyCost{
 		{ChannelId: 1, DayStart: cutoff - 1, SettledCount: 1, CreatedAt: 1, UpdatedAt: 1},
 		{ChannelId: 2, DayStart: cutoff, SettledCount: 1, CreatedAt: 1, UpdatedAt: 1},
@@ -93,6 +99,11 @@ func TestDeleteChannelMonitorCostsBeforeRemovesOnlyExpiredRows(t *testing.T) {
 	assert.Equal(t, int64(1), result.TaskCostEventRowsDeleted)
 	assert.Equal(t, int64(2), result.MinuteRowsDeleted)
 	assert.Equal(t, int64(1), result.DurationBucketRowsDeleted)
+
+	var details []ChannelMonitorDailyCostDetail
+	require.NoError(t, db.Find(&details).Error)
+	require.Len(t, details, 1)
+	assert.Equal(t, cutoff, details[0].DayStart)
 
 	var channelRows []ChannelDailyCost
 	require.NoError(t, db.Order("channel_id ASC").Find(&channelRows).Error)
@@ -207,4 +218,98 @@ func TestDeleteChannelMonitorCostsBeforeUsesIndependentMetricCutoffs(t *testing.
 	assert.Equal(t, int64(1), result.APIKeyMetricRowsDeleted)
 	assert.Equal(t, int64(2), result.MinuteRowsDeleted)
 	assert.Equal(t, int64(1), result.DurationBucketRowsDeleted)
+}
+
+func TestChannelMonitorRetentionDatabaseMatrix(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			db := useSystemTaskMatrixDB(t, dialect)
+			oldMain, oldLog, oldLogDB := common.MainDatabaseType(), common.LogDatabaseType(), LOG_DB
+			t.Cleanup(func() { common.SetDatabaseTypes(oldMain, oldLog); LOG_DB = oldLogDB })
+			common.SetDatabaseTypes(common.DatabaseType(dialect), common.DatabaseType(dialect))
+			LOG_DB = db
+			tables := []any{
+				&ChannelMonitorEventOutbox{}, &ChannelMonitorRequestStatsDay{}, &QuotaData{}, &AuditLog{},
+				&ChannelMonitorCostBackfillCheckpoint{}, &ChannelMonitorCostReconciliation{},
+				&ChannelMonitorDailyCostDetail{}, &ChannelDailyCost{}, &ChannelDailyAPIKeyCost{},
+			}
+			for _, table := range tables {
+				require.False(t, db.Migrator().HasTable(table), "requires a fresh test database for %T", table)
+				require.NoError(t, db.AutoMigrate(table))
+				t.Cleanup(func() { require.NoError(t, db.Migrator().DropTable(table)) })
+			}
+			require.NoError(t, db.Create(&[]ChannelMonitorEventOutbox{
+				{EventId: "done", ProcessedAt: 5}, {EventId: "another", ProcessedAt: 9}, {EventId: "boundary", ProcessedAt: 10},
+				{EventId: "pending", NextAttemptAt: 1}, {EventId: "leased", ProcessedAt: 6, LeaseUntil: 7, LeaseOwner: "worker"},
+			}).Error)
+			require.NoError(t, db.Create(&[]ChannelMonitorRequestStatsDay{
+				{DayStart: 1, Status: "completed"}, {DayStart: 2, Status: "skipped"}, {DayStart: 3, Status: "pending"}, {DayStart: 10, Status: "completed"},
+			}).Error)
+			require.NoError(t, db.Create(&[]QuotaData{{CreatedAt: 9}, {CreatedAt: 10}}).Error)
+			require.NoError(t, db.Create(&[]AuditLog{{EventId: "old", CreatedAt: 9}, {EventId: "new", CreatedAt: 10}}).Error)
+			ctx := t.Context()
+			paused, err := DeleteChannelMonitorSupplementalHistory(ctx, 10, 10, 10, 10, 1, ChannelMonitorCleanupBudget{deadline: time.Now().Add(-time.Second)})
+			require.NoError(t, err)
+			require.True(t, paused.Incomplete)
+			r, err := DeleteChannelMonitorSupplementalHistory(ctx, 10, 10, 0, 0, 1, ChannelMonitorCleanupBudget{})
+			require.NoError(t, err)
+			assert.EqualValues(t, 2, r.EventOutboxRowsDeleted)
+			assert.EqualValues(t, 2, r.RequestStatsDayRowsDeleted)
+			assert.Zero(t, r.QuotaDataRowsDeleted)
+			assert.Zero(t, r.AuditLogRowsDeleted)
+			var survivors []string
+			require.NoError(t, db.Model(&ChannelMonitorEventOutbox{}).Pluck("event_id", &survivors).Error)
+			assert.ElementsMatch(t, []string{"pending", "leased", "boundary"}, survivors)
+			var days []int64
+			require.NoError(t, db.Model(&ChannelMonitorRequestStatsDay{}).Pluck("day_start", &days).Error)
+			assert.ElementsMatch(t, []int64{3, 10}, days)
+			r, err = DeleteChannelMonitorSupplementalHistory(ctx, 10, 10, 10, 10, 1, ChannelMonitorCleanupBudget{})
+			require.NoError(t, err)
+			assert.Zero(t, r.EventOutboxRowsDeleted)
+			assert.EqualValues(t, 1, r.QuotaDataRowsDeleted)
+			assert.EqualValues(t, 1, r.AuditLogRowsDeleted)
+
+			for _, d := range []int64{1, 2, 3, 4, 10} {
+				require.NoError(t, db.Create(&ChannelMonitorDailyCostDetail{DayStart: d, ChannelId: 1}).Error)
+				require.NoError(t, db.Create(&ChannelDailyCost{DayStart: d, ChannelId: 1}).Error)
+				require.NoError(t, db.Create(&ChannelDailyAPIKeyCost{DayStart: d, ChannelId: 1, KeyFingerprint: "k"}).Error)
+			}
+			require.NoError(t, db.Create(&[]ChannelMonitorCostBackfillCheckpoint{
+				{BatchId: "ok", DayStart: 1, Status: ChannelMonitorCostBackfillStatusComplete},
+				{BatchId: "pending", DayStart: 2, Status: ChannelMonitorCostBackfillStatusProcessing},
+				{BatchId: "retry", DayStart: 3, Status: ChannelMonitorCostBackfillStatusFailed},
+			}).Error)
+			require.NoError(t, db.Create(&[]ChannelMonitorCostReconciliation{
+				{BatchId: "ok", DayStart: 1, Status: ChannelMonitorCostReconciliationMatched},
+				{BatchId: "bad", DayStart: 4, Status: ChannelMonitorCostReconciliationMismatch},
+			}).Error)
+			cost, err := DeleteChannelMonitorCostsBefore(ctx, 10, 10, 10, 1, ChannelMonitorCleanupBudget{})
+			require.NoError(t, err)
+			assert.EqualValues(t, 1, cost.DailyCostDetailRowsDeleted)
+			assert.EqualValues(t, 1, cost.BackfillPairsDeleted)
+			for _, table := range []any{&ChannelDailyCost{}, &ChannelDailyAPIKeyCost{}, &ChannelMonitorDailyCostDetail{}} {
+				days = nil
+				require.NoError(t, db.Model(table).Pluck("day_start", &days).Error)
+				assert.ElementsMatch(t, []int64{2, 3, 4, 10}, days)
+			}
+		})
+	}
+}
+
+func TestChannelMonitorRetentionYieldsLargeBacklogAndResumes(t *testing.T) {
+	db := useSystemTaskMatrixDB(t, "sqlite")
+	require.NoError(t, db.AutoMigrate(&QuotaData{}))
+	rows := make([]QuotaData, 5001)
+	for i := range rows {
+		rows[i].CreatedAt = int64(i + 1)
+	}
+	require.NoError(t, db.CreateInBatches(rows, 100).Error)
+	first, err := DeleteChannelMonitorSupplementalHistory(t.Context(), 1, 1, 6000, 0, 900, ChannelMonitorCleanupBudget{})
+	require.NoError(t, err)
+	assert.True(t, first.Incomplete)
+	assert.EqualValues(t, 5000, first.QuotaDataRowsDeleted)
+	next, err := DeleteChannelMonitorSupplementalHistory(t.Context(), 1, 1, 6000, 0, 900, ChannelMonitorCleanupBudget{})
+	require.NoError(t, err)
+	assert.False(t, next.Incomplete)
+	assert.EqualValues(t, 1, next.QuotaDataRowsDeleted)
 }

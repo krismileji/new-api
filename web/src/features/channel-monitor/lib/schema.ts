@@ -72,6 +72,13 @@ export const DEFAULT_CHANNEL_MONITOR_COST_RETENTION_DAYS = 30
 export const DEFAULT_CHANNEL_MONITOR_ROUTE_METRIC_RETENTION_DAYS = 30
 export const DEFAULT_CHANNEL_MONITOR_DURATION_BUCKET_RETENTION_DAYS = 30
 export const DEFAULT_CHANNEL_MONITOR_DAILY_METRIC_RETENTION_DAYS = 30
+export const DEFAULT_HISTORY_RETENTION = {
+  event_outbox_retention_days: 7,
+  cost_outbox_retention_days: 30,
+  quota_data_retention_days: 180,
+  audit_log_retention_days: 0,
+  subscription_pre_consume_retention_days: 7,
+} as const
 export const DEFAULT_CHANNEL_MONITOR_API_KEY_METRIC_RETENTION_DAYS = 7
 export const DEFAULT_CHANNEL_MONITOR_EXECUTION_DETAIL_RETENTION_DAYS = 3
 export const DEFAULT_CHANNEL_MONITOR_TASK_RETENTION_DAYS = 7
@@ -1406,6 +1413,42 @@ export function createChannelMonitorSettingsSchema() {
         .min(1, '延迟分桶保留天数不能小于 1 天')
         .max(3650, '延迟分桶保留天数不能超过 3650 天')
         .default(DEFAULT_CHANNEL_MONITOR_DURATION_BUCKET_RETENTION_DAYS),
+      eventOutboxRetentionDays: z.coerce
+        .number()
+        .int('已投递监控事件保留天数必须是整数')
+        .min(3, '已投递监控事件保留天数不能小于 3 天')
+        .max(3650, '已投递监控事件保留天数不能超过 3650 天')
+        .default(DEFAULT_HISTORY_RETENTION.event_outbox_retention_days),
+      costOutboxRetentionDays: z.coerce
+        .number()
+        .int('已处理成本事件保留天数必须是整数')
+        .min(7, '已处理成本事件保留天数不能小于 7 天')
+        .max(3650, '已处理成本事件保留天数不能超过 3650 天')
+        .default(DEFAULT_HISTORY_RETENTION.cost_outbox_retention_days),
+      quotaDataRetentionDays: z.coerce
+        .number()
+        .int('用量报表保留天数必须是整数')
+        .min(0, '用量报表保留天数不能小于 0 天')
+        .max(3650, '用量报表保留天数不能超过 3650 天')
+        .default(DEFAULT_HISTORY_RETENTION.quota_data_retention_days),
+      auditLogRetentionDays: z.coerce
+        .number()
+        .int('审计日志保留天数必须是整数')
+        .min(0, '审计日志保留天数不能小于 0 天')
+        .max(3650, '审计日志保留天数不能超过 3650 天')
+        .refine(
+          (days) => days === 0 || days >= 90,
+          '审计日志请填 0 或至少 90 天'
+        )
+        .default(DEFAULT_HISTORY_RETENTION.audit_log_retention_days),
+      subscriptionPreConsumeRetentionDays: z.coerce
+        .number()
+        .int('订阅预扣记录保留天数必须是整数')
+        .min(7, '订阅预扣记录保留天数不能小于 7 天')
+        .max(3650, '订阅预扣记录保留天数不能超过 3650 天')
+        .default(
+          DEFAULT_HISTORY_RETENTION.subscription_pre_consume_retention_days
+        ),
       dailyMetricRetentionDays: z.coerce
         .number()
         .int('业务日统计保留天数必须是整数')
@@ -2510,7 +2553,7 @@ export function createUpstreamConfigSchema(
                 matches.length === 0 ||
                 (!values.customConfig.variableGroupId &&
                   matches.some((match) => !variableNames.has(match[1]))) ||
-                /[{}]/.test(entry.valueTemplate.replace(placeholder, ''))
+                /[{}]/.test(entry.valueTemplate.replaceAll(placeholder, ''))
               ) {
                 context.addIssue({
                   code: 'custom',

@@ -13,6 +13,8 @@ Root 管理入口为 `/channel-monitor`，API 前缀为 `/api/channel_monitor`�
 
 ## 统计与运行状态
 
+- [数据保留](../configuration-reference.md#保留与清理)介绍常用周期、独立维护任务、审计日志和分批清理。
+
 - [用户 API Key 渠道请求统计](user-request-statistics.md)：按用户、API Key、渠道逐级查看每日请求量、流式类型、低输入占比及每个 Key 的历史低输入自动禁用次数，并配置自动禁用、用户自助恢复和邮件通知。
 - [上下文用量检测](user-request-statistics.md#上下文用量检测)按渠道和实际模型汇总输入、输出 Token 抽检结果，默认仅显示异常，可按协议查看样本和请求日志。样本默认保留 3 天，最多 10,000 条。
 - [临时请求内容抓取](content-capture.md)由 Root 手动开关，默认展示完整对话，取消和中断的片段可在全部记录中查看。后台异步提取，Redis 最多保存 16 MiB 正文，关闭时清空记录并保留设置，重新开启后只记录新请求。

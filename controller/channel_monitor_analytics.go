@@ -150,7 +150,24 @@ func RunChannelMonitorAnalyticsBackfill(c *gin.Context) {
 			return
 		}
 	}
-	result, err := model.BackfillChannelMonitorCostDetails(c.Request.Context(), batchID, from, to, maxDays)
+	ctx := c.Request.Context()
+	cleanup, err := loadChannelMonitorCleanupSettings(ctx)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if cleanup.Enabled {
+		settings, err := loadChannelMonitorRetentionSettings(ctx)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		if from < channelMonitorCostRetentionCutoff(common.GetTimestamp(), settings.CostRetentionDays) {
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "回填开始日期早于日成本保留范围"})
+			return
+		}
+	}
+	result, err := model.BackfillChannelMonitorCostDetails(ctx, batchID, from, to, maxDays)
 	if err != nil {
 		common.ApiError(c, err)
 		return

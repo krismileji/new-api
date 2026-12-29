@@ -72,6 +72,12 @@ export function createChannelMonitorSettingsUpdatePayload(
     cost_retention_days: values.costRetentionDays,
     route_metric_retention_days: values.routeMetricRetentionDays,
     duration_bucket_retention_days: values.durationBucketRetentionDays,
+    event_outbox_retention_days: values.eventOutboxRetentionDays,
+    cost_outbox_retention_days: values.costOutboxRetentionDays,
+    quota_data_retention_days: values.quotaDataRetentionDays,
+    audit_log_retention_days: values.auditLogRetentionDays,
+    subscription_pre_consume_retention_days:
+      values.subscriptionPreConsumeRetentionDays,
     daily_metric_retention_days: values.dailyMetricRetentionDays,
     api_key_metric_retention_days: values.apiKeyMetricRetentionDays,
     execution_detail_retention_days: values.executionDetailRetentionDays,

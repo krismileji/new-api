@@ -817,6 +817,11 @@ export type ChannelMonitorSettings = {
   cost_retention_days: number
   route_metric_retention_days: number
   duration_bucket_retention_days: number
+  event_outbox_retention_days: number
+  cost_outbox_retention_days: number
+  quota_data_retention_days: number
+  audit_log_retention_days: number
+  subscription_pre_consume_retention_days: number
   daily_metric_retention_days: number
   api_key_metric_retention_days: number
   execution_detail_retention_days: number

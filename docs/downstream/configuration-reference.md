@@ -96,12 +96,21 @@
 
 ### 保留与清理
 
+超级管理员在「渠道监控设置 → 数据保留」中设置日成本、业务日统计、已投递监控事件和用量报表。其余项目按用途折叠，原有各项天数继续生效。缩短期限或重新启用自动清理时，面板会在保存前要求确认。
+
+监控任务不会删除消费日志（`logs`），请使用原有手动清理入口。调整用量报表周期会改变趋势、排行和流量图的可查时间，不会修改余额。审计日志单独设置，填 0 永久保留。监控事件、请求统计快照、用量报表、审计日志每表每批最多 1000 行，每轮每表最多 5000 行。达到上限或用完预算后按续跑间隔继续。
+
 | Option | 默认天数/值 | 说明 |
 | --- | --- | --- |
-| `ChannelMonitorCostRetentionDays` | `30` | 日成本 |
+| `ChannelMonitorCostRetentionDays` | `30` | 按北京时间保留日成本、明细、已结算收入及已完成且对账一致的回填记录 |
+| `ChannelMonitorEventOutboxRetentionDays` | `7` | 已投递且没有租约的监控事件，范围 3 到 3650 天 |
+| `QuotaDataRetentionDays` | `180` | 全站用量报表，按北京时间整日保留，填 0 永久保留 |
+| `AuditLogRetentionDays` | `0` | 全站审计日志，默认永久保留。可设 90 到 3650 天，独立的 ClickHouse 日志库不支持此项自动清理 |
+| `ChannelMonitorCostOutboxRetentionDays` | `30` | 已处理成本事件，范围 7 到 3650 天，由成本后台任务独立清理 |
+| `SubscriptionPreConsumeRetentionDays` | `7` | 订阅预扣记录，范围 7 到 3650 天，由订阅重置任务独立清理 |
 | `ChannelMonitorRouteMetricRetentionDays` | `30` | 路由分钟 |
 | `ChannelMonitorDurationBucketRetentionDays` | `30` | 首字分桶 |
-| `ChannelMonitorDailyMetricRetentionDays` | `30` | 业务日汇总及恢复检查点，包含分组缓存率历史；范围 `2..3650`，按北京时间整日保留 |
+| `ChannelMonitorDailyMetricRetentionDays` | `30` | 业务日汇总、恢复检查点、分组缓存率历史及已完成或跳过的请求统计快照。范围 `2..3650`，按北京时间整日保留 |
 | `ChannelMonitorApiKeyMetricRetentionDays` | `7` | API Key 分钟 |
 | `ChannelMonitorExecutionDetailRetentionDays` | `3` | 调度执行明细 |
 | `ChannelMonitorTaskRetentionDays` | `7` | 通用任务 |
@@ -114,7 +123,7 @@
 | `ChannelMonitorRatioHistoryRetentionDays` | `365` | 倍率历史 |
 | `ChannelMonitorStatusProbeHistoryRetentionDays` | `7` | 状态探测历史 |
 | `ChannelMonitorGroupMonitorRetentionDays` | `7` | 分组探测执行明细；缓存率历史随业务日统计清理 |
-| `ChannelMonitorCleanupEnabled` | `true` | 清理总开关 |
+| `ChannelMonitorCleanupEnabled` | `true` | 控制监控清理任务及其续跑。成本事件、订阅预扣和全局系统任务独立执行 |
 | `ChannelMonitorCleanupBatchSize` | `1000` | 单批删除行数 |
 | `ChannelMonitorCleanupBudgetSeconds` | `10` | 单轮预算 |
 | `ChannelMonitorCleanupContinuationSeconds` | `60` | 超预算后继续等待 |
