@@ -33,7 +33,8 @@ vi.mock('@/features/channels/api', () => ({
   getChannels: vi.fn(),
   updateChannel: vi.fn(),
 }))
-vi.mock('@/features/channels/lib', () => ({
+vi.mock('@/features/channels/lib', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/features/channels/lib')>()),
   CHANNEL_TEST_DEFAULTS: {
     endpointType: 'auto',
     stream: false,
@@ -111,7 +112,12 @@ describe('channel test completion', () => {
     await waitFor(() => expect(onTestComplete).toHaveBeenCalledTimes(1))
   })
 
-  test('notifies the caller once after a batch test completes', async () => {
+  test('counts unsupported batch tests as skipped and notifies the caller once', async () => {
+    handleTestChannel.mockImplementationOnce(
+      async (_id, _options, complete) => {
+        complete(false, undefined, '不支持测试', 'channel_test_unsupported')
+      }
+    )
     const onTestComplete = vi.fn()
     renderWithQueryClient(
       <ChannelBatchTestDialog
@@ -143,6 +149,9 @@ describe('channel test completion', () => {
     await waitFor(() => expect(startButton).toBeEnabled())
     fireEvent.click(startButton)
 
+    expect(await screen.findByText('跳过 1')).toBeInTheDocument()
+    expect(screen.getByText('失败 0')).toBeInTheDocument()
+    expect(screen.getByText('已跳过')).toBeInTheDocument()
     await waitFor(() => expect(onTestComplete).toHaveBeenCalledTimes(1))
   })
 })

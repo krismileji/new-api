@@ -78,6 +78,7 @@ import { getPricing } from '@/features/pricing/api'
 import { getChannels } from '../../api'
 import {
   CHANNEL_TEST_DEFAULTS,
+  UNSUPPORTED_CHANNEL_TEST,
   channelsQueryKeys,
   handleTestChannel,
 } from '../../lib'
@@ -132,7 +133,7 @@ type BatchTestRequestOptions = {
   recordSample?: boolean
 }
 
-type BatchTestStatus = 'testing' | 'success' | 'error'
+type BatchTestStatus = 'testing' | 'success' | 'error' | 'skipped'
 
 type BatchTestResult = BatchTestTask &
   ChannelTestMetricValues & {
@@ -146,6 +147,7 @@ type BatchTestProgress = {
   completed: number
   success: number
   failed: number
+  skipped: number
 }
 
 const CHANNEL_PAGE_SIZE = 100
@@ -317,6 +319,7 @@ async function runBatchTestTask(
           error,
           errorCode,
         }
+        if (errorCode === UNSUPPORTED_CHANNEL_TEST) result.status = 'skipped'
       }
     )
   } catch (error: unknown) {
@@ -354,6 +357,9 @@ function BatchTestStatusBadge(props: { status: BatchTestStatus }) {
       </Badge>
     )
   }
+  if (props.status === 'skipped') {
+    return <Badge variant='outline'>已跳过</Badge>
+  }
   return <Badge variant='destructive'>失败</Badge>
 }
 
@@ -362,6 +368,9 @@ function BatchTestResultContent(props: { result: BatchTestResult }) {
     return <span className='text-muted-foreground'>正在请求上游</span>
   }
 
+  if (props.result.status === 'skipped') {
+    return <span className='text-muted-foreground'>{props.result.error}</span>
+  }
   if (!props.result.error) {
     return <ChannelTestMetrics metrics={props.result} />
   }
@@ -723,11 +732,30 @@ export function ChannelBatchTestDialog(props: ChannelBatchTestDialogProps) {
       completed: 0,
       success: 0,
       failed: 0,
+      skipped: 0,
     })
 
     let completed = 0
     let succeeded = 0
     let failed = 0
+    let skipped = 0
+    const onTaskComplete = (result: BatchTestResult) => {
+      completed += 1
+      if (result.status === 'success') succeeded += 1
+      if (result.status === 'skipped') skipped += 1
+      if (result.status === 'error') failed += 1
+      setResults((current) => ({
+        ...current,
+        [result.key]: result,
+      }))
+      setProgress({
+        total: tasks.length,
+        completed,
+        success: succeeded,
+        failed,
+        skipped,
+      })
+    }
     const requestOptions: BatchTestRequestOptions = {
       endpointType,
       stream: effectiveStreamTest,
@@ -746,19 +774,7 @@ export function ChannelBatchTestDialog(props: ChannelBatchTestDialogProps) {
                 [task.key]: { ...task, status: 'testing' },
               }))
               const result = await runBatchTestTask(task, requestOptions)
-              completed += 1
-              if (result.status === 'success') succeeded += 1
-              failed = completed - succeeded
-              setResults((current) => ({
-                ...current,
-                [result.key]: result,
-              }))
-              setProgress({
-                total: tasks.length,
-                completed,
-                success: succeeded,
-                failed,
-              })
+              onTaskComplete(result)
             }
           })
         )
@@ -773,21 +789,7 @@ export function ChannelBatchTestDialog(props: ChannelBatchTestDialogProps) {
             }))
           },
           runTask: (task) => runBatchTestTask(task, requestOptions),
-          onTaskComplete: (result) => {
-            completed += 1
-            if (result.status === 'success') succeeded += 1
-            failed = completed - succeeded
-            setResults((current) => ({
-              ...current,
-              [result.key]: result,
-            }))
-            setProgress({
-              total: tasks.length,
-              completed,
-              success: succeeded,
-              failed,
-            })
-          },
+          onTaskComplete,
         })
       }
     } finally {
@@ -800,13 +802,15 @@ export function ChannelBatchTestDialog(props: ChannelBatchTestDialogProps) {
       })
       props.onTestComplete?.()
 
+      const skippedText = skipped ? `，跳过 ${skipped}` : ''
+      const summary = `成功 ${succeeded}，失败 ${failed}${skippedText}`
       if (stopped) {
         toast.warning(
-          `${isRepeatMode ? '并发循环测试' : '批量测试'}已停止：完成 ${completed}/${tasks.length}，成功 ${succeeded}，失败 ${failed}`
+          `${isRepeatMode ? '并发循环测试' : '批量测试'}已停止：完成 ${completed}/${tasks.length}，${summary}`
         )
       } else {
         toast.success(
-          `${isRepeatMode ? '并发循环测试' : '批量测试'}完成：成功 ${succeeded}，失败 ${failed}`
+          `${isRepeatMode ? '并发循环测试' : '批量测试'}完成：${summary}`
         )
       }
     }
@@ -1314,6 +1318,9 @@ export function ChannelBatchTestDialog(props: ChannelBatchTestDialogProps) {
               成功 {progress.success}
             </Badge>
             <Badge variant='destructive'>失败 {progress.failed}</Badge>
+            {progress.skipped > 0 && (
+              <Badge variant='outline'>跳过 {progress.skipped}</Badge>
+            )}
           </div>
           {isRepeatMode && repeatStats && (
             <div className='space-y-2'>

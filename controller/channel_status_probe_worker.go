@@ -532,6 +532,13 @@ func executeChannelStatusProbeModelWithEndpoint(
 	}
 	probeCtx = service.WithChannelConcurrencyLease(probeCtx, channel.Id, lease)
 	probeResult := testChannel(probeCtx, channel, testUserId, modelName, endpointType, true)
+	if probeResult.unsupported {
+		lease.Release()
+		return channelStatusProbeOutcome{
+			Result: model.ChannelStatusProbeResultSkipped, StartedAt: startedAt, FinishedAt: common.GetTimestamp(),
+			ErrorCode: "channel_test_unsupported", ErrorMessage: "该模型不支持当前探测端点",
+		}
+	}
 	if service.IsChannelProbePolicySkip(probeResult.localErr) {
 		lease.Release()
 		return channelProbePolicySkippedOutcome(probeResult.localErr)

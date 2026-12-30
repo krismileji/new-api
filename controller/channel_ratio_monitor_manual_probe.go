@@ -6,6 +6,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -27,6 +28,39 @@ func isChannelTestContext(c *gin.Context) bool {
 
 func wasChannelTestRequestDispatched(c *gin.Context, response any) bool {
 	return c.GetBool(channelTestRequestDispatchedKey) || response != nil
+}
+
+// Both relay and task-image probes share the channel limits and the same
+// transport boundary for timing and unresolved costs.
+func beginChannelTestAttempt(c *gin.Context, channelID int) (time.Time, func(*testResult), error) {
+	ctx := c.Request.Context()
+	if err := service.CheckChannelProbeAllowed(ctx, channelID); err != nil {
+		return time.Time{}, nil, err
+	}
+	shared, err := service.AcquireChannelLimitProbeLease(ctx, channelID)
+	if err != nil {
+		return time.Time{}, nil, err
+	}
+	balance, err := service.AcquireChannelBalanceProbeLease(ctx, channelID)
+	if err != nil {
+		shared.Release()
+		return time.Time{}, nil, err
+	}
+	if shared != nil && shared.Context != nil {
+		c.Request = c.Request.WithContext(shared.Context)
+	}
+	service.BeginChannelDailyCostAttempt(c, channelID)
+	started := time.Now()
+	service.BeginChannelMonitorPerformanceAttempt(c, started)
+	return started, func(result *testResult) {
+		defer shared.Release()
+		defer balance.Release()
+		service.FinalizeChannelDailyCostAttempt(c, channelID, result.requestDispatched)
+		if result.requestDispatched && result.attemptDuration == nil {
+			duration := time.Since(started)
+			result.attemptDuration = &duration
+		}
+	}, nil
 }
 
 // Keep an in-flight manual probe tied to the group that sent it, even if

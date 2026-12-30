@@ -186,6 +186,44 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo, task *model
 			logContent = append(logContent, common.NewMessage("Billing parameters: {{params}}", map[string]any{"params": strings.Join(contents, ", ")}))
 		}
 	}
+	other := TaskConsumptionOther(c, info, task)
+	model.RecordConsumeLog(c, info.UserId, model.RecordConsumeLogParams{
+		ChannelId: info.ChannelId,
+		ModelName: info.OriginModelName,
+		TokenName: tokenName,
+		Quota:     info.PriceData.Quota,
+		Content:   logContent,
+		TokenId:   info.TokenId,
+		Group:     info.UsingGroup,
+		Other:     other,
+	})
+	model.UpdateUserUsedQuotaAndRequestCount(info.UserId, info.PriceData.Quota)
+	model.UpdateChannelUsedQuota(info.ChannelId, info.PriceData.Quota)
+	costEventId := ""
+	if task != nil && task.PrivateData.BillingContext != nil {
+		PrepareTaskChannelCost(c, task)
+		costEventId = task.PrivateData.BillingContext.ChannelCostEventId
+		settledCost, resolved, err := RecordTaskChannelDailyCost(c, task, info.PriceData)
+		if err != nil {
+			logger.LogError(c, fmt.Sprintf("持久化任务渠道成本失败 task %s: %s", task.TaskID, err.Error()))
+		} else if resolved {
+			task.PrivateData.BillingContext.ChannelCostNanoCNY = settledCost
+			task.PrivateData.BillingContext.ChannelCostResolved = true
+		}
+		if incomeErr := model.CompleteChannelMonitorTaskIncome(channelMonitorPublishContext(c), task.ID); incomeErr != nil {
+			model.MarkChannelMonitorIncomeGapAt(channelMonitorPublishContext(c), task.ChannelId, task.SubmitTime)
+			logger.LogWarn(c, "更新任务收入日期或成本状态失败: "+incomeErr.Error())
+		}
+	} else {
+		RecordPerCallChannelDailyCost(c, info.ChannelId, info.OriginModelName, info.PriceData)
+	}
+	EmitChannelMonitorSuccessEvent(c, info, ChannelMonitorSuccessEventInput{CostEventId: costEventId})
+}
+
+// TaskConsumptionOther records the same provider, validated usage and pricing
+// snapshot for a completed task and a channel-test quote. Quoting a test must
+// not increment the user's or channel's usage counters.
+func TaskConsumptionOther(c *gin.Context, info *relaycommon.RelayInfo, task *model.Task) *model.LogOther {
 	other := model.NewLogOther()
 	other.SetPublic("is_task", true)
 	other.SetPublic("request_path", c.Request.URL.Path)
@@ -221,37 +259,16 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo, task *model
 		other.SetAdmin("request_plugins", info.RequestPluginSteps)
 	}
 	AppendRequestPluginRecord(info, other)
-	model.RecordConsumeLog(c, info.UserId, model.RecordConsumeLogParams{
-		ChannelId: info.ChannelId,
-		ModelName: info.OriginModelName,
-		TokenName: tokenName,
-		Quota:     info.PriceData.Quota,
-		Content:   logContent,
-		TokenId:   info.TokenId,
-		Group:     info.UsingGroup,
-		Other:     other,
-	})
-	model.UpdateUserUsedQuotaAndRequestCount(info.UserId, info.PriceData.Quota)
-	model.UpdateChannelUsedQuota(info.ChannelId, info.PriceData.Quota)
-	costEventId := ""
-	if task != nil && task.PrivateData.BillingContext != nil {
-		PrepareTaskChannelCost(c, task)
-		costEventId = task.PrivateData.BillingContext.ChannelCostEventId
-		settledCost, resolved, err := RecordTaskChannelDailyCost(c, task, info.PriceData)
-		if err != nil {
-			logger.LogError(c, fmt.Sprintf("持久化任务渠道成本失败 task %s: %s", task.TaskID, err.Error()))
-		} else if resolved {
-			task.PrivateData.BillingContext.ChannelCostNanoCNY = settledCost
-			task.PrivateData.BillingContext.ChannelCostResolved = true
-		}
-		if incomeErr := model.CompleteChannelMonitorTaskIncome(channelMonitorPublishContext(c), task.ID); incomeErr != nil {
-			model.MarkChannelMonitorIncomeGapAt(channelMonitorPublishContext(c), task.ChannelId, task.SubmitTime)
-			logger.LogWarn(c, "更新任务收入日期或成本状态失败: "+incomeErr.Error())
-		}
-	} else {
-		RecordPerCallChannelDailyCost(c, info.ChannelId, info.OriginModelName, info.PriceData)
+	if info.IsChannelTest {
+		other.SetPublic("is_channel_test", true)
+		other.SetPublic(model.ChannelMonitorChannelTestLogKey, true)
+		AppendTaskPluginContextAuditInfo(c, other)
 	}
-	EmitChannelMonitorSuccessEvent(c, info, ChannelMonitorSuccessEventInput{CostEventId: costEventId})
+	if info.TaskPriceSource != "" {
+		other.SetAdmin("task_price_source", info.TaskPriceSource)
+		other.SetAdmin("task_price_model", info.TaskPriceModel)
+	}
+	return other
 }
 
 // ---------------------------------------------------------------------------

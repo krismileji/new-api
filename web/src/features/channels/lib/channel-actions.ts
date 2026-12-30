@@ -72,6 +72,8 @@ export const CHANNEL_TEST_DEFAULTS = {
   recordSample: true,
 } as const
 
+export const UNSUPPORTED_CHANNEL_TEST = 'channel_test_unsupported'
+
 function getChannelTestResponseTime(
   response: ChannelTestResponse
 ): number | undefined {
@@ -329,6 +331,11 @@ export async function handleTestChannel(
     } else {
       const errorMsg =
         getServerMessage(response) || i18next.t(ERROR_MESSAGES.TEST_FAILED)
+      if (response.error_code === UNSUPPORTED_CHANNEL_TEST) {
+        if (!options?.silent) toast.info(errorMsg)
+        onTestComplete?.(false, undefined, errorMsg, response.error_code)
+        return
+      }
       if (!options?.silent) {
         handleServerError(response, undefined, {
           title: i18next.t('{{target}} test failed', { target }),
