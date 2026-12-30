@@ -96,7 +96,15 @@
 
 **兼容性**　本地最新发布标签 `v1.0.0-rc.52` 没有下游调度表。先用该版初始化带渠道和路由能力的存量库，再用改动前的 `da71c829a` 写入 131 条带明细的物理路由，覆盖跨批迁移。SQLite 3.50.4、MySQL 8.2.0、PostgreSQL 16.16 均通过空库启动、重复启动、双写、分表、反向回填及改动前程序回读。功能测试覆盖评分替换、清空、删除、事务回滚、引用缺失、共享快照和逻辑渠道初始化。
 
-若生产验收达标，按[评分明细分表说明](docs/downstream/channel-monitor/smart-scheduling.md#评分明细分表)切换。
+**单实例一次更新**　确认主库只供这一台网关使用，先备份并排空旧实例的请求，等旧进程退出后，以 `CHANNEL_SMART_SCHEDULE_SCORE_STORAGE=auto` 启动新镜像。程序按批复制和比对评分明细，在每批提交前更新引用。启动日志出现“智能调度评分明细已校验，启用分表存储”后保持原配置即可。校验失败时尝试恢复原列，不能安全恢复时停止启动。该模式不检测其他容器，不能用于新旧进程重叠的滚动发布。
+
+**自动迁移验证**　SQLite 3.50.4、MySQL 8.2.0 和 PostgreSQL 16.16 均通过空库初始化、从 `v1.0.0-rc.52` 直接升级、带 131 条下游路由的存量库升级。各场景连续运行两次 `model.InitDB()`，核对路由能力、评分原文、路由版本、索引和唯一约束，并验证存量库可通过 `dual` 回到 `inline`。以下命令在独立测试库中通过，覆盖第二批复制错误、跨批回退、中断后续迁、缺失明细和调度回归。已设置 `SCHEDULE_FIX_MYSQL_DSN`、`SCHEDULE_FIX_POSTGRES_DSN`、`SCHEDULE_SNAPSHOT_MYSQL_DSN`、`SCHEDULE_SNAPSHOT_POSTGRES_DSN`。
+
+```powershell
+go test -count=1 -v ./model -run '^Test(SmartScheduleAutomaticScoreUpgrade|SmartScheduleRoutingDatabaseMatrix|ApplyChannelSmartScheduleRouteResultPersistsStructuredScoreSnapshot|ChannelSmartScheduleScoreDetails.*)$'
+```
+
+**多节点**　按[评分明细分表说明](docs/downstream/channel-monitor/smart-scheduling.md#评分明细分表)分步切换。
 
 1. 新增物理路由评分明细表，以稳定路由 ID 唯一关联。评分标量、有效时间、版本号和调度状态留在原行。明细仅随评分生成、替换、清空或路由删除同步变化。逻辑路由的独立状态暂不改动。
 2. 兼容版本先保留旧列为权威来源，在同一事务内同步新表。确认所有写入节点升级后，按主键分批回填并复核。回填时锁定并重读当前行，防止旧数据覆盖新评分或恢复已清空的明细。覆盖手动设主、探测恢复、稳定性解除、完整调度和删除重建。

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync/atomic"
 
 	"github.com/QuantumNous/new-api/common"
 	"gorm.io/gorm"
@@ -22,8 +23,19 @@ type channelSmartScheduleRouteScore struct {
 	Details ChannelSmartScheduleScoreDetailsJSON `gorm:"type:text;not null"`
 }
 
+// Only the startup migration can enable split writes in auto mode. Keep
+// the configured mode intact so a later process can retry a failed upgrade.
+var automaticRouteScoresReady atomic.Bool
+
 func routeScoreStorage() string {
-	return common.GetEnvOrDefaultString(routeScoreStorageEnv, "inline")
+	mode := common.GetEnvOrDefaultString(routeScoreStorageEnv, "inline")
+	if mode != "auto" {
+		return mode
+	}
+	if automaticRouteScoresReady.Load() {
+		return "split"
+	}
+	return "inline"
 }
 
 func (state *ChannelSmartScheduleRouteState) resolveScoreDetails(stored ChannelSmartScheduleScoreDetailsJSON) error {
@@ -38,24 +50,21 @@ func (state *ChannelSmartScheduleRouteState) resolveScoreDetails(stored ChannelS
 }
 
 func initializeRouteScoreStorage(db *gorm.DB, master bool) error {
-	mode := routeScoreStorage()
+	mode := common.GetEnvOrDefaultString(routeScoreStorageEnv, "inline")
 	switch mode {
 	case "inline":
 		if !db.Migrator().HasTable(&ChannelSmartScheduleRouteState{}) {
 			return nil
 		}
-		var refs []int64
-		if err := db.Model(&ChannelSmartScheduleRouteState{}).
-			Where("last_schedule_score_details = ?", externalRouteScore).Limit(1).Pluck("id", &refs).Error; err != nil {
-			return err
+		return requireInlineRouteScores(db)
+	case "auto":
+		if !master {
+			return errors.New("评分明细自动切换仅适用于单实例主节点，多节点请使用双写模式升级")
 		}
-		if len(refs) > 0 {
-			return errors.New("智能调度评分明细已分表，请先使用双写模式还原旧列")
-		}
-		return nil
+		automaticRouteScoresReady.Store(false)
 	case "dual", "split":
 	default:
-		return fmt.Errorf("%s 只允许 inline、dual 或 split", routeScoreStorageEnv)
+		return fmt.Errorf("%s 只允许 inline、auto、dual 或 split", routeScoreStorageEnv)
 	}
 	if !master {
 		if !db.Migrator().HasTable(&channelSmartScheduleRouteScore{}) {
@@ -63,10 +72,41 @@ func initializeRouteScoreStorage(db *gorm.DB, master bool) error {
 		}
 		return nil
 	}
-	if err := db.AutoMigrate(&channelSmartScheduleRouteScore{}); err != nil {
+	err := db.AutoMigrate(&channelSmartScheduleRouteScore{})
+	if err == nil {
+		err = migrateRouteScores(db, mode)
+	}
+	if mode != "auto" {
 		return err
 	}
-	return migrateRouteScores(db, mode)
+	if err == nil {
+		automaticRouteScoresReady.Store(true)
+		common.SysLog("智能调度评分明细已校验，启用分表存储")
+		return nil
+	}
+	// Earlier batches may already have committed, including after a lost
+	// COMMIT reply. Restore only references, never copy stale companion
+	// values over an inline score or a cleared score.
+	if restoreErr := migrateRouteScores(db, "restore"); restoreErr != nil {
+		return errors.Join(err, fmt.Errorf("还原智能调度评分明细失败: %w", restoreErr))
+	}
+	if checkErr := requireInlineRouteScores(db); checkErr != nil {
+		return errors.Join(err, checkErr)
+	}
+	common.SysError("智能调度评分明细自动分表失败，本次继续使用原列: " + err.Error())
+	return nil
+}
+
+func requireInlineRouteScores(db *gorm.DB) error {
+	var refs []int64
+	if err := db.Model(&ChannelSmartScheduleRouteState{}).
+		Where("last_schedule_score_details = ?", externalRouteScore).Limit(1).Pluck("id", &refs).Error; err != nil {
+		return err
+	}
+	if len(refs) > 0 {
+		return errors.New("智能调度评分明细已分表，请先使用双写模式还原旧列")
+	}
+	return nil
 }
 
 func migrateRouteScores(db *gorm.DB, mode string) error {
@@ -77,8 +117,11 @@ func migrateRouteScores(db *gorm.DB, mode string) error {
 	for {
 		var states []ChannelSmartScheduleRouteState
 		err := db.Transaction(func(tx *gorm.DB) error {
-			if err := lockForUpdate(tx).Select("id", "last_schedule_score_details").
-				Where("id > ?", cursor).Order("id").Limit(batchSize).Find(&states).Error; err != nil {
+			query := lockForUpdate(tx).Select("id", "last_schedule_score_details").Where("id > ?", cursor)
+			if mode == "restore" {
+				query = query.Where("last_schedule_score_details = ?", externalRouteScore)
+			}
+			if err := query.Order("id").Limit(batchSize).Find(&states).Error; err != nil {
 				return err
 			}
 			if len(states) == 0 {
@@ -98,31 +141,71 @@ func migrateRouteScores(db *gorm.DB, mode string) error {
 			for _, score := range scores {
 				stored[score.RouteID] = score.Details
 			}
-			var splitIDs []int64
+			var splitIDs, clearedIDs []int64
+			var pending []channelSmartScheduleRouteScore
 			for _, state := range states {
 				if state.LastScheduleScoreDetails == externalRouteScore {
 					if err := state.resolveScoreDetails(stored[state.Id]); err != nil {
 						return err
 					}
-					if mode == "dual" {
+					if mode == "dual" || mode == "restore" {
 						if err := tx.Model(&state).UpdateColumn("last_schedule_score_details", state.LastScheduleScoreDetails).Error; err != nil {
 							return err
 						}
 					}
 					continue
 				}
-				if state.LastScheduleScoreDetails != stored[state.Id] {
-					if err := storeRouteScoreTx(tx, state.Id, state.LastScheduleScoreDetails); err != nil {
-						return err
-					}
+				if mode == "restore" {
+					continue
 				}
-				if mode == "split" && state.LastScheduleScoreDetails != "" {
+				if state.LastScheduleScoreDetails == "" {
+					if _, exists := stored[state.Id]; exists {
+						clearedIDs = append(clearedIDs, state.Id)
+					}
+					continue
+				}
+				if state.LastScheduleScoreDetails != stored[state.Id] {
+					pending = append(pending, channelSmartScheduleRouteScore{RouteID: state.Id, Details: state.LastScheduleScoreDetails})
+				}
+				if mode == "split" || mode == "auto" {
 					splitIDs = append(splitIDs, state.Id)
 				}
 			}
+			if len(clearedIDs) > 0 {
+				if err := tx.Where("route_id IN ?", clearedIDs).Delete(&channelSmartScheduleRouteScore{}).Error; err != nil {
+					return err
+				}
+			}
+			if len(pending) > 0 {
+				if err := upsertRouteScoresTx(tx, pending); err != nil {
+					return err
+				}
+			}
+			if mode == "auto" && len(splitIDs) > 0 {
+				// Compare exact bytes in Go, independent of database collation.
+				var copied []channelSmartScheduleRouteScore
+				if err := tx.Where("route_id IN ?", splitIDs).Find(&copied).Error; err != nil {
+					return err
+				}
+				clear(stored)
+				for _, score := range copied {
+					stored[score.RouteID] = score.Details
+				}
+				for _, state := range states {
+					if state.LastScheduleScoreDetails != externalRouteScore && state.LastScheduleScoreDetails != stored[state.Id] {
+						return fmt.Errorf("智能调度路由 %d 的评分明细复制校验失败", state.Id)
+					}
+				}
+			}
 			if len(splitIDs) > 0 {
-				return tx.Model(&ChannelSmartScheduleRouteState{}).Where("id IN ?", splitIDs).
-					UpdateColumn("last_schedule_score_details", externalRouteScore).Error
+				result := tx.Model(&ChannelSmartScheduleRouteState{}).Where("id IN ?", splitIDs).
+					UpdateColumn("last_schedule_score_details", externalRouteScore)
+				if result.Error != nil {
+					return result.Error
+				}
+				if result.RowsAffected != int64(len(splitIDs)) {
+					return errors.New("智能调度评分明细切换行数不匹配")
+				}
 			}
 			return nil
 		})
@@ -132,14 +215,11 @@ func migrateRouteScores(db *gorm.DB, mode string) error {
 	}
 }
 
-func storeRouteScoreTx(tx *gorm.DB, id int64, details ChannelSmartScheduleScoreDetailsJSON) error {
-	if details == "" {
-		return tx.Where("route_id = ?", id).Delete(&channelSmartScheduleRouteScore{}).Error
-	}
+func upsertRouteScoresTx(tx *gorm.DB, scores []channelSmartScheduleRouteScore) error {
 	return tx.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "route_id"}},
 		DoUpdates: clause.AssignmentColumns([]string{"details"}),
-	}).Create(&channelSmartScheduleRouteScore{RouteID: id, Details: details}).Error
+	}).Create(&scores).Error
 }
 
 // The caller holds the physical route lock. Partial health updates bypass
@@ -158,7 +238,10 @@ func saveChannelSmartScheduleRouteStateTx(tx *gorm.DB, state *ChannelSmartSchedu
 		return err
 	}
 	state.Id = stored.Id
-	return storeRouteScoreTx(tx, stored.Id, details)
+	if details == "" {
+		return tx.Where("route_id = ?", stored.Id).Delete(&channelSmartScheduleRouteScore{}).Error
+	}
+	return upsertRouteScoresTx(tx, []channelSmartScheduleRouteScore{{RouteID: stored.Id, Details: details}})
 }
 
 // Fetch both parts in one statement so a concurrent full scoring run cannot

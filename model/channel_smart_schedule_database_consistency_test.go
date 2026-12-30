@@ -147,6 +147,75 @@ func TestChannelModifierRoutingDatabaseMatrix(t *testing.T) {
 	}
 }
 
+func TestSmartScheduleAutomaticScoreUpgrade(t *testing.T) {
+	for _, engine := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(engine, func(t *testing.T) {
+			var db *gorm.DB
+			if engine == "sqlite" {
+				db = setupChannelSmartScheduleRouteTestDB(t)
+			}
+			db = setupChannelSmartScheduleMonitorSnapshotMatrixDB(t, engine, db)
+			require.False(t, db.Migrator().HasTable(&channelSmartScheduleRouteScore{}))
+			previous := automaticRouteScoresReady.Load()
+			t.Cleanup(func() {
+				automaticRouteScoresReady.Store(previous)
+				assert.NoError(t, db.Migrator().DropTable(&channelSmartScheduleRouteScore{}))
+			})
+			t.Setenv(routeScoreStorageEnv, "auto")
+			require.Error(t, initializeRouteScoreStorage(db, false))
+			details, err := EncodeChannelSmartScheduleScoreDetails(&ChannelSmartScheduleScoreDetails{
+				Version: ChannelSmartScheduleScoreDetailsVersion, Strategy: "自动切换", WindowEnd: 123,
+			})
+			require.NoError(t, err)
+			// Cross the commit boundary so a damaged copy must also undo
+			// references already published by the preceding batch.
+			routes := make([]ChannelSmartScheduleRouteState, 129)
+			for i := range routes {
+				routes[i] = ChannelSmartScheduleRouteState{ChannelId: i + 1, GroupName: "vip", ModelName: "model-a",
+					LastScheduleScoreDetails: details, Revision: 42, RollingStabilityUpdatedAt: 101}
+			}
+			require.NoError(t, db.CreateInBatches(&routes, 16).Error)
+			last := routes[len(routes)-1].Id
+			corrupted := false
+			require.NoError(t, db.Callback().Create().After("gorm:create").Register("test:damaged-score", func(tx *gorm.DB) {
+				if tx.Statement.Table == "channel_smart_schedule_route_scores" {
+					result := tx.Session(&gorm.Session{NewDB: true}).Model(&channelSmartScheduleRouteScore{}).
+						Where("route_id = ?", last).UpdateColumn("details", "damaged")
+					tx.AddError(result.Error)
+					corrupted = result.RowsAffected == 1
+				}
+			}))
+			err = initializeRouteScoreStorage(db, true)
+			require.NoError(t, db.Callback().Create().Remove("test:damaged-score"))
+			require.NoError(t, err)
+			require.True(t, corrupted)
+			var restored []ChannelSmartScheduleRouteState
+			require.NoError(t, db.Order("id").Find(&restored).Error)
+			require.Equal(t, routes, restored)
+			// A change made while running inline must win over the stale copy.
+			routes[0].LastScheduleScoreDetails = ""
+			require.NoError(t, saveChannelSmartScheduleRouteStateTx(db, &routes[0]))
+			// Simulate an interrupted earlier upgrade with a valid reference.
+			require.NoError(t, db.Model(&routes[1]).UpdateColumn("last_schedule_score_details", externalRouteScore).Error)
+			routes[1].LastScheduleScoreDetails = details
+			for range 2 {
+				require.NoError(t, initializeRouteScoreStorage(db, true))
+				var loaded []ChannelSmartScheduleRouteState
+				require.NoError(t, loadScoredRouteStates(db.Order("id"), &loaded))
+				require.Equal(t, routes, loaded)
+				var lastRoute ChannelSmartScheduleRouteState
+				require.NoError(t, db.First(&lastRoute, last).Error)
+				assert.Equal(t, externalRouteScore, lastRoute.LastScheduleScoreDetails)
+			}
+			require.NoError(t, db.Delete(&channelSmartScheduleRouteScore{}, last).Error)
+			require.ErrorContains(t, initializeRouteScoreStorage(db, true), "分表评分明细缺失")
+			var missing ChannelSmartScheduleRouteState
+			require.NoError(t, db.First(&missing, last).Error)
+			assert.Equal(t, externalRouteScore, missing.LastScheduleScoreDetails)
+		})
+	}
+}
+
 func TestSmartScheduleRoutingDatabaseMatrix(t *testing.T) {
 	for _, engine := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(engine, func(t *testing.T) {

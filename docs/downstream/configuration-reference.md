@@ -47,7 +47,7 @@
 | `CHANNEL_MONITOR_AGGREGATION_BACKFILL_YIELD_MS` | `50` | 块间让出，最大 `5000` | 降低数据库压力 |
 | `CHANNEL_MONITOR_ADAPTIVE_REFRESH_MIN_INTERVAL_SECONDS` | `10` | `0..3600` | 调度运行时刷新最小间隔 |
 | `CHANNEL_SMART_SCHEDULE_ROUTE_SNAPSHOT_MAX_AGE_SECONDS` | `300` | Redis 路由快照最大年龄 | 过期后重新生成快照 |
-| `CHANNEL_SMART_SCHEDULE_SCORE_STORAGE` | `inline` | [物理路由评分明细存储](channel-monitor/smart-scheduling.md#评分明细分表) | 可选 `inline`、`dual`、`split`。切换和回退都要经过双写，直接设置到服务进程或容器环境后重启 |
+| `CHANNEL_SMART_SCHEDULE_SCORE_STORAGE` | `inline` | [物理路由评分明细存储](channel-monitor/smart-scheduling.md#评分明细分表) | 单实例且旧进程已退出时可设为 `auto`，一次启动完成迁移、校验和分表。多节点使用 `dual`、`split` 分步切换。回退前用 `dual` 还原原列 |
 | `CHANNEL_STATUS_PROBE_SCAN_INTERVAL_MS` | `1000` | `200..30000`，超出回退 `1000` | 状态探测 worker 扫描间隔 |
 | `CHANNEL_GROUP_MONITOR_SCAN_INTERVAL_MS` | `1000` | `200..30000`，超出回退 `1000` | 分组监控 worker 扫描间隔 |
 | `CHANNEL_UPSTREAM_MODEL_UPDATE_TASK_ENABLED` | `true` | 上游模型更新任务 | `false` 停止该系统任务 |
