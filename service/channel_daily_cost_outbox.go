@@ -91,6 +91,7 @@ type ChannelDailyCostOutboxRuntime struct {
 	lastDBRecoveryAt    atomic.Int64
 	lastRedisConsumerAt atomic.Int64
 	projectionRetry     atomic.Bool
+	projectionAckIDs    chan int64
 }
 
 type ChannelDailyCostReliableStats struct {
@@ -304,6 +305,13 @@ func (runtime *ChannelDailyCostOutboxRuntime) run(ctx context.Context) {
 		runtime.runDBRecovery(ctx)
 	}()
 	if runtime.redisEnabled {
+		windowMS := common.GetEnvOrDefault("CHANNEL_DAILY_COST_CONFIRM_WINDOW_MS", 0)
+		if windowMS > 0 && windowMS <= 100 && channelDailyCostReliableOutboxEnabled() {
+			runtime.projectionAckIDs = make(chan int64)
+			runtime.operationWait.Go(func() {
+				runtime.runProjectionConfirmations(time.Duration(windowMS) * time.Millisecond)
+			})
+		}
 		runtime.operationWait.Add(1)
 		go func() {
 			defer runtime.operationWait.Done()
@@ -312,6 +320,9 @@ func (runtime *ChannelDailyCostOutboxRuntime) run(ctx context.Context) {
 		runtime.operationWait.Add(1)
 		go func() {
 			defer runtime.operationWait.Done()
+			if runtime.projectionAckIDs != nil {
+				defer close(runtime.projectionAckIDs)
+			}
 			runtime.runRedisConsumer(ctx)
 		}()
 	}
@@ -373,6 +384,7 @@ func (runtime *ChannelDailyCostOutboxRuntime) initRedisStream(ctx context.Contex
 }
 
 func (runtime *ChannelDailyCostOutboxRuntime) consumeRedisBatch(ctx context.Context) error {
+	var confirmations chan<- int64
 	messages, err := runtime.claimRedisPending(ctx)
 	if err != nil {
 		return err
@@ -387,6 +399,9 @@ func (runtime *ChannelDailyCostOutboxRuntime) consumeRedisBatch(ctx context.Cont
 		messages, err = runtime.readNewRedisMessages(ctx)
 		if err != nil {
 			return err
+		}
+		if len(messages) == 1 {
+			confirmations = runtime.projectionAckIDs
 		}
 	}
 	if len(messages) == 0 {
@@ -446,7 +461,7 @@ func (runtime *ChannelDailyCostOutboxRuntime) consumeRedisBatch(ctx context.Cont
 	// deduplication. Redis delivery failures do not undo a successful database
 	// handoff: leave redis_projected_at unset for the recovery worker and still
 	// acknowledge the Stream messages once they are durably stored.
-	projectionErr := applyChannelDailyCostOutboxProjection(context.WithoutCancel(ctx), runtime.redisClient, records)
+	projectionErr := applyChannelDailyCostOutboxProjection(context.WithoutCancel(ctx), runtime.redisClient, records, confirmations)
 	// The rebuild owner or the next recovery pass picks up unconfirmed rows.
 	if projectionErr != nil && !errors.Is(projectionErr, errChannelDailyCostRebuilding) {
 		runtime.projectionRetry.Store(true)

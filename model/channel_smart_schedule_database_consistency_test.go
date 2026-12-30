@@ -188,6 +188,8 @@ func TestSmartScheduleRoutingDatabaseMatrix(t *testing.T) {
 			require.NoError(t, db.AutoMigrate(&Channel{}, &Ability{}, &ChannelSmartScheduleRouteState{},
 				&ChannelSmartScheduleGroupPause{}, &ChannelLogicalGroup{}, &ChannelLogicalGroupMember{},
 				&ChannelLogicalSmartScheduleRouteState{}, &ChannelSmartScheduleModelSampleState{}))
+			t.Setenv(routeScoreStorageEnv, "inline")
+			require.NoError(t, db.AutoMigrate(&channelSmartScheduleRouteScore{}))
 			db = db.Begin()
 			require.NoError(t, db.Error)
 			DB = db
@@ -466,6 +468,106 @@ func TestSmartScheduleRoutingDatabaseMatrix(t *testing.T) {
 					assert.False(t, outcome.Applied)
 					assert.NotEmpty(t, outcome.ConflictReason)
 				}
+			})
+			t.Run("评分明细分表、局部刷新与回滚", func(t *testing.T) {
+				t.Setenv(routeScoreStorageEnv, "dual")
+				require.NoError(t, migrateRouteScores(db, "dual"))
+				id := rows[0].State.Id
+				var original ChannelSmartScheduleRouteState
+				require.NoError(t, db.First(&original, id).Error)
+				assert.Equal(t, encodedDetails, original.LastScheduleScoreDetails)
+				var copyRow channelSmartScheduleRouteScore
+				require.NoError(t, db.First(&copyRow, id).Error)
+				assert.Equal(t, encodedDetails, copyRow.Details)
+
+				t.Setenv(routeScoreStorageEnv, "split")
+				for range 2 {
+					require.NoError(t, migrateRouteScores(db, "split"))
+				}
+				pool, err := GetChannelSmartScheduleRoutePool("vip", "model-a")
+				require.NoError(t, err)
+				require.Len(t, pool, 3)
+				assert.Equal(t, original, pool[0].State)
+				require.NoError(t, db.Delete(&copyRow).Error)
+				_, err = GetChannelSmartScheduleRouteSummaries()
+				require.Error(t, err, "缺失明细必须显式报告")
+				require.Error(t, migrateRouteScores(db, "dual"), "不得用空值覆盖丢失的评分")
+				hot, err := GetChannelSmartScheduleRoutePoolForRefresh(t.Context(), "vip", "model-a")
+				require.NoError(t, err)
+				require.Len(t, hot, 3)
+				require.NoError(t, db.Create(&copyRow).Error)
+				logicalRow, err := seedLogicalSmartScheduleRouteTx(db, ChannelLogicalSmartScheduleRouteState{
+					LogicalGroupID: logical.Id, LogicalRevision: 3, GroupName: "vip", ModelName: "model-a",
+				}, hot[0].State, 100, 100)
+				require.NoError(t, err)
+				seeded, err := decodeLogicalSmartScheduleRouteState(logicalRow.StateJSON)
+				require.NoError(t, err)
+				assert.Equal(t, encodedDetails, seeded.LastScheduleScoreDetails)
+
+				update := ChannelSmartScheduleRouteResultUpdate{
+					ChannelId: original.ChannelId, Group: "vip", Model: "model-a",
+					AdaptiveOverlayOnly: true, RollingStabilitySet: true, RollingStabilityUpdatedAt: 103,
+				}
+				_, err = ApplyChannelSmartScheduleRouteResults([]ChannelSmartScheduleRouteResultUpdate{update})
+				require.NoError(t, err)
+				snapshot, err := loadChannelCacheSnapshot()
+				require.NoError(t, err)
+				require.Len(t, snapshot.monitorReadModel.Routes, 3)
+				assert.Equal(t, encodedDetails, snapshot.monitorReadModel.Routes[0].State.LastScheduleScoreDetails)
+				assert.EqualValues(t, 103, snapshot.monitorReadModel.Routes[0].State.RollingStabilityUpdatedAt)
+
+				changed := *details
+				changed.WindowEnd = 200
+				next, err := EncodeChannelSmartScheduleScoreDetails(&changed)
+				require.NoError(t, err)
+				full := ChannelSmartScheduleRouteResultUpdate{
+					ChannelId: original.ChannelId, Group: "vip", Model: "model-a", Score: &score, ScoreDetails: &changed,
+				}
+				clearPeer := full
+				clearPeer.ChannelId, clearPeer.ScoreDetails = rows[1].ChannelId, nil
+				require.ErrorIs(t, db.Transaction(func(tx *gorm.DB) error {
+					rolledBack := original
+					rolledBack.Revision++
+					rolledBack.LastScheduleScoreDetails = next
+					if err := saveChannelSmartScheduleRouteStateTx(tx, &rolledBack); err != nil {
+						return err
+					}
+					return assert.AnError
+				}), assert.AnError)
+				unchanged, err := GetChannelSmartScheduleRoutePool("vip", "model-a")
+				require.NoError(t, err)
+				require.Len(t, unchanged, 3)
+				assert.Equal(t, encodedDetails, unchanged[0].State.LastScheduleScoreDetails)
+				assert.Equal(t, original.Revision+1, unchanged[0].State.Revision)
+				_, err = ApplyChannelSmartScheduleRouteResults([]ChannelSmartScheduleRouteResultUpdate{full, clearPeer})
+				require.NoError(t, err)
+				list, err := GetChannelSmartScheduleRouteSummaries()
+				require.NoError(t, err)
+				require.Len(t, list, 3)
+				assert.Equal(t, next, list[0].State.LastScheduleScoreDetails)
+				assert.Empty(t, list[1].State.LastScheduleScoreDetails)
+				assert.Equal(t, encodedDetails, list[2].State.LastScheduleScoreDetails)
+
+				t.Setenv(routeScoreStorageEnv, "inline")
+				require.Error(t, initializeRouteScoreStorage(db, false))
+				t.Setenv(routeScoreStorageEnv, "split")
+				require.NoError(t, deleteObsoleteChannelSmartScheduleRouteStates(db, rows[2].ChannelId, nil))
+				var remaining []channelSmartScheduleRouteScore
+				require.NoError(t, db.Find(&remaining).Error)
+				require.Len(t, remaining, 1)
+				assert.Equal(t, next, remaining[0].Details)
+
+				t.Setenv(routeScoreStorageEnv, "dual")
+				for range 2 {
+					require.NoError(t, migrateRouteScores(db, "dual"))
+				}
+				t.Setenv(routeScoreStorageEnv, "inline")
+				require.NoError(t, initializeRouteScoreStorage(db, false))
+				var restored []ChannelSmartScheduleRouteState
+				require.NoError(t, db.Order("id").Find(&restored).Error)
+				require.Len(t, restored, 2)
+				assert.Equal(t, list[0].State, restored[0])
+				assert.Equal(t, list[1].State, restored[1])
 			})
 			versionQuery := "SELECT version()"
 			if engine == "sqlite" {

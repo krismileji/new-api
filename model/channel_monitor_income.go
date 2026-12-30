@@ -193,7 +193,9 @@ func PrepareChannelMonitorIncomeWithReservation(ctx context.Context, record *Cha
 		}
 	}
 	if reservationKey != "" || saved.Status == "reserved" {
-		if err := DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		directConfirmation := false
+		prepare := func(tx *gorm.DB) error {
+			saved = ChannelMonitorIncome{}
 			if err := lockForUpdate(tx).Where("settlement_key = ?", record.SettlementKey).First(&saved).Error; err != nil {
 				return err
 			}
@@ -209,9 +211,14 @@ func PrepareChannelMonitorIncomeWithReservation(ctx context.Context, record *Cha
 				return errors.New("预扣记录状态已改变，请重新核对")
 			}
 			updates := map[string]any{"channel_id": record.ChannelID, "cost_event_id": record.CostEventID,
-				"cost_recorded": 0, "api_key_key": record.APIKeyKey, "api_key_name": record.APIKeyName,
+				"api_key_key": record.APIKeyKey, "api_key_name": record.APIKeyName,
 				"model_key": record.ModelKey, "model_name": record.ModelName, "group_name": record.GroupName,
 				"updated_at": time.Now().Unix()}
+			// A cost worker can finish before final attribution. Keep its
+			// confirmed day only when the same channel and event still apply.
+			if saved.ChannelID != record.ChannelID || saved.CostEventID != record.CostEventID || record.CostEventID == "" {
+				updates["cost_recorded"] = 0
+			}
 			if record.Status == "funding_pending" {
 				if saved.Quota != record.Quota-int64(record.FundingDelta) || saved.FundingTokenID != record.FundingTokenID || saved.FundingSubscriptionID != record.FundingSubscriptionID {
 					return errors.New("最终结算与预扣资金不匹配")
@@ -222,13 +229,26 @@ func PrepareChannelMonitorIncomeWithReservation(ctx context.Context, record *Cha
 				}
 				updates["quota"], updates["income_nano_cny"] = record.Quota, amount
 				updates["status"], updates["funding_delta"] = "funding_pending", record.FundingDelta
+				// The locked wallet reservation already paid both balances. Only
+				// attribution remains. Subscription settlement still checks its period.
+				if !directConfirmation && reservationKey != "" && saved.BillingSource == "wallet" && record.FundingDelta == 0 {
+					directConfirmation = true
+					updates["status"] = "settled"
+				}
 			}
 			// Task submissions keep reserved until task insertion and funding
 			// adjustment commit together; a crash here still needs manual review.
 			// All assignments here are literal values. GORM applies them to
 			// the locked model too, so it already contains the final snapshot.
 			return tx.Model(&saved).Updates(updates).Error
-		}); err != nil {
+		}
+		err := DB.WithContext(ctx).Transaction(prepare)
+		if err != nil && directConfirmation && ctx.Err() == nil {
+			// Fall back to the durable pending instruction on failure. Re-lock
+			// and check for a lost COMMIT reply before changing anything.
+			err = DB.WithContext(ctx).Transaction(prepare)
+		}
+		if err != nil {
 			return err
 		}
 	}

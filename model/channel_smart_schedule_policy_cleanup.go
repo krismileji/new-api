@@ -68,9 +68,12 @@ func clearRemovedChannelSmartSchedulePolicyRoutesTx(tx *gorm.DB, previousRaw, cu
 	if result.Error != nil {
 		return false, result.Error
 	}
-	changed := result.RowsAffected > 0
+	removed, err := deleteScheduleRouteStatesTx(tx, "group_name IN ?", removedGroups)
+	if err != nil {
+		return false, err
+	}
+	changed := result.RowsAffected > 0 || removed
 	for _, table := range []any{
-		&ChannelSmartScheduleRouteState{},
 		&ChannelSmartScheduleGroupPause{},
 		&ChannelLogicalSmartScheduleRouteState{},
 		&ChannelLogicalSmartScheduleSampleState{},

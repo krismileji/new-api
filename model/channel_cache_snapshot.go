@@ -40,9 +40,7 @@ func loadChannelCacheSnapshotFromDB(db *gorm.DB, channelColumns ...string) (snap
 		return snapshot, err
 	}
 	if db.Migrator().HasTable(&ChannelSmartScheduleRouteState{}) {
-		if err := db.
-			Order("channel_id ASC, group_name ASC, model_name ASC").
-			Find(&snapshot.smartScheduleStates).Error; err != nil {
+		if err := loadScoredRouteStates(db.Order("channel_id ASC, group_name ASC, model_name ASC"), &snapshot.smartScheduleStates); err != nil {
 			return snapshot, err
 		}
 	}

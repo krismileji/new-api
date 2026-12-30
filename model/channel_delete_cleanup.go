@@ -161,12 +161,14 @@ func deleteChannelRowsWithMonitorDataTx(tx *gorm.DB, channelIds []int) (int64, b
 }
 
 func deleteChannelMonitorDataTx(tx *gorm.DB, channelIds []int) error {
+	if _, err := deleteScheduleRouteStatesTx(tx, "channel_id IN ?", channelIds); err != nil {
+		return err
+	}
 	monitorTables := []any{
 		&ChannelMonitorMinuteRouteMetric{},
 		&ChannelMonitorMinuteAPIKeyMetric{},
 		&ChannelMonitorMinuteDurationBucket{},
 		&ChannelRatioMonitor{},
-		&ChannelSmartScheduleRouteState{},
 		&ChannelSmartScheduleChannelPrimaryRule{},
 		&ChannelSmartScheduleGroupPause{},
 		&ChannelSmartScheduleModelSampleState{},

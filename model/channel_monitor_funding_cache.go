@@ -20,16 +20,34 @@ type ChannelMonitorFundingCacheRepair struct {
 	UpdatedAt int64  `gorm:"not null;index"`
 }
 
+// Only unclaimed repairs can share a revision. All recovery workers must
+// understand this marker before writers enable coalescing.
+const queuedFundingCacheRepair = "queued-v2"
+
 func queueChannelMonitorFundingCacheRepair(tx *gorm.DB, key string) error {
 	if !common.RedisEnabled {
 		return nil
 	}
-	return tx.Clauses(clause.OnConflict{
+	conflict := clause.OnConflict{
 		Columns: []clause.Column{{Name: "cache_key"}},
 		// Keep the oldest pending timestamp so a busy account cannot be
 		// continually moved behind other accounts during a repair backlog.
 		DoUpdates: clause.AssignmentColumns([]string{"revision"}),
-	}).Create(&ChannelMonitorFundingCacheRepair{CacheKey: key, Revision: common.GetUUID(), UpdatedAt: time.Now().Unix()}).Error
+	}
+	var revision string
+	if common.GetEnvOrDefaultBool("CHANNEL_MONITOR_COALESCE_FUNDING_CACHE_REPAIRS", false) {
+		revision = queuedFundingCacheRepair
+		// MySQL skips unchanged values. Avoid rewriting the row on the
+		// other dialects too, while still replacing an in-flight claim.
+		if !common.UsingMainDatabase(common.DatabaseTypeMySQL) {
+			conflict.Where = clause.Where{Exprs: []clause.Expression{
+				clause.Neq{Column: clause.Column{Table: clause.CurrentTable, Name: "revision"}, Value: revision},
+			}}
+		}
+	} else {
+		revision = common.GetUUID()
+	}
+	return tx.Clauses(conflict).Create(&ChannelMonitorFundingCacheRepair{CacheKey: key, Revision: revision, UpdatedAt: time.Now().Unix()}).Error
 }
 
 func fundingCacheGeneration(key string) (string, error) {
@@ -136,7 +154,23 @@ return 1`, []string{cursorKey}, saved, string(next)).Int()
 			return completed, errors.Join(failures, err)
 		}
 		saved = string(next)
-		err = invalidateFundingCacheKeys(recordCtx, client, []string{repair.CacheKey})
+		// Claim BEFORE Redis, even after writers turn coalescing off. A debit
+		// after the claim replaces this UUID, so our ACK cannot erase it.
+		// An interrupted claim is retried like any legacy UUID revision.
+		if repair.Revision == queuedFundingCacheRepair {
+			repair.Revision = common.GetUUID()
+			claim := DB.WithContext(recordCtx).Model(&ChannelMonitorFundingCacheRepair{}).
+				Where("cache_key = ? AND revision = ?", repair.CacheKey, queuedFundingCacheRepair).
+				UpdateColumn("revision", repair.Revision)
+			err = claim.Error
+			if err == nil && claim.RowsAffected == 0 {
+				cancel()
+				continue
+			}
+		}
+		if err == nil {
+			err = invalidateFundingCacheKeys(recordCtx, client, []string{repair.CacheKey})
+		}
 		// A concurrent commit replaces Revision; never ACK that newer intent.
 		if err == nil {
 			result := DB.WithContext(recordCtx).Where("cache_key = ? AND revision = ?", repair.CacheKey, repair.Revision).Delete(&ChannelMonitorFundingCacheRepair{})

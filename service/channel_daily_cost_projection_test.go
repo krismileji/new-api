@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -68,10 +69,14 @@ func verifyChannelDailyCostStreamProjection(t *testing.T, db *gorm.DB, client *r
 	hook := &channelDailyCostProjectionFailureHook{}
 	client.AddHook(hook)
 	var failConfirmation atomic.Bool
+	var confirmationWrites atomic.Int64
 	require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:cost_projection_confirmation", func(tx *gorm.DB) {
 		values, ok := tx.Statement.Dest.(map[string]interface{})
-		if ok && tx.Statement.Table == "channel_daily_cost_outboxes" && values["redis_projected_at"] != nil && failConfirmation.Load() {
-			tx.AddError(assert.AnError)
+		if ok && tx.Statement.Table == "channel_daily_cost_outboxes" && values["redis_projected_at"] != nil {
+			confirmationWrites.Add(1)
+			if failConfirmation.Load() {
+				tx.AddError(assert.AnError)
+			}
 		}
 	}))
 
@@ -100,6 +105,37 @@ func verifyChannelDailyCostStreamProjection(t *testing.T, db *gorm.DB, client *r
 		require.NoError(t, runtime.consumeRedisBatch(ctx))
 		assert.Equal(t, "200", client.HGet(ctx, key, "channel:101:"+channelMonitorRedisSharedMetricSettledCost).Val())
 		assert.Equal(t, "2", client.HGet(ctx, key, "channel:101:"+channelMonitorRedisSharedMetricSettledRequests).Val())
+	})
+
+	t.Run("单条事件立即显示且停机时合并确认", func(t *testing.T) {
+		// Hold the confirmation worker until both independent deliveries
+		// finish. No timer or network scheduling assumptions are needed.
+		runtime.projectionAckIDs = make(chan int64, 2)
+		defer func() { runtime.projectionAckIDs = nil }()
+		before := confirmationWrites.Load()
+		for _, id := range []string{"confirm-first", "confirm-second"} {
+			delta := newCM07ChannelDailyCostDelta(id, 111, 125)
+			delta.OccurredAt = now
+			require.NoError(t, publishChannelDailyCostReliableEvent(ctx, delta))
+			require.NoError(t, runtime.consumeRedisBatch(ctx))
+		}
+		assert.Zero(t, client.XLen(ctx, ChannelDailyCostRedisStream).Val())
+		assert.Equal(t, "250", client.HGet(ctx, key, "channel:111:"+channelMonitorRedisSharedMetricSettledCost).Val())
+		var rows []model.ChannelDailyCostOutbox
+		require.NoError(t, db.Where("channel_id = ?", 111).Find(&rows).Error)
+		require.Len(t, rows, 2)
+		for _, row := range rows {
+			assert.Zero(t, row.RedisProjectedAt)
+		}
+		close(runtime.projectionAckIDs)
+		runtime.runProjectionConfirmations(100 * time.Millisecond)
+		assert.EqualValues(t, 1, confirmationWrites.Load()-before)
+		require.NoError(t, db.Where("channel_id = ?", 111).Find(&rows).Error)
+		require.Len(t, rows, 2)
+		for _, row := range rows {
+			assert.NotZero(t, row.RedisProjectedAt)
+			assert.Zero(t, row.ProcessedAt)
+		}
 	})
 
 	t.Run("确认失败后重放不重复累计", func(t *testing.T) {
@@ -140,23 +176,45 @@ func verifyChannelDailyCostStreamProjection(t *testing.T, db *gorm.DB, client *r
 		assert.NotZero(t, row.RedisProjectedAt)
 	})
 
-	t.Run("统计成功但确认标记失败不重复累计", func(t *testing.T) {
-		delta := newCM07ChannelDailyCostDelta("confirmation-recovery", 104, 425)
-		delta.OccurredAt = now
-		require.NoError(t, publishChannelDailyCostReliableEvent(ctx, delta))
-		failConfirmation.Store(true)
-		require.NoError(t, runtime.consumeRedisBatch(ctx))
-		failConfirmation.Store(false)
-		assert.Equal(t, "425", client.HGet(ctx, key, "channel:104:"+channelMonitorRedisSharedMetricSettledCost).Val())
-		var row model.ChannelDailyCostOutbox
-		require.NoError(t, db.First(&row, "event_id = ?", delta.EventId).Error)
-		assert.Zero(t, row.RedisProjectedAt)
-		_, err := runtime.recoverRedisCostProjections(ctx)
-		require.NoError(t, err)
-		assert.Equal(t, "425", client.HGet(ctx, key, "channel:104:"+channelMonitorRedisSharedMetricSettledCost).Val())
-		require.NoError(t, db.First(&row, row.Id).Error)
-		assert.NotZero(t, row.RedisProjectedAt)
-	})
+	for _, tc := range []struct {
+		name    string
+		id      string
+		channel int
+		batch   bool
+	}{
+		{"统计成功但确认标记失败不重复累计", "confirmation-recovery", 104, false},
+		{"批量确认失败后仍可从数据库补偿", "batch-confirmation-recovery", 112, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			delta := newCM07ChannelDailyCostDelta(tc.id, tc.channel, 425)
+			delta.OccurredAt = now
+			require.NoError(t, publishChannelDailyCostReliableEvent(ctx, delta))
+			if tc.batch {
+				runtime.projectionAckIDs = make(chan int64, 1)
+				defer func() { runtime.projectionAckIDs = nil }()
+			}
+			runtime.projectionRetry.Store(false)
+			failConfirmation.Store(true)
+			require.NoError(t, runtime.consumeRedisBatch(ctx))
+			if tc.batch {
+				require.False(t, runtime.projectionRetry.Load())
+				close(runtime.projectionAckIDs)
+				runtime.runProjectionConfirmations(50 * time.Millisecond)
+			}
+			failConfirmation.Store(false)
+			assert.True(t, runtime.projectionRetry.Load())
+			field := "channel:" + strconv.Itoa(tc.channel) + ":" + channelMonitorRedisSharedMetricSettledCost
+			assert.Equal(t, "425", client.HGet(ctx, key, field).Val())
+			var row model.ChannelDailyCostOutbox
+			require.NoError(t, db.First(&row, "event_id = ?", delta.EventId).Error)
+			assert.Zero(t, row.RedisProjectedAt)
+			_, err := runtime.recoverRedisCostProjections(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, "425", client.HGet(ctx, key, field).Val())
+			require.NoError(t, db.First(&row, row.Id).Error)
+			assert.NotZero(t, row.RedisProjectedAt)
+		})
+	}
 
 	t.Run("冲突批次只统计最终提交的有效记录", func(t *testing.T) {
 		existing := newCM07ChannelDailyCostDelta("projection-collision", 105, 100)
@@ -243,6 +301,46 @@ func verifyChannelDailyCostStreamProjection(t *testing.T, db *gorm.DB, client *r
 		require.NoError(t, db.First(&row, row.Id).Error)
 		assert.NotZero(t, row.RedisProjectedAt)
 		assert.Equal(t, "125", client.HGet(ctx, key, "channel:110:"+channelMonitorRedisSharedMetricSettledCost).Val())
+	})
+}
+
+func TestDailyCostConfirmationDeadline(t *testing.T) {
+	db, _, client := setupCM07ChannelDailyCostOutboxTest(t)
+	require.NoError(t, client.Ping(t.Context()).Err())
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		runtime := newCM07ChannelDailyCostRuntime(client, "confirmation-deadline")
+		require.NoError(t, runtime.initRedisStream(ctx))
+		day := model.ChannelDailyCostDayStart(time.Now().Unix())
+		require.NoError(t, rebuildChannelMonitorReliableDailyCosts(ctx, client, day))
+		runtime.projectionAckIDs = make(chan int64)
+		defer close(runtime.projectionAckIDs)
+		delta := newCM07ChannelDailyCostDelta("worker-busy", 113, 125)
+		delta.OccurredAt = time.Now().Unix()
+		require.NoError(t, publishChannelDailyCostReliableEvent(ctx, delta))
+		require.NoError(t, runtime.consumeRedisBatch(ctx))
+		var first model.ChannelDailyCostOutbox
+		require.NoError(t, db.First(&first, "event_id = ?", delta.EventId).Error)
+		assert.NotZero(t, first.RedisProjectedAt, "确认任务忙时直接写回")
+
+		go runtime.runProjectionConfirmations(100 * time.Millisecond)
+		synctest.Wait()
+		delta.EventId = "deadline-first"
+		require.NoError(t, publishChannelDailyCostReliableEvent(ctx, delta))
+		require.NoError(t, runtime.consumeRedisBatch(ctx))
+		time.Sleep(75 * time.Millisecond)
+		delta.EventId = "deadline-second"
+		require.NoError(t, publishChannelDailyCostReliableEvent(ctx, delta))
+		require.NoError(t, runtime.consumeRedisBatch(ctx))
+		synctest.Wait()
+		var count int64
+		query := db.Model(&model.ChannelDailyCostOutbox{}).Where("id <> ? AND redis_projected_at > 0", first.Id)
+		require.NoError(t, query.Count(&count).Error)
+		assert.Zero(t, count)
+		time.Sleep(25 * time.Millisecond)
+		synctest.Wait()
+		require.NoError(t, query.Count(&count).Error)
+		assert.EqualValues(t, 2, count, "新事件不能延长第一条的确认窗口")
 	})
 }
 

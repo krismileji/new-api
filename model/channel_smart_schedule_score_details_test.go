@@ -11,7 +11,18 @@ import (
 )
 
 func TestApplyChannelSmartScheduleRouteResultPersistsStructuredScoreSnapshot(t *testing.T) {
+	for _, mode := range []string{"inline", "dual", "split"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv(routeScoreStorageEnv, mode)
+			verifyPersistedRouteScoreSnapshot(t)
+		})
+	}
+}
+
+func verifyPersistedRouteScoreSnapshot(t *testing.T) {
+	t.Helper()
 	db := setupChannelSmartScheduleRouteTestDB(t)
+	require.NoError(t, initializeRouteScoreStorage(db, true))
 	priority := int64(80)
 	weight := uint(50)
 	ratio := 1.25
@@ -81,7 +92,18 @@ func TestApplyChannelSmartScheduleRouteResultPersistsStructuredScoreSnapshot(t *
 	require.NoError(t, db.Where(
 		"channel_id = ? AND group_name = ? AND model_name = ?", 3201, "vip", "model-a",
 	).First(&stored).Error)
-	decoded, err := stored.LastScheduleScoreDetails.Decode()
+	persisted := stored.LastScheduleScoreDetails
+	if routeScoreStorage() != "inline" {
+		var score channelSmartScheduleRouteScore
+		require.NoError(t, db.First(&score, stored.Id).Error)
+		if routeScoreStorage() == "dual" {
+			assert.Equal(t, persisted, score.Details)
+		} else {
+			assert.NotContains(t, string(persisted), "权重调整为 900")
+		}
+		persisted = score.Details
+	}
+	decoded, err := persisted.Decode()
 	require.NoError(t, err)
 	require.NotNil(t, decoded)
 	require.NotNil(t, decoded.Inputs.CostRatio.Value)

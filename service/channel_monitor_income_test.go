@@ -316,7 +316,7 @@ func TestChannelMonitorIncomeReservedSessionLifecycle(t *testing.T) {
 	t.Cleanup(func() { model.ChannelMonitorIncomeReady.Store(ready) })
 	t.Setenv("CHANNEL_MONITOR_INCOME_GAP_DIR", t.TempDir())
 	require.NoError(t, model.DB.AutoMigrate(&model.ChannelMonitorIncome{}, &model.ChannelMonitorIncomeRecoveryCursor{}, &model.ChannelMonitorIncomeGap{}, &model.ChannelDailyCostOutbox{}, &model.ChannelLocalResponseRefund{}))
-	for _, scenario := range []string{"zero_refund", "supplement_refund", "supplement_rejected", "local_refund_recovery", "lost_final_instruction", "channel_retry", "selected_before_handler"} {
+	for _, scenario := range []string{"exact_wallet", "zero_refund", "supplement_refund", "supplement_rejected", "local_refund_recovery", "lost_final_instruction", "channel_retry", "selected_before_handler"} {
 		t.Run(scenario, func(t *testing.T) {
 			truncate(t)
 			seedUser(t, 9841, 10000)
@@ -347,6 +347,11 @@ func TestChannelMonitorIncomeReservedSessionLifecycle(t *testing.T) {
 			})
 			wantCharge, wantStatus := 0, "settled"
 			switch scenario {
+			case "exact_wallet":
+				require.NoError(t, SettleBilling(ctx, info, quota))
+				assert.False(t, session.NeedsRefund())
+				session.Refund(ctx)
+				wantCharge = quota
 			case "zero_refund", "supplement_refund", "supplement_rejected":
 				if scenario == "supplement_refund" {
 					require.NoError(t, session.Reserve(150))

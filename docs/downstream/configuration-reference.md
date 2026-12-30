@@ -28,6 +28,8 @@
 | --- | --- | --- | --- |
 | `CHANNEL_LOGICAL_GROUP_ENABLED` | `true` | 全局逻辑归组开关 | `false` 时新请求走物理渠道路径，关系和历史保留 |
 | `CHANNEL_DAILY_COST_RELIABLE_OUTBOX` | `true` | 成本可靠 outbox | `false` 只作为整批紧急回滚到内存 batcher |
+| `CHANNEL_DAILY_COST_CONFIRM_WINDOW_MS` | `0` | [成本投影确认合批](channel-monitor/cost-statistics.md) | 启用 Redis 和可靠成本记录时，单条新消息成功投影后可合并写回确认标记。设为 1～100 毫秒，最多 16 条。其他值关闭，重启生效 |
+| `CHANNEL_MONITOR_COALESCE_FUNDING_CACHE_REPAIRS` | `false` | [额度缓存修复合并](channel-monitor/profit.md) | Redis 启用时合并同一键尚未领取的修复记录。所有节点升级且旧恢复任务退出后才能开启，降级前须先关闭并清空合并标记 |
 | `CHANNEL_MONITOR_CONSUMER_ID` | 空 | 消费者身份；否则回退 `INSTANCE_ID` / `POD_NAME` / `HOSTNAME` | 多实例必须可区分，避免租约互相覆盖 |
 | `CHANNEL_MONITOR_EVENT_WRITER_QUEUE_CAPACITY` | `8192` | 事件发布队列容量 | 队列满时丢弃普通监控样本并计数，不同步兜底 |
 | `CHANNEL_MONITOR_EVENT_WRITER_WORKERS` | `1` | 发布 worker 数 | 加大可提高 XADD 吞吐 |
@@ -45,6 +47,7 @@
 | `CHANNEL_MONITOR_AGGREGATION_BACKFILL_YIELD_MS` | `50` | 块间让出，最大 `5000` | 降低数据库压力 |
 | `CHANNEL_MONITOR_ADAPTIVE_REFRESH_MIN_INTERVAL_SECONDS` | `10` | `0..3600` | 调度运行时刷新最小间隔 |
 | `CHANNEL_SMART_SCHEDULE_ROUTE_SNAPSHOT_MAX_AGE_SECONDS` | `300` | Redis 路由快照最大年龄 | 过期后重新生成快照 |
+| `CHANNEL_SMART_SCHEDULE_SCORE_STORAGE` | `inline` | [物理路由评分明细存储](channel-monitor/smart-scheduling.md#评分明细分表) | 可选 `inline`、`dual`、`split`。切换和回退都要经过双写，直接设置到服务进程或容器环境后重启 |
 | `CHANNEL_STATUS_PROBE_SCAN_INTERVAL_MS` | `1000` | `200..30000`，超出回退 `1000` | 状态探测 worker 扫描间隔 |
 | `CHANNEL_GROUP_MONITOR_SCAN_INTERVAL_MS` | `1000` | `200..30000`，超出回退 `1000` | 分组监控 worker 扫描间隔 |
 | `CHANNEL_UPSTREAM_MODEL_UPDATE_TASK_ENABLED` | `true` | 上游模型更新任务 | `false` 停止该系统任务 |

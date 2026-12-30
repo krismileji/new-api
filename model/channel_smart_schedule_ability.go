@@ -222,15 +222,14 @@ func deleteObsoleteChannelSmartScheduleRouteStates(
 	if len(staleIDs) == 0 {
 		return nil
 	}
-	return tx.Where("id IN ?", staleIDs).Delete(&ChannelSmartScheduleRouteState{}).Error
+	_, err := deleteScheduleRouteStatesTx(tx, "id IN ?", staleIDs)
+	return err
 }
 
 func deleteChannelSmartScheduleRouteStatesForMissingChannels(tx *gorm.DB) error {
-	if !tx.Migrator().HasTable(&ChannelSmartScheduleRouteState{}) {
-		return nil
-	}
-	return tx.Where(
+	_, err := deleteScheduleRouteStatesTx(tx,
 		"NOT EXISTS (?)",
 		tx.Model(&Channel{}).Select("1").Where("channels.id = channel_smart_schedule_route_states.channel_id"),
-	).Delete(&ChannelSmartScheduleRouteState{}).Error
+	)
+	return err
 }

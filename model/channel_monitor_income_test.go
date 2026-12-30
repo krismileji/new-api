@@ -180,9 +180,12 @@ func TestChannelMonitorIncomeReservationDatabase(t *testing.T) {
 			_, err = ReserveChannelMonitorIncome(t.Context(), &entry, key)
 			require.ErrorIs(t, err, ErrChannelMonitorWalletInsufficient)
 			entry.ID, entry.Quota = 0, 100
+			entry.CostEventID = "first-attempt"
 			require.NoError(t, db.Model(&wallet).Update("quota", 100).Error)
 			_, err = ReserveChannelMonitorIncome(t.Context(), &entry, key)
 			require.NoError(t, err)
+			costAt := entry.DayStart + 86400
+			require.NoError(t, ConfirmChannelMonitorCostIncome(db, []ChannelDailyCostOutbox{{EventId: entry.CostEventID, OccurredAt: costAt}}))
 			require.ErrorIs(t, AdjustChannelMonitorReservation(t.Context(), entry.SettlementKey, walletID, 100, 101, true), ErrChannelMonitorWalletInsufficient)
 			require.NoError(t, db.First(&wallet, walletID).Error)
 			assert.Zero(t, wallet.Quota)
@@ -192,9 +195,36 @@ func TestChannelMonitorIncomeReservationDatabase(t *testing.T) {
 			var persisted ChannelMonitorIncome
 			require.NoError(t, db.First(&persisted, entry.ID).Error)
 			assert.Equal(t, persisted, finalWallet, "the caller needs the durable settlement snapshot including the original quota unit")
+			assert.Zero(t, persisted.CostRecorded, "a retry must not inherit the earlier attempt's cost")
 			require.NoError(t, SettleChannelMonitorIncomeFunding(t.Context(), entry.SettlementKey, walletID, 0, 0, -20))
 			require.NoError(t, db.First(&wallet, walletID).Error)
 			assert.Equal(t, 20, wallet.Quota)
+			// An exact wallet payment needs only the final attribution commit.
+			const exactID = "exact-wallet-payment"
+			exact := ChannelMonitorIncome{SettlementKey: ChannelMonitorIncomeKey(exactID, "request"), ChannelID: 2, CostEventID: exactID,
+				UserID: walletID, BillingSource: "wallet", Quota: 20, QuotaPerUnit: "100"}
+			_, err = ReserveChannelMonitorIncome(t.Context(), &exact, exactID)
+			require.NoError(t, err)
+			require.NoError(t, ConfirmChannelMonitorCostIncome(db, []ChannelDailyCostOutbox{{EventId: exactID, OccurredAt: costAt}}))
+			finalExact := ChannelMonitorIncome{SettlementKey: exact.SettlementKey, ChannelID: 2, UserID: walletID, BillingSource: "wallet",
+				Quota: 20, QuotaPerUnit: "200", Status: "funding_pending", CostEventID: exactID, FundingTokenID: 999}
+			require.Error(t, PrepareChannelMonitorIncomeWithReservation(t.Context(), &finalExact, exact.SettlementKey))
+			finalExact.FundingTokenID = 0
+			for range 2 {
+				replay := finalExact
+				require.NoError(t, PrepareChannelMonitorIncomeWithReservation(t.Context(), &replay, exact.SettlementKey))
+				assert.Equal(t, "settled", replay.Status)
+				assert.EqualValues(t, 200000000, replay.IncomeNanoCNY)
+				assert.Equal(t, 2, replay.ChannelID)
+				assert.Equal(t, exactID, replay.CostEventID)
+				assert.Equal(t, 1, replay.CostRecorded)
+				assert.Equal(t, costAt, replay.DayStart)
+				var stored ChannelMonitorIncome
+				require.NoError(t, db.First(&stored, exact.ID).Error)
+				assert.Equal(t, replay, stored)
+			}
+			require.NoError(t, db.First(&wallet, walletID).Error)
+			assert.Zero(t, wallet.Quota)
 			plan := SubscriptionPlan{Id: 98721, Title: "reservation", QuotaResetPeriod: SubscriptionResetCustom, QuotaResetCustomSeconds: 86400}
 			require.NoError(t, db.Create(&plan).Error)
 			periodStart := GetDBTimestamp() - 3600
@@ -308,6 +338,18 @@ func TestChannelMonitorIncomeReservationDatabase(t *testing.T) {
 					require.ErrorContains(t, err, "已有预扣记录")
 					require.NoError(t, db.First(&token, id).Error)
 					assert.Equal(t, 10000, token.RemainQuota, "an old subscription receipt cannot authorize a new token charge")
+
+					const sameID = "subscription-exact"
+					same := ChannelMonitorIncome{SettlementKey: ChannelMonitorIncomeKey(sameID, "request"), ChannelID: id, UserID: id,
+						FundingTokenID: id, BillingSource: source, Quota: 100, QuotaPerUnit: "100"}
+					_, err = ReserveChannelMonitorIncome(t.Context(), &same, sameID)
+					require.NoError(t, err)
+					same.Status = "funding_pending"
+					require.NoError(t, PrepareChannelMonitorIncomeWithReservation(t.Context(), &same, same.SettlementKey))
+					assert.Equal(t, "funding_pending", same.Status, "exact subscriptions must still pass through subscription settlement")
+					require.NoError(t, SettleChannelMonitorIncomeFunding(t.Context(), same.SettlementKey, id, same.FundingSubscriptionID, id, 0))
+					require.NoError(t, db.First(&sub, id).Error)
+					assert.EqualValues(t, 100, sub.AmountUsed)
 				}
 			}
 			// A committed reservation with a lost reply stays reserved. No
@@ -2251,6 +2293,7 @@ func TestChannelMonitorIncomeFundingCacheRepairKeepsNewerIntent(t *testing.T) {
 			common.RDB, common.RedisEnabled = client, true
 			t.Cleanup(func() { common.RDB, common.RedisEnabled = oldRDB, oldRedis; assert.NoError(t, client.Close()) })
 			key := getUserCacheKey(98150)
+			t.Setenv("CHANNEL_MONITOR_COALESCE_FUNDING_CACHE_REPAIRS", "false")
 			require.NoError(t, db.Transaction(func(tx *gorm.DB) error { return queueChannelMonitorFundingCacheRepair(tx, key) }))
 			// A newer commit between Redis repair and SQL ACK must remain pending.
 			require.NoError(t, db.Callback().Delete().Before("gorm:delete").Register("test:new-repair", func(tx *gorm.DB) {
@@ -2268,6 +2311,38 @@ func TestChannelMonitorIncomeFundingCacheRepairKeepsNewerIntent(t *testing.T) {
 			n, err = RecoverChannelMonitorFundingCaches(t.Context(), 10)
 			require.NoError(t, err)
 			assert.Equal(t, 1, n)
+			t.Setenv("CHANNEL_MONITOR_COALESCE_FUNDING_CACHE_REPAIRS", "true")
+			require.NoError(t, queueChannelMonitorFundingCacheRepair(db, key))
+			var first, repeated ChannelMonitorFundingCacheRepair
+			require.NoError(t, db.First(&first).Error)
+			require.NoError(t, queueChannelMonitorFundingCacheRepair(db, key))
+			require.NoError(t, db.First(&repeated).Error)
+			assert.Equal(t, first, repeated, "repeated debits should share the pending repair")
+			require.NoError(t, client.HSet(t.Context(), key, "Quota", 100).Err())
+			require.NoError(t, db.Callback().Delete().Before("gorm:delete").Register("test:debit-before-ack", func(tx *gorm.DB) {
+				if tx.Statement.Table == "channel_monitor_funding_cache_repairs" {
+					tx.AddError(queueChannelMonitorFundingCacheRepair(tx.Session(&gorm.Session{NewDB: true}), key))
+				}
+			}))
+			n, err = RecoverChannelMonitorFundingCaches(t.Context(), 10)
+			require.NoError(t, db.Callback().Delete().Remove("test:debit-before-ack"))
+			require.NoError(t, err)
+			assert.Zero(t, n, "a new debit during repair must survive the old ACK")
+			assert.False(t, server.Exists(key))
+			t.Setenv("CHANNEL_MONITOR_COALESCE_FUNDING_CACHE_REPAIRS", "false")
+			require.NoError(t, db.Callback().Delete().Before("gorm:delete").Register("test:lost-repair-ack", func(tx *gorm.DB) {
+				tx.AddError(errors.New("repair ACK unavailable"))
+			}))
+			n, err = RecoverChannelMonitorFundingCaches(t.Context(), 10)
+			require.NoError(t, db.Callback().Delete().Remove("test:lost-repair-ack"))
+			require.ErrorContains(t, err, "repair ACK unavailable")
+			assert.Zero(t, n)
+			require.NoError(t, client.HSet(t.Context(), key, "Quota", 90).Err())
+			n, err = RecoverChannelMonitorFundingCaches(t.Context(), 10)
+			require.NoError(t, err)
+			assert.Equal(t, 1, n, "turning off coalescing must still drain queued repairs")
+			assert.False(t, server.Exists(key))
+			t.Setenv("CHANNEL_MONITOR_COALESCE_FUNDING_CACHE_REPAIRS", "true")
 			require.Error(t, db.Transaction(func(tx *gorm.DB) error {
 				require.NoError(t, queueChannelMonitorFundingCacheRepair(tx, key))
 				return errors.New("rollback debit")

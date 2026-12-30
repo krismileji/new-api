@@ -443,6 +443,15 @@ func seedLogicalSmartScheduleRouteTx(
 	tx *gorm.DB, key ChannelLogicalSmartScheduleRouteState,
 	seed ChannelSmartScheduleRouteState, priority int64, weight uint,
 ) (ChannelLogicalSmartScheduleRouteState, error) {
+	if seed.LastScheduleScoreDetails == externalRouteScore {
+		var score channelSmartScheduleRouteScore
+		if err := lockForUpdate(tx).Where("route_id = ?", seed.Id).Take(&score).Error; err != nil {
+			return ChannelLogicalSmartScheduleRouteState{}, err
+		}
+		if err := seed.resolveScoreDetails(score.Details); err != nil {
+			return ChannelLogicalSmartScheduleRouteState{}, err
+		}
+	}
 	seed.Id, seed.ChannelId = 0, 0
 	seed.GroupName, seed.ModelName = key.GroupName, key.ModelName
 	seed.Revision = max(seed.Revision, 1)

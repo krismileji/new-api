@@ -157,6 +157,13 @@ func (s *BillingSession) settleWithIncome(c *gin.Context, actualQuota int) error
 		return errors.New("收入结算额度与已保存快照不匹配")
 	}
 	s.fundingSettled = true
+	// Preparation verified the reservation and committed final attribution.
+	// No second funding transaction is needed for an exact wallet debit.
+	if delta == 0 && income.Status == "settled" && income.BillingSource == BillingSourceWallet &&
+		income.SettlementKey == s.reservationKey && income.FundingDelta == 0 && income.Quota == int64(actualQuota) {
+		s.settled = true
+		return nil
+	}
 	if err := settleMonitoredIncome(c, s.relayInfo, income, delta); err != nil && !errors.Is(err, errChannelMonitorIncomeFundingQueued) {
 		return err
 	}

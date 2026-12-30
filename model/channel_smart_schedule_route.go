@@ -156,10 +156,6 @@ func resetChannelSmartScheduleInactiveRouteState(state *ChannelSmartScheduleRout
 	return changed
 }
 
-func saveChannelSmartScheduleRouteStateTx(tx *gorm.DB, state *ChannelSmartScheduleRouteState) error {
-	return tx.Save(state).Error
-}
-
 type ChannelSmartScheduleRouteKey struct {
 	ChannelId int
 	Group     string
@@ -532,8 +528,12 @@ func getChannelSmartScheduleRoutePool(ctx context.Context, group, modelName stri
 		return nil, err
 	}
 	var states []ChannelSmartScheduleRouteState
-	if err := db.Where("group_name = ? AND model_name = ?", group, modelName).
-		Find(&states).Error; err != nil {
+	stateQuery := db.Where("group_name = ? AND model_name = ?", group, modelName)
+	if includeSampleHistory {
+		if err := loadScoredRouteStates(stateQuery, &states); err != nil {
+			return nil, err
+		}
+	} else if err := stateQuery.Find(&states).Error; err != nil {
 		return nil, err
 	}
 	pausedUntilByChannel := make(map[int]int64)
@@ -608,7 +608,7 @@ func getChannelSmartScheduleRoutes(ctx context.Context, includeSharedSamples boo
 		return nil, err
 	}
 	var states []ChannelSmartScheduleRouteState
-	if err := db.Find(&states).Error; err != nil {
+	if err := loadScoredRouteStates(db, &states); err != nil {
 		return nil, err
 	}
 	groupPauses, err := loadActiveChannelSmartScheduleGroupPauses(db, common.GetTimestamp())
@@ -2420,11 +2420,7 @@ func ApplyChannelSmartScheduleRouteResults(results []ChannelSmartScheduleRouteRe
 					continue
 				}
 			}
-			if state.Id == 0 {
-				if err := tx.Create(&state).Error; err != nil {
-					return err
-				}
-			} else if adaptiveOverlayOnly && !result.RuntimeStabilityRecovery {
+			if state.Id != 0 && adaptiveOverlayOnly && !result.RuntimeStabilityRecovery {
 				// Keep the full scheduling snapshot out of frequent overlay writes.
 				// Select explicitly so zero values and a cleared score are persisted.
 				updated := tx.Model(&state).Select(

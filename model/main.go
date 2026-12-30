@@ -233,6 +233,9 @@ func InitDB() (err error) {
 			if err := EnsureLegacyAccessTokenRetireAt(common.GetTimestamp()); err != nil {
 				common.SysError(common.LogText("initialize legacy access token deadline: %s", err.Error()))
 			}
+			if err := initializeRouteScoreStorage(DB, false); err != nil {
+				return err
+			}
 			return InitializeChannelMonitorIncome(DB, false)
 		}
 		if common.UsingMainDatabase(common.DatabaseTypeMySQL) {
@@ -240,6 +243,9 @@ func InitDB() (err error) {
 		}
 		common.SysLog(common.LogText("database migration started"))
 		err = migrateDB()
+		if err == nil {
+			err = initializeRouteScoreStorage(DB, true)
+		}
 		if err == nil {
 			err = InitializeChannelMonitorIncome(DB, true)
 		}
