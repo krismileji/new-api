@@ -293,8 +293,13 @@ func main() {
 		},
 	}
 
+	listener, err := net.Listen("tcp", srv.Addr)
+	if err != nil {
+		common.FatalLog(common.LogText("failed to start HTTP server: %s", err.Error()))
+		return
+	}
 	go func() {
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			common.FatalLog(common.LogText("failed to start HTTP server: %s", err.Error()))
 		}
 	}()
@@ -303,9 +308,15 @@ func main() {
 
 	common.LogStartupSuccess(startTime, host, port)
 
+	migrationCtx, stopMigration := context.WithCancel(context.Background())
+	var migration sync.WaitGroup
+	migration.Go(func() { model.RunAutomaticRouteScoreMigration(migrationCtx) })
+	defer migration.Wait()
+
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	sig := <-quit
+	stopMigration()
 	common.SysLog(common.LogText("received signal: %v, shutting down...", sig))
 
 	// SSE streams may run for minutes; give them time to finish before forced exit

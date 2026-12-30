@@ -96,13 +96,16 @@
 
 **兼容性**　本地最新发布标签 `v1.0.0-rc.52` 没有下游调度表。先用该版初始化带渠道和路由能力的存量库，再用改动前的 `da71c829a` 写入 131 条带明细的物理路由，覆盖跨批迁移。SQLite 3.50.4、MySQL 8.2.0、PostgreSQL 16.16 均通过空库启动、重复启动、双写、分表、反向回填及改动前程序回读。功能测试覆盖评分替换、清空、删除、事务回滚、引用缺失、共享快照和逻辑渠道初始化。
 
-**单实例一次更新**　确认主库只供这一台网关使用，先备份并排空旧实例的请求，等旧进程退出后，以 `CHANNEL_SMART_SCHEDULE_SCORE_STORAGE=auto` 启动新镜像。程序按批复制和比对评分明细，在每批提交前更新引用。启动日志出现“智能调度评分明细已校验，启用分表存储”后保持原配置即可。校验失败时尝试恢复原列，不能安全恢复时停止启动。该模式不检测其他容器，不能用于新旧进程重叠的滚动发布。
+**单实例一次更新**　确认主库只供这一台网关使用，先备份并排空旧实例的请求，等旧进程退出后，以 `CHANNEL_SMART_SCHEDULE_SCORE_STORAGE=auto` 启动新镜像。启动时准备明细表并检查已有引用能否解析。HTTP 开始监听后才在后台复制、核验和切换历史评分，每批最多 32 条，批次之间释放锁并让出 25 毫秒。可以直接按 `/api/status` 恢复接流，无需等分表完成日志。首轮失败保留兼容读取并尝试还原原列，进程退出时取消迁移，下次启动继续。该模式不检测其他容器，不能用于新旧进程重叠的滚动发布。
 
-**自动迁移验证**　SQLite 3.50.4、MySQL 8.2.0 和 PostgreSQL 16.16 均通过空库初始化、从 `v1.0.0-rc.52` 直接升级、带 131 条下游路由的存量库升级。各场景连续运行两次 `model.InitDB()`，核对路由能力、评分原文、路由版本、索引和唯一约束，并验证存量库可通过 `dual` 回到 `inline`。以下命令在独立测试库中通过，覆盖第二批复制错误、跨批回退、中断后续迁、缺失明细和调度回归。已设置 `SCHEDULE_FIX_MYSQL_DSN`、`SCHEDULE_FIX_POSTGRES_DSN`、`SCHEDULE_SNAPSHOT_MYSQL_DSN`、`SCHEDULE_SNAPSHOT_POSTGRES_DSN`。
+**自动迁移验证**　SQLite 3.50.4、MySQL 8.2.0 和 PostgreSQL 16.16 均通过空库初始化、从 `v1.0.0-rc.52` 直接升级、带 131 条下游路由的存量库升级。各场景连续运行两次 `model.InitDB()` 和 `model.RunAutomaticRouteScoreMigration`，核对路由能力、评分原文、路由版本、索引和唯一约束，并验证存量库可通过 `dual` 回到 `inline`。以下命令在独立测试库中通过，覆盖跨批复制错误、回退、中断后续迁、并发改分和清空、缺失明细及调度回归。已设置 `SCHEDULE_FIX_MYSQL_DSN`、`SCHEDULE_FIX_POSTGRES_DSN`、`SCHEDULE_SNAPSHOT_MYSQL_DSN`、`SCHEDULE_SNAPSHOT_POSTGRES_DSN`。
 
 ```powershell
 go test -count=1 -v ./model -run '^Test(SmartScheduleAutomaticScoreUpgrade|SmartScheduleRoutingDatabaseMatrix|ApplyChannelSmartScheduleRouteResultPersistsStructuredScoreSnapshot|ChannelSmartScheduleScoreDetails.*)$'
+go test -count=1 . -run 'TestShutdownAccounting|TestHTTPAccounting'
 ```
+
+**容器就绪对照**　在隔离 Linux 容器、MySQL 8.2.0 和 Redis 8.8.0 中，用 2,179 条带评分的物理路由对照同步迁移版 `1ae1c8e30` 和后台迁移版。每轮先还原原列、清空测试明细副本，再启用相同的三个优化开关。两轮从容器启动时间到首次观测到 `/api/status` 返回 200 且 `success=true`，同步版分别约 2.33、1.35 秒，后台版分别约 1.49、0.98 秒。健康检查通过后紧接着查询明细表，同步版两次均有 2,179 条，后台版分别只有 608、288 条。后台完成后两次均有全部 2,179 条明细，路由修订号均保持不变。数据受探测间隔及本机负载影响，不含旧容器退出、镜像准备和反向代理恢复时间。
 
 **多节点**　按[评分明细分表说明](docs/downstream/channel-monitor/smart-scheduling.md#评分明细分表)分步切换。
 

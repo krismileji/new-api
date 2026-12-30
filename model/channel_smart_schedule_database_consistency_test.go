@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -156,9 +157,9 @@ func TestSmartScheduleAutomaticScoreUpgrade(t *testing.T) {
 			}
 			db = setupChannelSmartScheduleMonitorSnapshotMatrixDB(t, engine, db)
 			require.False(t, db.Migrator().HasTable(&channelSmartScheduleRouteScore{}))
-			previous := automaticRouteScoresReady.Load()
+			previous := automaticRouteScoreState.Load()
 			t.Cleanup(func() {
-				automaticRouteScoresReady.Store(previous)
+				automaticRouteScoreState.Store(previous)
 				assert.NoError(t, db.Migrator().DropTable(&channelSmartScheduleRouteScore{}))
 			})
 			t.Setenv(routeScoreStorageEnv, "auto")
@@ -186,8 +187,13 @@ func TestSmartScheduleAutomaticScoreUpgrade(t *testing.T) {
 				}
 			}))
 			err = initializeRouteScoreStorage(db, true)
-			require.NoError(t, db.Callback().Create().Remove("test:damaged-score"))
 			require.NoError(t, err)
+			require.False(t, corrupted)
+			var copies int64
+			require.NoError(t, db.Model(&channelSmartScheduleRouteScore{}).Count(&copies).Error)
+			require.Zero(t, copies, "startup must not wait for historical copies")
+			RunAutomaticRouteScoreMigration(t.Context())
+			require.NoError(t, db.Callback().Create().Remove("test:damaged-score"))
 			require.True(t, corrupted)
 			var restored []ChannelSmartScheduleRouteState
 			require.NoError(t, db.Order("id").Find(&restored).Error)
@@ -195,18 +201,74 @@ func TestSmartScheduleAutomaticScoreUpgrade(t *testing.T) {
 			// A change made while running inline must win over the stale copy.
 			routes[0].LastScheduleScoreDetails = ""
 			require.NoError(t, saveChannelSmartScheduleRouteStateTx(db, &routes[0]))
-			// Simulate an interrupted earlier upgrade with a valid reference.
-			require.NoError(t, db.Model(&routes[1]).UpdateColumn("last_schedule_score_details", externalRouteScore).Error)
-			routes[1].LastScheduleScoreDetails = details
+			// Interrupt between commits. Both formats must remain readable
+			// during shutdown and on restart before the worker resumes.
+			require.NoError(t, initializeRouteScoreStorage(db, true))
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			pages := 0
+			require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:interrupt-copy", func(tx *gorm.DB) {
+				if _, ok := tx.Statement.Dest.(*[]int64); ok && tx.Statement.Context == ctx {
+					pages++
+					if pages == 2 {
+						cancel()
+					}
+				}
+			}))
+			RunAutomaticRouteScoreMigration(ctx)
+			require.NoError(t, db.Callback().Query().Remove("test:interrupt-copy"))
+			require.ErrorIs(t, ctx.Err(), context.Canceled)
+			var references int64
+			require.NoError(t, db.Model(&ChannelSmartScheduleRouteState{}).Where("last_schedule_score_details = ?", externalRouteScore).Count(&references).Error)
+			require.Positive(t, references)
+			require.Less(t, references, int64(len(routes)-1))
+			// Rescore an already migrated route and clear a candidate after
+			// selection but before the worker locks it. Both edits must win.
+			resume, stop := context.WithCancel(t.Context())
+			defer stop()
+			changed, err := EncodeChannelSmartScheduleScoreDetails(&ChannelSmartScheduleScoreDetails{
+				Version: ChannelSmartScheduleScoreDetailsVersion, Strategy: "更新", WindowEnd: 456,
+			})
+			require.NoError(t, err)
+			edited := false
+			require.NoError(t, db.Callback().Query().After("gorm:query").Register("test:live-rescore", func(tx *gorm.DB) {
+				ids, ok := tx.Statement.Dest.(*[]int64)
+				if !ok || edited || tx.Statement.Context != resume || len(*ids) == 0 {
+					return
+				}
+				edited = true
+				routes[1].LastScheduleScoreDetails = changed
+				routes[1].Revision++
+				idx := slices.IndexFunc(routes, func(route ChannelSmartScheduleRouteState) bool { return route.Id == (*ids)[0] })
+				require.NotEqual(t, -1, idx)
+				routes[idx].LastScheduleScoreDetails = ""
+				routes[idx].Revision++
+				tx.AddError(db.Transaction(func(edit *gorm.DB) error {
+					if err := saveChannelSmartScheduleRouteStateTx(edit, &routes[1]); err != nil {
+						return err
+					}
+					return saveChannelSmartScheduleRouteStateTx(edit, &routes[idx])
+				}))
+			}))
 			for range 2 {
 				require.NoError(t, initializeRouteScoreStorage(db, true))
 				var loaded []ChannelSmartScheduleRouteState
 				require.NoError(t, loadScoredRouteStates(db.Order("id"), &loaded))
 				require.Equal(t, routes, loaded)
+				RunAutomaticRouteScoreMigration(resume)
+				require.True(t, edited)
+				require.NoError(t, loadScoredRouteStates(db.Order("id"), &loaded))
+				require.Equal(t, routes, loaded)
+				require.NoError(t, db.Model(&channelSmartScheduleRouteScore{}).Count(&copies).Error)
+				assert.EqualValues(t, len(routes)-2, copies, "cleared scores cannot leave stale copies")
 				var lastRoute ChannelSmartScheduleRouteState
 				require.NoError(t, db.First(&lastRoute, last).Error)
 				assert.Equal(t, externalRouteScore, lastRoute.LastScheduleScoreDetails)
+				var rescored ChannelSmartScheduleRouteState
+				require.NoError(t, db.First(&rescored, routes[1].Id).Error)
+				assert.Equal(t, externalRouteScore, rescored.LastScheduleScoreDetails)
 			}
+			require.NoError(t, db.Callback().Query().Remove("test:live-rescore"))
 			require.NoError(t, db.Delete(&channelSmartScheduleRouteScore{}, last).Error)
 			require.ErrorContains(t, initializeRouteScoreStorage(db, true), "分表评分明细缺失")
 			var missing ChannelSmartScheduleRouteState

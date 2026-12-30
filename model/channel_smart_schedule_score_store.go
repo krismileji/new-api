@@ -1,10 +1,12 @@
 package model
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
 	"sync/atomic"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"gorm.io/gorm"
@@ -23,16 +25,26 @@ type channelSmartScheduleRouteScore struct {
 	Details ChannelSmartScheduleScoreDetailsJSON `gorm:"type:text;not null"`
 }
 
-// Only the startup migration can enable split writes in auto mode. Keep
-// the configured mode intact so a later process can retry a failed upgrade.
-var automaticRouteScoresReady atomic.Bool
+// Mixed readers are installed before the first cache snapshot, including
+// after an interrupted upgrade. Writers keep using the original column
+// until the background worker verifies the historical scores.
+const (
+	scoreStorageInline uint32 = iota
+	scoreStorageMixed
+	scoreStorageSplit
+)
+
+var automaticRouteScoreState atomic.Uint32
 
 func routeScoreStorage() string {
 	mode := common.GetEnvOrDefaultString(routeScoreStorageEnv, "inline")
 	if mode != "auto" {
 		return mode
 	}
-	if automaticRouteScoresReady.Load() {
+	switch automaticRouteScoreState.Load() {
+	case scoreStorageMixed:
+		return "mixed"
+	case scoreStorageSplit:
 		return "split"
 	}
 	return "inline"
@@ -61,7 +73,28 @@ func initializeRouteScoreStorage(db *gorm.DB, master bool) error {
 		if !master {
 			return errors.New("评分明细自动切换仅适用于单实例主节点，多节点请使用双写模式升级")
 		}
-		automaticRouteScoresReady.Store(false)
+		automaticRouteScoreState.Store(scoreStorageInline)
+		if err := db.AutoMigrate(&channelSmartScheduleRouteScore{}); err != nil {
+			if checkErr := requireInlineRouteScores(db); checkErr != nil {
+				return errors.Join(err, checkErr)
+			}
+			common.SysError("智能调度评分明细表初始化失败，本次继续使用原列: " + err.Error())
+			return nil
+		}
+		// A missing reference would prevent loading the routing cache. Check
+		// only for broken links, without locking or copying historical rows.
+		var missing []int64
+		if err := db.Table("channel_smart_schedule_route_states AS r").
+			Joins("LEFT JOIN channel_smart_schedule_route_scores AS s ON s.route_id = r.id").
+			Where("r.last_schedule_score_details = ? AND (s.route_id IS NULL OR s.details = '' OR s.details = ?)", externalRouteScore, externalRouteScore).
+			Limit(1).Pluck("r.id", &missing).Error; err != nil {
+			return err
+		}
+		if len(missing) != 0 {
+			return fmt.Errorf("智能调度路由 %d 的分表评分明细缺失", missing[0])
+		}
+		automaticRouteScoreState.Store(scoreStorageMixed)
+		return nil
 	case "dual", "split":
 	default:
 		return fmt.Errorf("%s 只允许 inline、auto、dual 或 split", routeScoreStorageEnv)
@@ -72,29 +105,47 @@ func initializeRouteScoreStorage(db *gorm.DB, master bool) error {
 		}
 		return nil
 	}
-	err := db.AutoMigrate(&channelSmartScheduleRouteScore{})
-	if err == nil {
-		err = migrateRouteScores(db, mode)
-	}
-	if mode != "auto" {
+	if err := db.AutoMigrate(&channelSmartScheduleRouteScore{}); err != nil {
 		return err
 	}
-	if err == nil {
-		automaticRouteScoresReady.Store(true)
-		common.SysLog("智能调度评分明细已校验，启用分表存储")
-		return nil
+	return migrateRouteScores(db, mode)
+}
+
+// RunAutomaticRouteScoreMigration runs once after HTTP starts listening.
+// Cancelling it leaves committed batches readable and resumable.
+func RunAutomaticRouteScoreMigration(ctx context.Context) {
+	if routeScoreStorage() != "mixed" {
+		return
 	}
-	// Earlier batches may already have committed, including after a lost
-	// COMMIT reply. Restore only references, never copy stale companion
-	// values over an inline score or a cleared score.
-	if restoreErr := migrateRouteScores(db, "restore"); restoreErr != nil {
-		return errors.Join(err, fmt.Errorf("还原智能调度评分明细失败: %w", restoreErr))
+	db := DB.WithContext(ctx)
+	if err := migrateRouteScores(db, "auto"); err != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		// Keep mixed reads even during rollback, so an old transaction can
+		// still resolve references from its snapshot. Never undo live edits.
+		if restoreErr := migrateRouteScores(db, "restore"); restoreErr != nil {
+			if ctx.Err() == nil {
+				common.SysError("智能调度评分明细还原未完成，保留兼容读取: " + errors.Join(err, restoreErr).Error())
+			}
+			return
+		}
+		common.SysError("智能调度评分明细自动分表失败，本次继续写入原列: " + err.Error())
+		return
 	}
-	if checkErr := requireInlineRouteScores(db); checkErr != nil {
-		return errors.Join(err, checkErr)
+	if ctx.Err() != nil {
+		return
 	}
-	common.SysError("智能调度评分明细自动分表失败，本次继续使用原列: " + err.Error())
-	return nil
+	automaticRouteScoreState.Store(scoreStorageSplit)
+	// A live rescore may have rewritten a row behind the cursor. After
+	// switching new writes, sweep those inline scores once more.
+	if err := migrateRouteScores(db, "auto"); err != nil {
+		if ctx.Err() == nil {
+			common.SysError("智能调度评分明细增量迁移未完成，保留兼容读取: " + err.Error())
+		}
+		return
+	}
+	common.SysLog("智能调度评分明细已校验，启用分表存储")
 }
 
 func requireInlineRouteScores(db *gorm.DB) error {
@@ -112,14 +163,50 @@ func requireInlineRouteScores(db *gorm.DB) error {
 func migrateRouteScores(db *gorm.DB, mode string) error {
 	// Each batch is independently reversible. Never change the route revision,
 	// score time or eligibility when moving its explanation between tables.
-	const batchSize = 128
-	var cursor int64
+	batchSize := 128
+	background := mode == "auto" || mode == "restore"
+	var cursor, through int64
+	if background {
+		batchSize = 32
+		// Bound this pass even if routes are continuously created.
+		var last ChannelSmartScheduleRouteState
+		if err := db.Select("id").Order("id DESC").Limit(1).Find(&last).Error; err != nil {
+			return err
+		}
+		through = last.Id
+	}
 	for {
-		var states []ChannelSmartScheduleRouteState
-		err := db.Transaction(func(tx *gorm.DB) error {
-			query := lockForUpdate(tx).Select("id", "last_schedule_score_details").Where("id > ?", cursor)
+		var candidates []int64
+		if background {
+			// Never lock the ranges scanned for candidates. Live traffic can
+			// update or delete them; re-read their current values under lock.
+			query := db.Model(&ChannelSmartScheduleRouteState{}).Where("id > ? AND id <= ?", cursor, through)
 			if mode == "restore" {
 				query = query.Where("last_schedule_score_details = ?", externalRouteScore)
+			} else {
+				query = query.Where("last_schedule_score_details <> '' AND last_schedule_score_details <> ?", externalRouteScore)
+			}
+			if err := query.Order("id").Limit(batchSize).Pluck("id", &candidates).Error; err != nil || len(candidates) == 0 {
+				return err
+			}
+			cursor = candidates[len(candidates)-1]
+		}
+		// A busy route must not hold up other routing updates for the
+		// database's full lock wait timeout.
+		batchDB := db
+		var cancel context.CancelFunc
+		if background {
+			var ctx context.Context
+			ctx, cancel = context.WithTimeout(db.Statement.Context, time.Second)
+			batchDB = db.WithContext(ctx)
+		}
+		var states []ChannelSmartScheduleRouteState
+		err := batchDB.Transaction(func(tx *gorm.DB) error {
+			query := lockForUpdate(tx).Select("id", "last_schedule_score_details")
+			if background {
+				query = query.Where("id IN ?", candidates)
+			} else {
+				query = query.Where("id > ?", cursor)
 			}
 			if err := query.Order("id").Limit(batchSize).Find(&states).Error; err != nil {
 				return err
@@ -127,7 +214,9 @@ func migrateRouteScores(db *gorm.DB, mode string) error {
 			if len(states) == 0 {
 				return nil
 			}
-			cursor = states[len(states)-1].Id
+			if !background {
+				cursor = states[len(states)-1].Id
+			}
 			ids := make([]int64, len(states))
 			for i := range states {
 				ids[i] = states[i].Id
@@ -209,8 +298,22 @@ func migrateRouteScores(db *gorm.DB, mode string) error {
 			}
 			return nil
 		})
-		if err != nil || len(states) < batchSize {
+		if cancel != nil {
+			cancel()
+		}
+		if err != nil || !background && len(states) < batchSize {
 			return err
+		}
+		if background {
+			if len(candidates) < batchSize || cursor >= through {
+				return nil
+			}
+			// Yield between commits, never while holding route locks.
+			select {
+			case <-db.Statement.Context.Done():
+				return db.Statement.Context.Err()
+			case <-time.After(25 * time.Millisecond):
+			}
 		}
 	}
 }
@@ -227,7 +330,8 @@ func upsertRouteScoresTx(tx *gorm.DB, scores []channelSmartScheduleRouteScore) e
 func saveChannelSmartScheduleRouteStateTx(tx *gorm.DB, state *ChannelSmartScheduleRouteState) error {
 	mode := routeScoreStorage()
 	details := state.LastScheduleScoreDetails
-	if mode == "inline" || details == externalRouteScore {
+	// Clearing a score must also remove any copy from an earlier batch.
+	if mode == "inline" || details == externalRouteScore || mode == "mixed" && details != "" {
 		return tx.Save(state).Error
 	}
 	stored := *state
