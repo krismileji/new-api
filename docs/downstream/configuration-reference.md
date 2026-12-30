@@ -22,7 +22,11 @@
 
 ## 环境变量
 
-下表列出程序默认值。仓库的 `docker-compose.yml` 和 `docker-compose.dev.yml` 默认开启 Redis 连接池隔离，业务、监控写入、监控读取、监控消费池的大小依次为 `50`、`16`、`8`、`8`，监控消费者标识默认为 `new-api-node-1`。在项目根目录的 `.env` 中设置对应变量，重新创建 `new-api` 容器后生效。多个实例共用 Redis 时，请为每个实例设置不同的 `CHANNEL_MONITOR_CONSUMER_ID`。
+下表列出程序默认值。根目录的 [环境变量示例](../../.env.example) 末尾列出自定义功能的可选配置，全部默认注释。直接运行网关时可将需要的配置写入工作目录的 `.env`，个别启动前读取的变量见下表。
+
+仓库的 `docker-compose.yml` 和 `docker-compose.dev.yml` 已从 `.env` 接入 Redis 连接池和监控消费者标识。默认开启连接池隔离，业务、监控写入、监控读取、监控消费池的大小依次为 `50`、`16`、`8`、`8`，监控消费者标识默认为 `new-api-node-1`。多实例共用 Redis 时请分别设置不同的 `CHANNEL_MONITOR_CONSUMER_ID`。
+
+其他自定义变量需要在 Compose 服务的 `environment` 中显式传入，或通过服务的 `env_file` 指定。仅修改 Compose 项目目录的 `.env` 不会把未引用的变量传进容器。修改后重新创建应用容器。已有部署只需保留所需配置，无需用示例覆盖原文件。
 
 | 变量 | 默认 | 范围/说明 | 变更影响 |
 | --- | --- | --- | --- |
@@ -30,6 +34,7 @@
 | `CHANNEL_DAILY_COST_RELIABLE_OUTBOX` | `true` | 成本可靠 outbox | `false` 只作为整批紧急回滚到内存 batcher |
 | `CHANNEL_DAILY_COST_CONFIRM_WINDOW_MS` | `0` | [成本投影确认合批](channel-monitor/cost-statistics.md) | 启用 Redis 和可靠成本记录时，单条新消息成功投影后可合并写回确认标记。设为 1～100 毫秒，最多 16 条。其他值关闭，重启生效 |
 | `CHANNEL_MONITOR_COALESCE_FUNDING_CACHE_REPAIRS` | `false` | [额度缓存修复合并](channel-monitor/profit.md) | Redis 启用时合并同一键尚未领取的修复记录。所有节点升级且旧恢复任务退出后才能开启，降级前须先关闭并清空合并标记 |
+| `CHANNEL_MONITOR_INCOME_GAP_DIR` | 日志目录下的 `channel-monitor-income-gaps` | [收入缺口恢复目录](channel-monitor/profit.md) | 需要可写的持久化存储，多节点必须使用同一共享目录 |
 | `CHANNEL_MONITOR_CONSUMER_ID` | 空 | 消费者身份；否则回退 `INSTANCE_ID` / `POD_NAME` / `HOSTNAME` | 多实例必须可区分，避免租约互相覆盖 |
 | `CHANNEL_MONITOR_EVENT_WRITER_QUEUE_CAPACITY` | `8192` | 事件发布队列容量 | 队列满时丢弃普通监控样本并计数，不同步兜底 |
 | `CHANNEL_MONITOR_EVENT_WRITER_WORKERS` | `1` | 发布 worker 数 | 加大可提高 XADD 吞吐 |
@@ -45,7 +50,7 @@
 | `CHANNEL_MONITOR_AGGREGATION_BACKFILL_MAX_CHUNKS` | `1` | 分钟追赶块数，最大 `24` | 启动追赶速度 |
 | `CHANNEL_MONITOR_AGGREGATION_BACKFILL_BUDGET_SECONDS` | `10` | 追赶预算，最大 `300` | 超时留下水位 |
 | `CHANNEL_MONITOR_AGGREGATION_BACKFILL_YIELD_MS` | `50` | 块间让出，最大 `5000` | 降低数据库压力 |
-| `CHANNEL_MONITOR_ADAPTIVE_REFRESH_MIN_INTERVAL_SECONDS` | `10` | `0..3600` | 调度运行时刷新最小间隔 |
+| `CHANNEL_MONITOR_ADAPTIVE_REFRESH_MIN_INTERVAL_SECONDS` | `10` | `0..3600` | 调度运行时刷新最小间隔，在网关加载 `.env` 前读取，须在启动前传入进程环境 |
 | `CHANNEL_SMART_SCHEDULE_ROUTE_SNAPSHOT_MAX_AGE_SECONDS` | `300` | Redis 路由快照最大年龄 | 过期后重新生成快照 |
 | `CHANNEL_SMART_SCHEDULE_SCORE_STORAGE` | `inline` | [物理路由评分明细存储](channel-monitor/smart-scheduling.md#评分明细分表) | 单实例且旧进程已退出时可设为 `auto`，HTTP 开始监听后在后台迁移、校验和切换。多节点使用 `dual`、`split` 分步切换。回退前用 `dual` 还原原列 |
 | `CHANNEL_STATUS_PROBE_SCAN_INTERVAL_MS` | `1000` | `200..30000`，超出回退 `1000` | 状态探测 worker 扫描间隔 |
@@ -53,8 +58,6 @@
 | `CHANNEL_UPSTREAM_MODEL_UPDATE_TASK_ENABLED` | `true` | 上游模型更新任务 | `false` 停止该系统任务 |
 | `CHANNEL_UPSTREAM_MODEL_UPDATE_TASK_INTERVAL_MINUTES` | `30` | `<1` 回退 `30` | 上游模型同步频率 |
 | `CHANNEL_UPSTREAM_MODEL_UPDATE_MIN_CHECK_INTERVAL_SECONDS` | `300` | 单渠道最小检查间隔 | 避免频繁打上游 |
-| `GPT56_DETECTOR_URL` | 空 | 仅当数据库没有检测器地址时作为初始值 | 不覆盖已保存设置 |
-| `GPT56_DETECTOR_PROXY_TOKEN` | 空 | 检测器代理 Token | 不写入管理响应 |
 | `RELAY_RESPONSE_HEADER_TIMEOUT` | `1800` | 进程启动时的传输层响应头超时（秒） | 管理端 Option `RelayResponseHeaderTimeoutSeconds` 可再覆盖为 `0..600`，`0` 表示不额外限制 |
 | `CHANNEL_MONITOR_REPLAY_RETENTION_SECONDS` | `600` | `120..86400` 秒 | 监控 Stream 已确认尾部的恢复保留期，仍保护 pending 和未读消息 |
 | `REDIS_POOL_SIZE` | `10` | 正整数，非正值用默认 | 业务连接池，关闭隔离时由所有角色共用 |
