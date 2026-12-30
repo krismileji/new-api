@@ -8,12 +8,16 @@ import {
 import { formatChannelMonitorBeijingDate } from '../lib/cost-date'
 import type { ChannelMonitorAnalyticsResponse } from '../types-analytics'
 import { ChannelMonitorAnalyticsCoverage } from './channel-monitor-analytics-coverage'
-import { ChannelMonitorProfitNotice } from './channel-monitor-profit'
+import {
+  ChannelMonitorProfitCheckTime,
+  ChannelMonitorProfitNotice,
+} from './channel-monitor-profit'
 
 export function ChannelMonitorProfitStatus(props: {
   response: ChannelMonitorAnalyticsResponse
   today: string
   refreshing: boolean
+  failed?: boolean
   onRefresh: () => Promise<void>
   onSelectCompleteDates: (from: string) => void
 }) {
@@ -44,10 +48,16 @@ export function ChannelMonitorProfitStatus(props: {
   return (
     <section aria-label='利润统计核对' className='space-y-2'>
       <div className='flex flex-wrap items-center justify-between gap-2'>
-        <ChannelMonitorProfitNotice
-          summary={summary}
-          coverage={props.response.coverage}
-        />
+        <div className='flex flex-wrap items-center gap-x-3 gap-y-1'>
+          <ChannelMonitorProfitCheckTime
+            response={props.response}
+            previous={props.refreshing || !!props.failed}
+          />
+          <ChannelMonitorProfitNotice
+            summary={summary}
+            coverage={props.response.coverage}
+          />
+        </div>
         <div className='flex flex-wrap gap-2'>
           <Button
             variant='outline'

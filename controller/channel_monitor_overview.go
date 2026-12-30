@@ -15,6 +15,8 @@ import (
 func queryChannelMonitorOverviewAnalytics(ctx context.Context, query channelMonitorAnalyticsQuery) (channelMonitorAnalyticsResponse, error) {
 	profitQuery, requestQuery := query, query
 	profitQuery.Metric, profitQuery.Sort = "profit", "profit"
+	// The combined table applies its own sort after merging both complete sets.
+	profitQuery.Direction = "desc"
 	requestQuery.Metric, requestQuery.Sort = "success", "samples"
 	profitQuery.Page, requestQuery.Page = 1, 1
 	profitQuery.PageSize, requestQuery.PageSize = channelMonitorAnalyticsMergeLimit, channelMonitorAnalyticsMergeLimit

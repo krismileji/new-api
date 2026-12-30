@@ -133,14 +133,21 @@ function channelMonitorAnalyticsParams(request: ChannelMonitorAnalyticsQuery) {
 }
 
 export async function getChannelMonitorAnalytics(
-  request: ChannelMonitorAnalyticsQuery
+  request: ChannelMonitorAnalyticsQuery,
+  profitSnapshot?: 'reuse' | 'refresh'
 ) {
   const response = await api.get<
     ChannelMonitorApiResponse<ChannelMonitorAnalyticsResponse>
   >(
     '/api/channel_monitor/analytics/rows',
     channelMonitorRequestConfig({
-      params: channelMonitorAnalyticsParams(request),
+      params: {
+        ...channelMonitorAnalyticsParams(request),
+        profit_snapshot: profitSnapshot,
+      },
+      // A policy change can cancel an observer while its previous HTTP
+      // request is still in flight. Never adopt that response on refresh.
+      disableDuplicate: profitSnapshot === 'refresh',
     })
   )
   const result = ensureChannelMonitorSuccess(response.data)

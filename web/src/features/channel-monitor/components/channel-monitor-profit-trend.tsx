@@ -20,25 +20,49 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { useChannelMonitorAnalytics } from '../hooks/use-channel-monitor-analytics'
 import { formatChannelMonitorBeijingDate } from '../lib/cost-date'
 import { formatProfitMoney, getProfitDisplayStatus } from '../lib/profit-format'
-import type { ChannelMonitorAnalyticsQuery } from '../types-analytics'
+import type {
+  ChannelMonitorAnalyticsQuery,
+  ChannelMonitorAnalyticsResponse,
+} from '../types-analytics'
 import { ChannelMonitorAnalyticsCoverage } from './channel-monitor-analytics-coverage'
 import { ChannelMonitorProfitValue } from './channel-monitor-profit'
 
-export function ChannelMonitorProfitTrend({
-  request,
-}: {
+export function ChannelMonitorProfitTrend(props: {
   request: ChannelMonitorAnalyticsQuery
+  singleDay?: ChannelMonitorAnalyticsResponse
 }) {
-  const query = useChannelMonitorAnalytics({
-    ...request,
-    metric: 'profit',
-    groupBy: 'day',
-    sort: 'profit',
-    direction: 'desc',
-    onlyLoss: undefined,
-    page: 1,
-    pageSize: 200,
-  })
+  const day = props.singleDay?.scope_summary.profit_day_start
+  const query = useChannelMonitorAnalytics(
+    {
+      ...props.request,
+      metric: 'profit',
+      groupBy: 'day',
+      sort: 'profit',
+      direction: 'desc',
+      onlyLoss: undefined,
+      page: 1,
+      pageSize: 200,
+    },
+    day === undefined
+  )
+  if (props.singleDay && day !== undefined) {
+    return (
+      <ProfitTrendChart
+        coverage={props.singleDay.coverage}
+        items={
+          day === null
+            ? []
+            : [
+                {
+                  ...props.singleDay.scope_summary,
+                  key: String(day),
+                  day_start: day,
+                },
+              ]
+        }
+      />
+    )
+  }
   if (query.isLoading) return <Skeleton className='h-48 w-full' />
   if (query.isError) {
     return (
@@ -55,7 +79,13 @@ export function ChannelMonitorProfitTrend({
     )
   }
   const response = query.data?.data
-  if (!response || response.items.length === 0) {
+  return response ? <ProfitTrendChart {...response} /> : null
+}
+
+function ProfitTrendChart(
+  response: Pick<ChannelMonitorAnalyticsResponse, 'items' | 'coverage'>
+) {
+  if (response.items.length === 0) {
     return <p className='text-muted-foreground text-sm'>所选日期暂无利润记录</p>
   }
   const rows = [...response.items].sort(

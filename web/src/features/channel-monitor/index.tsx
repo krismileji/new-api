@@ -99,6 +99,7 @@ import {
   ChannelMonitorPrivacyProvider,
 } from './components/channel-monitor-privacy'
 import {
+  ChannelMonitorProfitCheckTime,
   ChannelMonitorProfitNotice,
   ChannelMonitorProfitOverview,
 } from './components/channel-monitor-profit'
@@ -584,9 +585,10 @@ function ChannelMonitorContent() {
     if (!shouldRefreshChannelMonitorViewOnEnter(previousView, view)) {
       return
     }
-    void refetchChannelMonitorQueries(queryClient, { view }).catch(
-      () => undefined
-    )
+    void refetchChannelMonitorQueries(queryClient, {
+      view,
+      onViewEnter: true,
+    }).catch(() => undefined)
   }, [queryClient, view])
 
   const refreshChannelMonitor = () => {
@@ -1157,6 +1159,12 @@ function ChannelMonitorContent() {
           >
             <MonitorStatCard
               label='今日已结算成本'
+              labelDetail={
+                <ChannelMonitorProfitCheckTime
+                  response={profitOverview}
+                  previous={profitQuery.isFetching || profitQuery.isError}
+                />
+              }
               value={
                 <ChannelMonitorProfitOverview
                   summary={profitSummary}
@@ -1971,6 +1979,7 @@ function ChannelMonitorContent() {
 
 type MonitorStatCardProps = {
   label: string
+  labelDetail?: ReactNode
   value: ReactNode
   description: string
   secondaryDescription?: string
@@ -1999,13 +2008,17 @@ export function MonitorStatCard(props: MonitorStatCardProps) {
           : undefined
       }
       className={cn(
-        'h-full min-h-0 gap-0 py-0 sm:h-36',
+        'h-full min-h-0 gap-0 py-0',
+        props.labelDetail ? 'sm:min-h-36' : 'sm:h-36',
         interactive &&
           'cursor-pointer transition-colors hover:ring-2 hover:ring-ring/30 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
       )}
     >
       <CardHeader className='h-full !grid-rows-[auto_auto_1fr] gap-1 py-3'>
-        <CardDescription>{props.label}</CardDescription>
+        <CardDescription className='flex flex-wrap items-baseline gap-x-2'>
+          <span>{props.label}</span>
+          {props.labelDetail}
+        </CardDescription>
         <CardTitle className='text-2xl tabular-nums'>{props.value}</CardTitle>
         <CardAction>
           <span className='bg-muted text-muted-foreground flex size-7 items-center justify-center rounded-md'>

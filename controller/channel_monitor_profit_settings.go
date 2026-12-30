@@ -78,6 +78,7 @@ func SaveChannelMonitorProfitSettings(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	todayChannelProfits.invalidate()
 	model.RecordOperationAuditLog(c.GetInt("id"), c.GetInt("role"), "更新自用 API Key 利润统计配置", c.ClientIP(), "channel_monitor_profit_settings",
 		map[string]any{"cost_only_api_key_ids": settings.CostOnlyAPIKeyIDs}, auditOperatorInfo(c), nil, c)
 	common.ApiSuccess(c, settings)

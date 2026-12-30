@@ -1,6 +1,8 @@
-import { fireEvent, screen, waitFor, within } from '@testing-library/react'
-import { expect, test } from 'vitest'
+import { QueryClientProvider } from '@tanstack/react-query'
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react'
+import { expect, test, vi } from 'vitest'
 
+import { ChannelMonitorAnalyticsDialog } from '../channel-monitor-analytics-dialog'
 import {
   analyticsItem,
   analyticsMetrics,
@@ -286,14 +288,35 @@ test('sorting request metrics and changing pages applies to the whole overview',
   expect(requests.filter((request) => request.only_loss)).toHaveLength(1)
 })
 
-test('reversing sort on page two requests only page one and keeps the daily trend until refresh', async () => {
+test('single-day overview reuses the full profit summary across paging, sorting and refresh', async () => {
+  let income = 12e9
   const { requests } = renderAnalyticsQuery(
     'profit',
-    (params) => ({ ...overviewResponse(params), total: 21 }),
+    (params) => {
+      const response = overviewResponse(params)
+      const scope = {
+        ...response.scope_summary,
+        profit_day_start: Date.parse(`${params.from}T00:00:00+08:00`) / 1000,
+        income_nano_cny: income,
+        profit_nano_cny: income - 3e9,
+      }
+      return {
+        ...response,
+        scope_summary: scope,
+        total: 21,
+        generated_at: income === 12e9 ? 1790524800 : 1790524812,
+        profit_snapshot_source: income === 12e9 ? 'cached' : 'fresh',
+      }
+    },
     undefined,
     { showRequestOverview: true }
   )
-  await screen.findByText('所选日期暂无利润记录')
+  const trend = await screen.findByRole('region', { name: '利润历史趋势' })
+  fireEvent.click(within(trend).getByText('查看每日数值'))
+  expect(within(trend).getByText('¥9.0000')).toBeVisible()
+  expect(requests).toHaveLength(1)
+  expect(requests[0].profit_snapshot).toBe('reuse')
+  expect(screen.getByText('核对 00:00:00 · 缓存')).toBeVisible()
   fireEvent.click(await screen.findByRole('button', { name: '下一页' }))
   await screen.findByText('第 2 / 2 页')
   const beforeSort = requests.length
@@ -307,24 +330,87 @@ test('reversing sort on page two requests only page one and keeps the daily tren
       metric: 'overview',
       sort: 'cache_utilization',
       direction: 'asc',
+      profit_snapshot: 'reuse',
       page: 1,
     }),
   ])
 
   const beforeRefresh = requests.length
+  income = 15e9
   fireEvent.click(screen.getByRole('button', { name: '刷新核对' }))
-  await waitFor(() =>
-    expect(requests.slice(beforeRefresh)).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          metric: 'overview',
-          direction: 'asc',
-          page: 1,
-        }),
-        expect.objectContaining({ metric: 'profit', group_by: 'day' }),
-      ])
-    )
+  const updated = await screen.findByRole('region', { name: '利润历史趋势' })
+  expect(await within(updated).findByText('¥15.0000')).toBeInTheDocument()
+  expect(screen.getByText('本次核对 00:00:12')).toBeVisible()
+  expect(requests.slice(beforeRefresh)).toEqual([
+    expect.objectContaining({
+      metric: 'overview',
+      direction: 'asc',
+      page: 1,
+      profit_snapshot: 'refresh',
+    }),
+  ])
+  expect(requests.some((request) => request.group_by === 'day')).toBe(false)
+})
+
+test('reopening a recent overview shows the previous row while fetching fresh request metrics', async () => {
+  let release!: () => void
+  const pending = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  let reopened = false
+  const view = renderAnalyticsQuery(
+    'profit',
+    async (params) => {
+      const response = overviewResponse(params)
+      if (reopened && params.metric === 'overview') {
+        await pending
+        response.items[0].actual_success_rate = 0.8
+      }
+      return response
+    },
+    undefined,
+    { showRequestOverview: true }
   )
+  await screen.findByText('所选日期暂无利润记录')
+  await screen.findByRole('row', { name: /渠道 A/ })
+  vi.useFakeTimers()
+  try {
+    view.rerender(<div />)
+    await vi.advanceTimersByTimeAsync(1000)
+  } finally {
+    vi.useRealTimers()
+  }
+  reopened = true
+  view.rerender(
+    <QueryClientProvider client={view.client}>
+      <ChannelMonitorAnalyticsDialog
+        open
+        metric='profit'
+        channels={[{ id: 7, name: '渠道 A' }]}
+        showRequestOverview
+        onOpenChange={() => undefined}
+      />
+    </QueryClientProvider>
+  )
+  const row = within(screen.getByRole('row', { name: /渠道 A/ }))
+  expect(row.getByText('90.0%')).toBeVisible()
+  await act(async () => release())
+  expect(await row.findByText('80.0%')).toBeVisible()
+})
+
+test('request-only activity has no daily profit point or second lookup', async () => {
+  const { requests } = renderAnalyticsQuery(
+    'profit',
+    (params) => {
+      const response = overviewResponse(params)
+      const scope = { ...analyticsMetrics, profit_day_start: null }
+      return { ...response, scope_summary: scope }
+    },
+    undefined,
+    { showRequestOverview: true }
+  )
+  await screen.findByText('所选日期暂无利润记录')
+  expect(requests).toHaveLength(1)
 })
 
 test('a failed overview retries as one table with all metrics', async () => {

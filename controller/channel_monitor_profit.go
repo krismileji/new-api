@@ -40,6 +40,10 @@ func (query channelMonitorAnalyticsQuery) usesDailyProfitTotals() bool {
 	return (query.GroupBy == "channel" || query.GroupBy == "day") && !query.hasCostDetailFilter()
 }
 
+func (query channelMonitorAnalyticsQuery) isSingleProfitDay() bool {
+	return query.To-query.From == 86400 && query.From == model.ChannelDailyCostDayStart(query.From)
+}
+
 // UNION ALL retains both cost-only and income-only dimensions. Aggregation,
 // sorting and pagination run in SQL, never over a truncated page of costs.
 func channelMonitorProfitFacts(ctx context.Context, db *gorm.DB, query channelMonitorAnalyticsQuery, settings channelMonitorProfitSettings) *gorm.DB {
@@ -53,7 +57,14 @@ func channelMonitorProfitFacts(ctx context.Context, db *gorm.DB, query channelMo
 	}
 	// Apply the scope to every source before grouping. In particular, a
 	// single-channel view must not materialize other channels' income.
-	scope := db.WithContext(ctx).Where("day_start >= ? AND day_start < ?", query.From, query.To)
+	scope := db.WithContext(ctx)
+	if query.isSingleProfitDay() {
+		// Ledger dates are Beijing midnights. Equality lets MySQL seek to
+		// this day's channels instead of scanning the full grouping index.
+		scope = scope.Where("day_start = ?", query.From)
+	} else {
+		scope = scope.Where("day_start >= ? AND day_start < ?", query.From, query.To)
+	}
 	if query.Channel > 0 {
 		scope = scope.Where("channel_id = ?", query.Channel)
 	}
@@ -173,6 +184,11 @@ func (total *channelMonitorProfitRow) add(row channelMonitorProfitRow) error {
 }
 
 func queryChannelMonitorProfitAnalytics(ctx context.Context, query channelMonitorAnalyticsQuery) (channelMonitorAnalyticsResponse, error) {
+	snapshot, err := loadChannelMonitorProfit(ctx, model.DB, query)
+	return snapshot.response, err
+}
+
+func loadChannelMonitorProfit(ctx context.Context, db *gorm.DB, query channelMonitorAnalyticsQuery) (*channelMonitorProfitSnapshot, error) {
 	queue := service.ReadChannelMonitorProfitCostQueue(ctx)
 	journal, journalErr := model.ReadChannelMonitorIncomeGapJournal()
 	if journalErr != nil {
@@ -186,24 +202,24 @@ func queryChannelMonitorProfitAnalytics(ctx context.Context, query channelMonito
 	for _, gap := range model.PendingChannelMonitorIncomeGaps() {
 		queue = append(queue, service.ChannelMonitorProfitBlock{From: gap.From, To: gap.To, ChannelID: gap.ChannelID, Reason: "income_recording_gap"})
 	}
-	var response channelMonitorAnalyticsResponse
+	snapshot := &channelMonitorProfitSnapshot{db: db, day: query.From}
 	options := &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}
 	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
 		options = &sql.TxOptions{ReadOnly: true}
 	}
-	err := model.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var err error
-		response, err = readChannelMonitorProfitAnalytics(ctx, tx, query, queue)
+		snapshot.settings, err = readChannelMonitorProfitSettings(ctx, tx)
+		if err != nil {
+			return err
+		}
+		snapshot.response, err = readChannelMonitorProfitAnalytics(ctx, tx, query, queue, snapshot.settings)
 		return err
 	}, options)
-	return response, err
+	return snapshot, err
 }
 
-func readChannelMonitorProfitAnalytics(ctx context.Context, db *gorm.DB, query channelMonitorAnalyticsQuery, queue []service.ChannelMonitorProfitBlock) (channelMonitorAnalyticsResponse, error) {
-	settings, err := readChannelMonitorProfitSettings(ctx, db)
-	if err != nil {
-		return channelMonitorAnalyticsResponse{}, err
-	}
+func readChannelMonitorProfitAnalytics(ctx context.Context, db *gorm.DB, query channelMonitorAnalyticsQuery, queue []service.ChannelMonitorProfitBlock, settings channelMonitorProfitSettings) (channelMonitorAnalyticsResponse, error) {
 	var state model.ChannelMonitorIncomeState
 	if err := db.WithContext(ctx).First(&state, 1).Error; err != nil {
 		return channelMonitorAnalyticsResponse{}, err
@@ -258,14 +274,22 @@ func readChannelMonitorProfitAnalytics(ctx context.Context, db *gorm.DB, query c
 		rows = rows[:min(len(rows), query.PageSize)]
 	}
 	var summaryRow channelMonitorProfitRow
+	singleDayTrend := query.isSingleProfitDay() && (query.GroupBy == "channel" || query.GroupBy == "day")
 	if completePage && !query.OnlyLoss {
 		for _, row := range rows {
 			if err := summaryRow.add(row); err != nil {
 				return channelMonitorAnalyticsResponse{}, err
 			}
 		}
-	} else if err := channelMonitorProfitFacts(ctx, db, query, settings).Select(channelMonitorProfitSums).Scan(&summaryRow).Error; err != nil {
-		return channelMonitorAnalyticsResponse{}, err
+	} else {
+		selectSummary := channelMonitorProfitSums
+		if singleDayTrend && query.OnlyLoss {
+			// A loss-only page can be empty even when the day's ledger isn't.
+			selectSummary += ", MAX(day_start) AS day_start"
+		}
+		if err := channelMonitorProfitFacts(ctx, db, query, settings).Select(selectSummary).Scan(&summaryRow).Error; err != nil {
+			return channelMonitorAnalyticsResponse{}, err
+		}
 	}
 	if summaryRow.PendingIncomeCount > 0 {
 		reasons = append(reasons, "income_settlement_pending")
@@ -280,6 +304,12 @@ func readChannelMonitorProfitAnalytics(ctx context.Context, db *gorm.DB, query c
 	complete := coverage.Status == "complete"
 	summary := channelMonitorProfitSummary(summaryRow, complete)
 	summary["income_started_at"] = state.StartedAt
+	if singleDayTrend {
+		summary["profit_day_start"] = nil
+		if total > 0 || summaryRow.DayStart != 0 {
+			summary["profit_day_start"] = query.From
+		}
+	}
 	items := make([]map[string]any, 0, len(rows))
 	for _, row := range rows {
 		item := channelMonitorProfitSummary(row, row.CoverageIncomplete == 0)

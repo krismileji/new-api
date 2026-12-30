@@ -27,6 +27,10 @@ import {
   type ChannelMonitorProfitSettings,
 } from '../api'
 import { channelMonitorProfitSettingsSchema } from '../lib/profit-settings'
+import {
+  channelMonitorAnalyticsFilters,
+  refetchChannelMonitorAnalytics,
+} from '../lib/query-options'
 
 function ChannelMonitorProfitSettingsForm(props: {
   settings: ChannelMonitorProfitSettings
@@ -42,10 +46,29 @@ function ChannelMonitorProfitSettingsForm(props: {
   const mutation = useMutation({
     mutationFn: saveChannelMonitorProfitSettings,
     onError: (error) => handleServerError(error, '自用 API Key 保存失败'),
-    onSuccess: async () => {
-      await queryClient.cancelQueries({ queryKey: ['channel-monitor'] })
-      await queryClient.invalidateQueries({ queryKey: ['channel-monitor'] })
-      toast.success('自用 API Key 已保存，利润统计已更新')
+    onSuccess: async (settings) => {
+      queryClient.setQueryData(['channel-monitor', 'profit-settings'], settings)
+      const filters = channelMonitorAnalyticsFilters('profit')
+      await queryClient.cancelQueries(filters)
+      await refetchChannelMonitorAnalytics(queryClient, 'profit')
+      // Invalidation settles even when an individual query failed or paused.
+      const reports = queryClient.getQueryCache().findAll(filters)
+      if (reports.length === 0) {
+        toast.success('自用 API Key 已保存')
+      } else if (
+        reports.some(
+          ({ state }) =>
+            state.status !== 'success' ||
+            state.isInvalidated ||
+            state.fetchStatus !== 'idle'
+        )
+      ) {
+        toast.warning(
+          '自用 API Key 已保存，利润统计未能全部更新，请点击“刷新核对”'
+        )
+      } else {
+        toast.success('自用 API Key 已保存，利润统计已更新')
+      }
       props.onClose()
     },
   })

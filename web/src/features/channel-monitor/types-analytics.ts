@@ -100,6 +100,7 @@ export type ChannelMonitorAnalyticsSummary = {
   group_probe_cost_nano_cny?: number
   profit_rate?: number | null
   profit_confirmed?: boolean
+  profit_day_start?: number | null
   pending_income_count?: number
   income_started_at?: number
 }
@@ -124,6 +125,7 @@ export type ChannelMonitorAnalyticsResponse = {
   snapshot_revision?: number
   processed_at?: number
   generated_at?: number
+  profit_snapshot_source?: 'fresh' | 'cached'
   source:
     | 'database_daily'
     | 'redis_daily'

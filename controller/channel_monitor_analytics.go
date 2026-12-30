@@ -17,6 +17,7 @@ import (
 
 type channelMonitorAnalyticsQuery struct {
 	Metric           string
+	ProfitSnapshot   string
 	Minutes          int
 	Group            string
 	SuccessMode      string
@@ -50,6 +51,7 @@ type channelMonitorAnalyticsResponse struct {
 	SnapshotRevision           int64                                 `json:"snapshot_revision,omitempty"`
 	ProcessedAt                int64                                 `json:"processed_at,omitempty"`
 	Source                     string                                `json:"source"`
+	ProfitSnapshotSource       string                                `json:"profit_snapshot_source,omitempty"`
 	GroupBy                    string                                `json:"group_by"`
 	Coverage                   service.ChannelMonitorCoverage        `json:"coverage"`
 	RequestCoverage            *service.ChannelMonitorCoverage       `json:"request_coverage,omitempty"`
@@ -177,12 +179,13 @@ func RunChannelMonitorAnalyticsBackfill(c *gin.Context) {
 
 func parseChannelMonitorAnalyticsQuery(c *gin.Context) (channelMonitorAnalyticsQuery, error) {
 	query := channelMonitorAnalyticsQuery{
-		Metric:    strings.TrimSpace(c.DefaultQuery("metric", "success")),
-		GroupBy:   strings.TrimSpace(c.DefaultQuery("group_by", "channel")),
-		Direction: strings.TrimSpace(c.DefaultQuery("direction", "desc")),
-		Search:    strings.TrimSpace(c.Query("search")),
-		Page:      1,
-		PageSize:  50,
+		Metric:         strings.TrimSpace(c.DefaultQuery("metric", "success")),
+		ProfitSnapshot: c.Query("profit_snapshot"),
+		GroupBy:        strings.TrimSpace(c.DefaultQuery("group_by", "channel")),
+		Direction:      strings.TrimSpace(c.DefaultQuery("direction", "desc")),
+		Search:         strings.TrimSpace(c.Query("search")),
+		Page:           1,
+		PageSize:       50,
 	}
 	if query.Metric != "success" && query.Metric != "cost" && query.Metric != "performance" && query.Metric != "profit" && query.Metric != "overview" {
 		return query, &channelMonitorAnalyticsQueryError{"metric 必须为 success、cost、profit、overview 或 performance"}
@@ -373,6 +376,12 @@ func queryChannelMonitorHistoricalAnalytics(ctx context.Context, query channelMo
 		return queryChannelMonitorOverviewAnalytics(ctx, query)
 	}
 	if query.Metric == "profit" {
+		if (query.ProfitSnapshot == "reuse" || query.ProfitSnapshot == "refresh") &&
+			query.GroupBy == "channel" && query.Channel == 0 && !query.hasCostDetailFilter() &&
+			query.Sort == "profit" && query.Direction == "desc" && !query.OnlyLoss &&
+			query.Page == 1 && query.isSingleProfitDay() && query.From == model.ChannelDailyCostDayStart(common.GetTimestamp()) {
+			return todayChannelProfits.query(ctx, query)
+		}
 		return queryChannelMonitorProfitAnalytics(ctx, query)
 	}
 	today := model.ChannelDailyCostDayStart(common.GetTimestamp())

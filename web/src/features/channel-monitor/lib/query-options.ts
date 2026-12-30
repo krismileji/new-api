@@ -16,7 +16,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { queryOptions, type QueryClient } from '@tanstack/react-query'
+import {
+  queryOptions,
+  type QueryClient,
+  type QueryFilters,
+} from '@tanstack/react-query'
 
 import {
   getChannelMonitorConcurrency,
@@ -28,7 +32,11 @@ import type {
   ChannelMonitorPerformanceRangeMinutes,
   ChannelMonitorPerformanceRangeSource,
 } from '../types'
-import type { ChannelMonitorAnalyticsQuery } from '../types-analytics'
+import type {
+  ChannelMonitorAnalyticsQuery,
+  ChannelMonitorAnalyticsResponse,
+} from '../types-analytics'
+import { formatChannelMonitorBeijingDate } from './cost-date'
 
 export const CHANNEL_MONITOR_MANUAL_REFRESH_QUERY_OPTIONS = {
   retry: false,
@@ -40,6 +48,35 @@ export const CHANNEL_MONITOR_MANUAL_REFRESH_QUERY_OPTIONS = {
 } as const
 
 export const CHANNEL_MONITOR_ACTIVE_REFETCH_INTERVAL_MS = 1000
+export const CHANNEL_MONITOR_PROFIT_REUSE_MS = 10_000
+
+export function canReuseTodayChannelProfit(
+  request: ChannelMonitorAnalyticsQuery
+) {
+  if (request.metric !== 'profit' && request.metric !== 'overview') return false
+  if (
+    request.metric === 'profit' &&
+    ((request.sort ?? 'profit') !== 'profit' ||
+      request.direction === 'asc' ||
+      request.onlyLoss ||
+      (request.page ?? 1) !== 1)
+  ) {
+    return false
+  }
+  const now = Date.now()
+  return (
+    request.groupBy === 'channel' &&
+    request.channelId == null &&
+    request.userId == null &&
+    request.apiKeyId == null &&
+    request.apiKeyKey == null &&
+    request.modelKey == null &&
+    !request.model &&
+    !request.search &&
+    request.from === formatChannelMonitorBeijingDate(new Date(now)) &&
+    request.to === formatChannelMonitorBeijingDate(new Date(now + 86_400_000))
+  )
+}
 
 export const CHANNEL_MONITOR_DIAGNOSTICS_QUERY_KEY = [
   'channel-monitor',
@@ -85,6 +122,7 @@ export type ChannelMonitorManualRefreshView =
 
 export type ChannelMonitorManualRefreshScope = {
   view: ChannelMonitorManualRefreshView
+  onViewEnter?: boolean
   taskHistoryOpen?: boolean
   smartScheduleHistoryOpen?: boolean
 }
@@ -138,23 +176,48 @@ function getChannelMonitorManualRefreshTargets(
   return targets
 }
 
+export function channelMonitorAnalyticsFilters(
+  scope: 'profit' | 'other' | 'view'
+): QueryFilters {
+  return {
+    queryKey: ['channel-monitor', 'analytics'],
+    type: 'active',
+    predicate: (query) => {
+      const request = query.queryKey[2] as ChannelMonitorAnalyticsQuery
+      const profit =
+        request?.metric === 'profit' || request?.metric === 'overview'
+      if (scope === 'other') return !profit
+      if (!profit || scope === 'profit') return profit
+      if (
+        !canReuseTodayChannelProfit(request) ||
+        query.state.status !== 'success'
+      ) {
+        return true
+      }
+      // Reusing an older server snapshot must not start a second 10s window.
+      const result = query.state.data as {
+        data?: ChannelMonitorAnalyticsResponse
+      }
+      const generatedAt = result?.data?.generated_at
+      const updated = query.state.dataUpdatedAt
+      const since = generatedAt
+        ? Math.min(updated, generatedAt * 1000)
+        : updated
+      return Date.now() - since >= CHANNEL_MONITOR_PROFIT_REUSE_MS
+    },
+  }
+}
+
 export function refetchChannelMonitorAnalytics(
   queryClient: QueryClient,
-  scope: 'profit' | 'other'
+  scope: 'profit' | 'other' | 'view'
 ) {
-  return queryClient.refetchQueries(
-    {
-      queryKey: ['channel-monitor', 'analytics'],
-      type: 'active',
-      predicate: (query) => {
-        const metric = (query.queryKey[2] as ChannelMonitorAnalyticsQuery)
-          ?.metric
-        const includesProfit = metric === 'profit' || metric === 'overview'
-        return scope === 'profit' ? includesProfit : !includesProfit
-      },
-    },
-    { cancelRefetch: false }
-  )
+  const filters = channelMonitorAnalyticsFilters(scope)
+  if (scope === 'profit') {
+    queryClient.removeQueries({ ...filters, type: 'inactive' })
+    return queryClient.invalidateQueries(filters, { cancelRefetch: false })
+  }
+  return queryClient.refetchQueries(filters, { cancelRefetch: false })
 }
 
 export async function refetchChannelMonitorQueries(
@@ -174,7 +237,10 @@ export async function refetchChannelMonitorQueries(
   // still needs the full promise to queue a fresh read after this snapshot.
   await Promise.all([
     Promise.all(dashboard).finally(onDashboardSettled),
-    refetchChannelMonitorAnalytics(queryClient, 'profit'),
+    refetchChannelMonitorAnalytics(
+      queryClient,
+      scope.onViewEnter ? 'view' : 'profit'
+    ),
   ])
 }
 

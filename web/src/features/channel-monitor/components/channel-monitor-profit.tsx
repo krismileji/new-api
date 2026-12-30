@@ -5,6 +5,7 @@ import { formatNumber } from '@/lib/format'
 import { cn } from '@/lib/utils'
 
 import { useChannelMonitorTodayProfit } from '../hooks/use-channel-monitor-profit'
+import { formatChannelMonitorBeijingDate } from '../lib/cost-date'
 import {
   formatProfitMoney,
   formatProfitRate,
@@ -14,6 +15,39 @@ import type {
   ChannelMonitorAnalyticsResponse,
   ChannelMonitorAnalyticsSummary,
 } from '../types-analytics'
+
+const profitCheckTime = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hourCycle: 'h23',
+})
+
+export function ChannelMonitorProfitCheckTime(props: {
+  response?: ChannelMonitorAnalyticsResponse
+  previous: boolean
+}) {
+  const timestamp = props.response?.generated_at
+  if (!timestamp || timestamp <= 0) return null
+  const date = new Date(timestamp * 1000)
+  if (!Number.isFinite(date.getTime())) return null
+  const time = profitCheckTime.format(date)
+  const source = props.response?.profit_snapshot_source
+  let label = `核对 ${time}`
+  if (props.previous) label = `上次核对 ${time}`
+  else if (source === 'cached') label += ' · 缓存'
+  else if (source === 'fresh') label = `本次核对 ${time}`
+  return (
+    <time
+      className='text-muted-foreground text-xs font-normal whitespace-nowrap tabular-nums'
+      dateTime={date.toISOString()}
+      title={`成本与利润核对时间 ${formatChannelMonitorBeijingDate(date)} ${time}（北京时间）`}
+    >
+      {label}
+    </time>
+  )
+}
 
 export function ChannelMonitorProfitOverview(props: {
   summary?: ChannelMonitorAnalyticsSummary

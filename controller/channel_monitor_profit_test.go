@@ -258,6 +258,21 @@ func runChannelMonitorProfitAnalyticsCases(t *testing.T, db *gorm.DB, day int64)
 	assert.Equal(t, int64(10_000_000_000), response.Items[0]["model_detection_cost_nano_cny"])
 	assert.Equal(t, true, response.Items[0]["profit_confirmed"])
 	assert.Equal(t, int64(5_000_000_000), response.ScopeSummary["probe_cost_nano_cny"])
+	t.Run("single_day_trend_distinguishes_filtered_and_empty_scopes", func(t *testing.T) {
+		filtered := query
+		filtered.Channel, filtered.OnlyLoss = firstChannel, true
+		result, err := queryChannelMonitorProfitAnalytics(t.Context(), filtered)
+		require.NoError(t, err)
+		assert.Empty(t, result.Items)
+		assert.Equal(t, day, result.ScopeSummary["profit_day_start"])
+		assert.EqualValues(t, 50_000_000_000, result.ScopeSummary["profit_nano_cny"])
+
+		filtered.Channel = channels[2]
+		empty, err := queryChannelMonitorProfitAnalytics(t.Context(), filtered)
+		require.NoError(t, err)
+		assert.Contains(t, empty.ScopeSummary, "profit_day_start")
+		assert.Nil(t, empty.ScopeSummary["profit_day_start"])
+	})
 	t.Run("pagination_preserves_totals", func(t *testing.T) {
 		for _, tc := range []struct {
 			page int
@@ -401,6 +416,13 @@ func runChannelMonitorProfitAnalyticsCases(t *testing.T, db *gorm.DB, day int64)
 			require.NoError(t, err)
 			require.Len(t, days.Items, 1)
 			assert.Equal(t, channels.ScopeSummary, days.ScopeSummary)
+			assert.Equal(t, nextDay, channels.ScopeSummary["profit_day_start"])
+			both := next
+			both.From = day
+			history, err := queryChannelMonitorProfitAnalytics(t.Context(), both)
+			require.NoError(t, err)
+			require.Len(t, history.Items, 2)
+			assert.NotContains(t, history.ScopeSummary, "profit_day_start")
 			assert.EqualValues(t, 55, days.Items[0]["profit_nano_cny"])
 			assert.EqualValues(t, 70, days.Items[0]["wallet_income_nano_cny"])
 			assert.EqualValues(t, 30, days.Items[0]["subscription_income_nano_cny"])

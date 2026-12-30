@@ -517,10 +517,19 @@ function ChannelMonitorAnalyticsPanel(
     )
   }
 
+  // User groups can omit unattributed costs. Only a single channel-grouped
+  // day has the same scope as the trend, including the loss-only view.
+  const singleDay =
+    rootGroupBy === 'channel' &&
+    rootRequest.from != null &&
+    rootRequest.to === addBeijingDays(rootRequest.from, 1)
   const profitTrend =
-    isProfit && props.open ? (
+    isProfit && props.open && (!singleDay || response) ? (
       <Suspense fallback={<Skeleton className='h-48 w-full' />}>
-        <ChannelMonitorProfitTrend request={rootRequest} />
+        <ChannelMonitorProfitTrend
+          request={rootRequest}
+          singleDay={singleDay ? response : undefined}
+        />
       </Suspense>
     ) : null
 
@@ -543,6 +552,7 @@ function ChannelMonitorAnalyticsPanel(
             response={response}
             today={props.dateRange.today}
             refreshing={refreshingProfit || rootQuery.isFetching}
+            failed={rootQuery.isError}
             onRefresh={async () => {
               setRefreshingProfit(true)
               try {

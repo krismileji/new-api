@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, expect, test } from 'vitest'
+import { afterEach, expect, test, vi } from 'vitest'
 
 import { api } from '@/lib/api'
 import { useChannelMonitorPrivacyStore } from '@/stores/channel-monitor-privacy-store'
@@ -15,6 +15,7 @@ const originalAdapter = api.defaults.adapter
 let client: QueryClient
 
 afterEach(() => {
+  vi.useRealTimers()
   api.defaults.adapter = originalAdapter
   client?.clear()
   useChannelMonitorPrivacyStore.setState({ enabled: false })
@@ -180,6 +181,8 @@ test('分组视图开启截图隐私后收起业务周期卡片和已打开的�
 })
 
 test('渠道总览刷新完成后可再次刷新，未完成的利润查询不会重复发起', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.setSystemTime(new Date('2026-09-28T00:00:02+08:00'))
   let releaseOverview!: () => void
   let releaseProfit!: () => void
   const overview = new Promise<void>((resolve) => {
@@ -190,6 +193,7 @@ test('渠道总览刷新完成后可再次刷新，未完成的利润查询不�
   })
   let overviewRefreshes = 0
   let profitRefreshes = 0
+  const profitRequests: string[] = []
   let refreshing = false
   api.defaults.adapter = async (config) => {
     let data: unknown
@@ -200,6 +204,7 @@ test('渠道总览刷新完成后可再次刷新，未完成的利润查询不�
       }
       data = { channels: [], groups: [] }
     } else if (config.params?.metric === 'profit') {
+      profitRequests.push(config.params.profit_snapshot)
       if (refreshing) {
         profitRefreshes++
         await profit
@@ -207,6 +212,8 @@ test('渠道总览刷新完成后可再次刷新，未完成的利润查询不�
       data = {
         items: [],
         scope_summary: { cost_nano_cny: refreshing ? 2e9 : 1e9 },
+        generated_at: refreshing ? 1790524812 : 1790524800,
+        profit_snapshot_source: refreshing ? 'fresh' : 'cached',
         coverage: { status: 'complete', reasons: [] },
       }
     } else {
@@ -228,6 +235,10 @@ test('渠道总览刷新完成后可再次刷新，未完成的利润查询不�
   )
   const user = userEvent.setup()
   await screen.findByText('¥1.0000')
+  expect(screen.getByText('核对 00:00:00 · 缓存')).toBeVisible()
+  await user.click(screen.getByRole('tab', { name: /分组/ }))
+  expect(profitRequests).toEqual(['reuse'])
+  await user.click(screen.getByRole('tab', { name: /^渠道 / }))
   const refresh = await screen.findByRole('button', { name: '刷新' })
   await waitFor(() => expect(refresh).toBeEnabled())
   refreshing = true
@@ -243,15 +254,18 @@ test('渠道总览刷新完成后可再次刷新，未完成的利润查询不�
     expect(refresh).toHaveAttribute('aria-busy', 'false')
     expect(screen.getByText('¥1.0000')).toBeVisible()
     expect(screen.getByText('正在核对…')).toBeVisible()
+    expect(screen.getByText('上次核对 00:00:00')).toBeVisible()
     await user.click(refresh)
     await waitFor(() => expect(overviewRefreshes).toBe(2))
     await waitFor(() => expect(refresh).toBeEnabled())
     expect(profitRefreshes).toBe(1)
+    expect(profitRequests).toEqual(['reuse', 'refresh'])
   } finally {
     releaseOverview()
     releaseProfit()
   }
   expect(await screen.findByText('¥2.0000')).toBeVisible()
+  expect(screen.getByText('本次核对 00:00:12')).toBeVisible()
   expect(screen.queryByText('正在核对…')).not.toBeInTheDocument()
 })
 
